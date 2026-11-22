@@ -55,6 +55,7 @@ config EXYNOS4
     bool
     default y
     depends on TCG && ARM
+    select SAMSUNG_UART
     imply I2C_DEVICES
     select A9MPCORE
     select I2C
@@ -428,6 +429,7 @@ config XLNX_ZYNQMP_ARM
     select SDHCI
     select SSI
     select SSI_M25P80
+    select SAMSUNG_UART
     select XILINX_AXI
     select XILINX_SPIPS
     select XLNX_CSU_DMA
@@ -548,6 +550,7 @@ config ASPEED_SOC
     select PCA954X
     select SSI
     select SSI_M25P80
+    select SAMSUNG_UART
     select TMP105
     select TMP421
     select EMC141X
@@ -727,3 +730,12 @@ config ARMSSE
     select UNIMP
     select SSE_COUNTER
     select SSE_TIMER
+
+config FOURSCORE_N90
+    bool
+    default y
+    depends on TCG && ARM
+    select SSI
+    select SSI_M25P80
+    select SAMSUNG_UART
+    select I2C

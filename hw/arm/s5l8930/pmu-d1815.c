@@ -1,0 +1,210 @@
+/*
+ * fourscore dialog d1815 power management unit (i2c0 address 0x74)
+ *
+ * the pmu owns power rails, battery charging, the rtc, button events and the
+ * persistent scratch registers iboot uses for boot flags. it is modelled as a
+ * 256 byte register file with the usual auto incrementing register pointer;
+ * registers with behaviour are special cased as firmware is found to need them.
+ * every access is logged under -d unimp so unknown registers are easy to spot.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "migration/vmstate.h"
+#include "hw/i2c/i2c.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/irq.h"
+#include "qom/object.h"
+
+#define TYPE_D1815_PMU "d1815-pmu"
+OBJECT_DECLARE_SIMPLE_TYPE(D1815PMUState, D1815_PMU)
+
+#define D1815_REGS 256
+
+/*
+ * interrupt events: status registers 1 to 6 latch events and clear when read (the
+ * ios handler reads all six and never writes them back); the matching mask
+ * register is 0x0b higher (1 masks the event). the ios driver
+ * programs the masks ff 5f ff ff ff ff, which leaves only the adc done bit
+ * (status 2 bit 5, see below) enabled. the pmu line is high while an unmasked
+ * event is latched.
+ */
+#define D1815_EVENT_FIRST    0x01
+#define D1815_EVENT_LAST     0x06
+#define D1815_MASK_OFFSET    0x0b
+
+/* register meanings from openiboot plat-a4/hardware/pmu.h and pmu.c */
+#define D1815_ADC_STATUS     0x02
+#define D1815_ADC_DONE       (1u << 5)
+#define D1815_POWER_SUPPLY   0x07
+#define D1815_SUPPLY_USB     (1u << 3)
+#define D1815_ADC_MUX        0x30
+#define D1815_ADC_START      (1u << 4)
+#define D1815_ADC_RESULT     0x31
+#define D1815_VBAT_LOW       0x8d
+#define D1815_VBAT_HIGH      0x8e
+
+/* a healthy, nearly full battery: 4100 mv */
+#define D1815_DEFAULT_VBAT_MV 4100
+
+/* adc mux 6 senses the usb data lines for charger identification */
+#define D1815_ADC_MUX_MASK      0xf
+#define D1815_ADC_MUX_USB_SENSE 6
+/*
+ * 12 bit reading returned on the other channels (battery, temperature). the
+ * scale is not documented in the sources; a value near the top of the range
+ * reads as a well charged battery instead of an empty one.
+ */
+#define D1815_ADC_DEFAULT       0xd00
+
+struct D1815PMUState {
+    I2CSlave parent_obj;
+
+    uint8_t regs[D1815_REGS];
+    uint8_t ptr;
+    /* the first byte of every write transaction selects the register */
+    bool ptr_pending;
+    /* whether a usb cable supplies vbus */
+    bool vbus;
+    qemu_irq irq;
+};
+
+static void d1815_update_irq(D1815PMUState *s)
+{
+    bool pending = false;
+
+    for (unsigned n = D1815_EVENT_FIRST; n <= D1815_EVENT_LAST; n++) {
+        pending |= (s->regs[n] & ~s->regs[n + D1815_MASK_OFFSET]) != 0;
+    }
+    qemu_set_irq(s->irq, pending);
+}
+
+static int d1815_event(I2CSlave *i2c, enum i2c_event event)
+{
+    D1815PMUState *s = D1815_PMU(i2c);
+
+    if (event == I2C_START_SEND) {
+        s->ptr_pending = true;
+    }
+    return 0;
+}
+
+static uint8_t d1815_recv(I2CSlave *i2c)
+{
+    D1815PMUState *s = D1815_PMU(i2c);
+    uint8_t v = s->regs[s->ptr];
+
+    qemu_log_mask(LOG_UNIMP, "d1815: read reg 0x%02x = 0x%02x\n", s->ptr, v);
+    if (s->ptr >= D1815_EVENT_FIRST && s->ptr <= D1815_EVENT_LAST) {
+        s->regs[s->ptr] = 0;
+        d1815_update_irq(s);
+    }
+    s->ptr++;
+    return v;
+}
+
+static int d1815_send(I2CSlave *i2c, uint8_t data)
+{
+    D1815PMUState *s = D1815_PMU(i2c);
+
+    if (s->ptr_pending) {
+        s->ptr = data;
+        s->ptr_pending = false;
+        return 0;
+    }
+    qemu_log_mask(LOG_UNIMP, "d1815: write reg 0x%02x = 0x%02x\n", s->ptr, data);
+    /* events are set by hardware, never by the host */
+    if (s->ptr < D1815_EVENT_FIRST || s->ptr > D1815_EVENT_LAST) {
+        s->regs[s->ptr] = data;
+    }
+    if (s->ptr == D1815_ADC_MUX && (data & D1815_ADC_START)) {
+        /*
+         * conversions finish at once. a zero reading on the usb charger
+         * sense mux identifies a usb host rather than a wall charger.
+         */
+        uint16_t val = (data & D1815_ADC_MUX_MASK) == D1815_ADC_MUX_USB_SENSE ?
+                       0 : D1815_ADC_DEFAULT;
+
+        s->regs[D1815_ADC_MUX] &= ~D1815_ADC_START;
+        s->regs[D1815_ADC_STATUS] |= D1815_ADC_DONE;
+        /* the result is split: low nibble in the first register, high byte in the second */
+        s->regs[D1815_ADC_RESULT] = val & 0xf;
+        s->regs[D1815_ADC_RESULT + 1] = val >> 4;
+    }
+    d1815_update_irq(s);
+    s->ptr++;
+    return 0;
+}
+
+static void d1815_reset_hold(Object *obj, ResetType type)
+{
+    D1815PMUState *s = D1815_PMU(obj);
+
+    memset(s->regs, 0, sizeof(s->regs));
+    /* every event starts masked */
+    memset(&s->regs[D1815_EVENT_FIRST + D1815_MASK_OFFSET], 0xff,
+           D1815_EVENT_LAST - D1815_EVENT_FIRST + 1);
+    /* a plugged cable reports usb power; charger type comes from the adc */
+    s->regs[D1815_POWER_SUPPLY] = s->vbus ? D1815_SUPPLY_USB : 0;
+    s->regs[D1815_VBAT_LOW] = D1815_DEFAULT_VBAT_MV & 0xff;
+    s->regs[D1815_VBAT_HIGH] = D1815_DEFAULT_VBAT_MV >> 8;
+    s->ptr = 0;
+    s->ptr_pending = false;
+    d1815_update_irq(s);
+}
+
+static void d1815_init(Object *obj)
+{
+    D1815PMUState *s = D1815_PMU(obj);
+
+    qdev_init_gpio_out_named(DEVICE(obj), &s->irq, "irq", 1);
+}
+
+static const VMStateDescription d1815_vmstate = {
+    .name = TYPE_D1815_PMU,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_I2C_SLAVE(parent_obj, D1815PMUState),
+        VMSTATE_UINT8_ARRAY(regs, D1815PMUState, D1815_REGS),
+        VMSTATE_UINT8(ptr, D1815PMUState),
+        VMSTATE_BOOL(ptr_pending, D1815PMUState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const Property d1815_properties[] = {
+    DEFINE_PROP_BOOL("vbus", D1815PMUState, vbus, true),
+};
+
+static void d1815_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
+
+    k->event = d1815_event;
+    k->recv = d1815_recv;
+    k->send = d1815_send;
+    rc->phases.hold = d1815_reset_hold;
+    dc->vmsd = &d1815_vmstate;
+    device_class_set_props(dc, d1815_properties);
+}
+
+static const TypeInfo d1815_info = {
+    .name = TYPE_D1815_PMU,
+    .parent = TYPE_I2C_SLAVE,
+    .instance_size = sizeof(D1815PMUState),
+    .instance_init = d1815_init,
+    .class_init = d1815_class_init,
+};
+
+static void d1815_register_types(void)
+{
+    type_register_static(&d1815_info);
+}
+
+type_init(d1815_register_types)
