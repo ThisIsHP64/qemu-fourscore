@@ -23,6 +23,10 @@
 #include "qapi/error.h"
 #include "migration/vmstate.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "qemu/timer.h"
+#include "hw/core/cpu.h"
+#include "target/arm/cpu.h"
 #include "system/address-spaces.h"
 #include "ui/pixel_ops.h"
 #include "hw/arm/s5l8930/displaypipe.h"
@@ -38,6 +42,16 @@
 #define WIN_FMT_XRGB    0
 #define WIN_FMT_RGB565  4
 #define NUM_WINDOWS     2
+
+/* guest accesses are visible with -d unimp, with the pc of the driver code that made them */
+static void dp_trace(const char *block, bool is_write, hwaddr offset, uint64_t value)
+{
+    if (!qemu_loglevel_mask(LOG_UNIMP) || !current_cpu) {
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP, "%s: %s32 0x%05" HWADDR_PRIx " = 0x%08" PRIx64 " pc 0x%08x\n", block,
+                  is_write ? "write" : "read", offset, value, ARM_CPU(current_cpu)->env.regs[15]);
+}
 
 static uint32_t dp_reg(S5L8930DisplayPipeState *s, hwaddr off)
 {
@@ -111,14 +125,70 @@ static const GraphicHwOps dp_gfx_ops = {
     .gfx_update = dp_update_display,
 };
 
+/*
+ * the ios driver's isr (kernel 0x80893ad0) reads the pipe status at 0x102c, ands it with the mask it
+ * enabled (bit 0 for the panel) and writes the handled bits back to acknowledge them, so the status
+ * is write one to clear. bit 0 is the vertical blank.
+ */
+#define DP_INT_STATUS     0x102c
+#define DP_INT_VBLANK     (1u << 0)
+
+/*
+ * the ios driver programs the windows through a command fifo. a packet is a header word (0xa0 in the top
+ * byte, the word count in bits 23:16 and a sequence token in the low half) followed by that many words, and
+ * writing the commit bit makes the pipe execute it at the next vertical blank. the driver finishes a swap when
+ * status bit 8 is set and the token register holds the token it put in the header (kernel 0x80897530).
+ */
+#define DP_FIFO_COMMIT    0x1034
+#define DP_FIFO_COMMIT_GO (1u << 3)
+#define DP_FIFO_DATA      0x103c
+#define DP_FIFO_DONE_TOKEN 0x1048
+#define DP_FIFO_HDR_MAGIC 0xa0
+#define DP_INT_FIFO_DONE  (1u << 8)
+
+static void dp_update_irq(S5L8930DisplayPipeState *s)
+{
+    bool level = s->regs[DP_INT_STATUS / 4] != 0;
+
+    for (int i = 0; i < 2; i++) {
+        if (s->vblank_lines & (1u << i)) {
+            qemu_set_irq(s->irq[i], level);
+        }
+    }
+}
+
 static uint64_t dp_read(void *opaque, hwaddr offset, unsigned size)
 {
-    return S5L8930_DISPLAYPIPE(opaque)->regs[offset / 4];
+    uint32_t v = S5L8930_DISPLAYPIPE(opaque)->regs[offset / 4];
+
+    dp_trace("displaypipe", false, offset, v);
+    return v;
 }
 
 static void dp_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
 {
-    S5L8930_DISPLAYPIPE(opaque)->regs[offset / 4] = value;
+    S5L8930DisplayPipeState *s = S5L8930_DISPLAYPIPE(opaque);
+
+    dp_trace("displaypipe", true, offset, value);
+    if (offset == DP_INT_STATUS) {
+        s->regs[offset / 4] &= ~value;
+        dp_update_irq(s);
+        return;
+    }
+    if (offset == DP_FIFO_DATA) {
+        if (s->fifo_left) {
+            s->fifo_left--;
+        } else if ((value >> 24) == DP_FIFO_HDR_MAGIC) {
+            s->fifo_left = (value >> 16) & 0xff;
+            s->fifo_token = value & 0xffff;
+        }
+        return;
+    }
+    if (offset == DP_FIFO_COMMIT && (value & DP_FIFO_COMMIT_GO)) {
+        s->fifo_commit = true;
+        return;
+    }
+    s->regs[offset / 4] = value;
 }
 
 static const MemoryRegionOps dp_ops = {
@@ -140,12 +210,16 @@ static const MemoryRegionOps dp_ops = {
 #define CLCD_VIDCON       0x50
 #define CLCD_VIDCON_EN    (1u << 0)
 #define CLCD_VIDCON_IDLE  (1u << 1)
+/* active size iboot programs once the panel runs: (width - 1) << 16 | (height - 1); the ios driver
+ * adopts a display that is already scanning out only when this and the enable bit look sane */
+#define CLCD_VIDTCON2     0x60
 
 static uint64_t clcd_read(void *opaque, hwaddr offset, unsigned size)
 {
     S5L8930DisplayPipeState *s = opaque;
     uint32_t v = s->clcd_regs[offset / 4];
 
+    dp_trace("clcd", false, offset, v);
     switch (offset) {
     case CLCD_CTRL:
         return v & ~CLCD_CTRL_RESET;
@@ -158,6 +232,7 @@ static uint64_t clcd_read(void *opaque, hwaddr offset, unsigned size)
 
 static void clcd_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
 {
+    dp_trace("clcd", true, offset, value);
     S5L8930_DISPLAYPIPE(opaque)->clcd_regs[offset / 4] = value;
 }
 
@@ -171,12 +246,59 @@ static const MemoryRegionOps clcd_ops = {
     },
 };
 
+static void dp_vblank_tick(void *opaque)
+{
+    S5L8930DisplayPipeState *s = opaque;
+
+    s->regs[DP_INT_STATUS / 4] |= DP_INT_VBLANK;
+    if (s->fifo_commit) {
+        /* the packet latches on the blank, so completion shows up together with the blank bit: the ios isr
+         * acknowledges only the bit it enabled and leaves this one for its work handler to read */
+        s->fifo_commit = false;
+        s->regs[DP_FIFO_DONE_TOKEN / 4] = s->fifo_token;
+        s->regs[DP_INT_STATUS / 4] |= DP_INT_FIFO_DONE;
+    }
+    dp_update_irq(s);
+    timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              NANOSECONDS_PER_SECOND / s->vblank_hz);
+}
+
+static void dp_apply_boot_fb(S5L8930DisplayPipeState *s)
+{
+    hwaddr base = WIN_BASE(0);
+
+    if (!s->boot_fb_stride) {
+        return;
+    }
+    s->regs[(base + WIN_ADDR) / 4] = s->boot_fb_addr;
+    s->regs[(base + WIN_STRIDE) / 4] = s->boot_fb_stride;
+    s->regs[(base + WIN_SIZE) / 4] = (s->boot_fb_width << 16) | s->boot_fb_height;
+    s->regs[(base + WIN_CTRL) / 4] = WIN_ENABLE | (WIN_FMT_XRGB << WIN_FMT_SHIFT);
+    s->clcd_regs[CLCD_VIDCON / 4] |= CLCD_VIDCON_EN;
+    s->clcd_regs[CLCD_VIDTCON2 / 4] = ((N90_PANEL_WIDTH - 1) << 16) | (N90_PANEL_HEIGHT - 1);
+}
+
+void s5l8930_displaypipe_set_boot_fb(S5L8930DisplayPipeState *s, uint32_t addr,
+                                     uint32_t width, uint32_t height, uint32_t stride)
+{
+    s->boot_fb_addr = addr;
+    s->boot_fb_width = width;
+    s->boot_fb_height = height;
+    s->boot_fb_stride = stride;
+    dp_apply_boot_fb(s);
+}
+
 static void dp_reset_hold(Object *obj, ResetType type)
 {
     S5L8930DisplayPipeState *s = S5L8930_DISPLAYPIPE(obj);
 
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->clcd_regs, 0, sizeof(s->clcd_regs));
+    s->fifo_left = 0;
+    s->fifo_token = 0;
+    s->fifo_commit = false;
+    /* a direct kernel boot has no iboot to draw the logo, so the reset state is the one it leaves */
+    dp_apply_boot_fb(s);
 }
 
 static void dp_realize(DeviceState *dev, Error **errp)
@@ -186,6 +308,10 @@ static void dp_realize(DeviceState *dev, Error **errp)
     s->scratch = g_malloc(N90_PANEL_WIDTH * 4);
     s->con = qemu_graphic_console_create(dev, 0, &dp_gfx_ops, s);
     qemu_console_resize(s->con, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+    if (s->vblank_hz) {
+        s->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dp_vblank_tick, s);
+        timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND);
+    }
 }
 
 static void dp_unrealize(DeviceState *dev)
@@ -194,6 +320,8 @@ static void dp_unrealize(DeviceState *dev)
 
     g_free(s->scratch);
     s->scratch = NULL;
+    timer_free(s->vblank_timer);
+    s->vblank_timer = NULL;
 }
 
 static void dp_init(Object *obj)
@@ -206,16 +334,25 @@ static void dp_init(Object *obj)
     memory_region_init_io(&s->clcd_iomem, obj, &clcd_ops, s, "s5l8930-clcd",
                           S5L8930_CLCD_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->clcd_iomem);
-    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[0]);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[1]);
 }
+
+static const Property dp_properties[] = {
+    DEFINE_PROP_UINT32("vblank-hz", S5L8930DisplayPipeState, vblank_hz, 60),
+    DEFINE_PROP_UINT32("vblank-lines", S5L8930DisplayPipeState, vblank_lines, 3),
+};
 
 static const VMStateDescription dp_vmstate = {
     .name = TYPE_S5L8930_DISPLAYPIPE,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE_REGS),
         VMSTATE_UINT32_ARRAY(clcd_regs, S5L8930DisplayPipeState, S5L8930_CLCD_REGS),
+        VMSTATE_UINT32_V(fifo_left, S5L8930DisplayPipeState, 2),
+        VMSTATE_UINT32_V(fifo_token, S5L8930DisplayPipeState, 2),
+        VMSTATE_BOOL_V(fifo_commit, S5L8930DisplayPipeState, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -229,6 +366,7 @@ static void dp_class_init(ObjectClass *klass, const void *data)
     dc->unrealize = dp_unrealize;
     rc->phases.hold = dp_reset_hold;
     dc->vmsd = &dp_vmstate;
+    device_class_set_props(dc, dp_properties);
     dc->user_creatable = false;
 }
 

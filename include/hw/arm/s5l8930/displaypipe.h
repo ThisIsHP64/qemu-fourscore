@@ -8,6 +8,7 @@
 #define HW_ARM_S5L8930_DISPLAYPIPE_H
 
 #include "hw/core/sysbus.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 #include "ui/console.h"
 
@@ -30,11 +31,28 @@ struct S5L8930DisplayPipeState {
     MemoryRegion iomem;
     MemoryRegion clcd_iomem;
     QemuConsole *con;
-    qemu_irq irq;
+    /* line 0 is the pipe interrupt (42), line 1 the clcd one (41) */
+    qemu_irq irq[2];
+    QEMUTimer *vblank_timer;
+    /* vblank pulse rate in hz, 0 disables it; lines is a mask of the irq outputs it drives */
+    uint32_t vblank_hz, vblank_lines;
 
     uint32_t regs[S5L8930_DISPLAYPIPE_REGS];
     uint32_t clcd_regs[S5L8930_CLCD_REGS];
+    /* command fifo: words still expected for the packet being uploaded, the packet's token (low half of
+     * its header) and whether a commit is waiting for the next vertical blank to execute it */
+    uint32_t fifo_left, fifo_token;
+    bool fifo_commit;
     uint8_t *scratch;
+    /* framebuffer iboot would have left on screen, reapplied on every reset; stride 0 means none */
+    uint32_t boot_fb_addr, boot_fb_width, boot_fb_height, boot_fb_stride;
 };
+
+/*
+ * programs window a to scan out an xrgb8888 framebuffer, the state iboot leaves behind after it
+ * draws the logo; the board calls it once at load time and the pipe reapplies it after each reset
+ */
+void s5l8930_displaypipe_set_boot_fb(S5L8930DisplayPipeState *s, uint32_t addr,
+                                     uint32_t width, uint32_t height, uint32_t stride);
 
 #endif

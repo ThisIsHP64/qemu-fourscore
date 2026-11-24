@@ -1,9 +1,9 @@
 /*
  * QTest testcase for the Fourscore n90 board (iPhone 4, Apple A4 / S5L8930)
  *
- * Exercises the vic, pmgr, chip id, i2c (with the d1815 pmu), spi and display
- * pipe models through their mmio windows. the board skips firmware loading
- * under qtest, so the machine starts without -bios.
+ * Exercises the vic, pmgr, chip id, i2c (with the d1815 pmu and the audio
+ * parts), spi and display pipe models through their mmio windows. the board
+ * skips firmware loading under qtest, so the machine starts without -bios.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -87,6 +87,8 @@
 #define I2C_STATUS_XFER     (1u << 4)
 #define I2C_STATUS_NAK      (1u << 5)
 #define PMU_ADDR            0x74
+#define MIKEY_ADDR          0x39
+#define CODEC_ADDR          0x4a
 
 #define SPI_BASE(n)         (0x82000000ULL + (n) * 0x100000)
 #define SPI_IRQ(n)          (29 + (n))
@@ -734,6 +736,252 @@ static void test_otg_core_reset_disconnects(void)
 #define IOP_STOPPED         0x2
 #define IOP_HALT            0x10
 
+/*
+ * sdio: the iop firmware drives the host at 0x80000000 with standard sdhci
+ * registers; the bcm4329 wi-fi model is the card behind it
+ */
+#define SDIO_BASE           0x80000000ULL
+#define SDIO_IRQ            38
+#define SDHCI_BLKSIZE       0x04
+#define SDHCI_BLKCNT        0x06
+#define SDHCI_ARG           0x08
+#define SDHCI_XFERMODE      0x0c
+#define SDHCI_CMD           0x0e
+#define SDHCI_RESP0         0x10
+#define SDHCI_DATA          0x20
+#define SDHCI_PRESENT       0x24
+#define SDHCI_CLKCTL        0x2c
+#define SDHCI_SWRESET       0x2f
+#define SDHCI_NIS           0x30
+#define SDHCI_EIS           0x32
+#define SDHCI_NISEN         0x34
+#define SDHCI_NISSIG        0x38
+#define SDHCI_CAPS          0x40
+#define NIS_CMD_DONE        0x0001
+#define NIS_XFER_DONE       0x0002
+#define NIS_CARD_INT        0x0100
+/* the command flags the iop firmware uses: crc and index checks, 48 bit response */
+#define CMD_FLAGS_R5        0x1a
+#define CMD_FLAGS_DATA      0x20
+#define XFER_READ_SINGLE    0x13
+#define XFER_WRITE_SINGLE   0x03
+#define BCM_ENUM_BASE       0x18000000u
+#define BCM_ARM_CORE        2
+#define BCM_SDIOD_CORE      0x11
+
+static uint32_t sdio_cmd(QTestState *qts, uint8_t index, uint32_t arg, uint8_t flags)
+{
+    qtest_writel(qts, SDIO_BASE + SDHCI_ARG, arg);
+    qtest_writew(qts, SDIO_BASE + SDHCI_CMD, (index << 8) | flags);
+    g_assert_cmphex(qtest_readw(qts, SDIO_BASE + SDHCI_NIS) & NIS_CMD_DONE, ==, NIS_CMD_DONE);
+    g_assert_cmphex(qtest_readw(qts, SDIO_BASE + SDHCI_EIS), ==, 0);
+    qtest_writew(qts, SDIO_BASE + SDHCI_NIS, NIS_CMD_DONE);
+    return qtest_readl(qts, SDIO_BASE + SDHCI_RESP0);
+}
+
+static uint8_t sdio_cmd52(QTestState *qts, bool write, unsigned func, uint32_t addr,
+                          uint8_t data)
+{
+    uint32_t arg = ((uint32_t)write << 31) | (func << 28) | (addr << 9) | data;
+
+    return sdio_cmd(qts, 52, arg, CMD_FLAGS_R5) & 0xff;
+}
+
+/* a byte mode, incrementing cmd53 moved through the buffer data port */
+static void sdio_cmd53(QTestState *qts, bool write, unsigned func, uint32_t addr,
+                       uint8_t *buf, uint16_t len)
+{
+    uint32_t arg = ((uint32_t)write << 31) | (func << 28) | (1u << 26) | (addr << 9) |
+                   (len & 0x1ff);
+
+    qtest_writew(qts, SDIO_BASE + SDHCI_BLKSIZE, len);
+    qtest_writew(qts, SDIO_BASE + SDHCI_BLKCNT, 1);
+    qtest_writew(qts, SDIO_BASE + SDHCI_XFERMODE, write ? XFER_WRITE_SINGLE : XFER_READ_SINGLE);
+    sdio_cmd(qts, 53, arg, CMD_FLAGS_R5 | CMD_FLAGS_DATA);
+    for (uint16_t i = 0; i < len; i += 4) {
+        if (write) {
+            uint32_t v = 0;
+
+            memcpy(&v, buf + i, MIN(4, len - i));
+            qtest_writel(qts, SDIO_BASE + SDHCI_DATA, le32_to_cpu(v));
+        } else {
+            uint32_t v = cpu_to_le32(qtest_readl(qts, SDIO_BASE + SDHCI_DATA));
+
+            memcpy(buf + i, &v, MIN(4, len - i));
+        }
+    }
+    g_assert_cmphex(qtest_readw(qts, SDIO_BASE + SDHCI_NIS) & NIS_XFER_DONE, ==, NIS_XFER_DONE);
+    qtest_writew(qts, SDIO_BASE + SDHCI_NIS, NIS_XFER_DONE);
+}
+
+static void bcm_set_window(QTestState *qts, uint32_t base)
+{
+    sdio_cmd52(qts, true, 1, 0x1000a, (base >> 8) & 0x80);
+    sdio_cmd52(qts, true, 1, 0x1000b, base >> 16);
+    sdio_cmd52(qts, true, 1, 0x1000c, base >> 24);
+}
+
+static uint32_t bcm_bp_read32(QTestState *qts, uint32_t addr)
+{
+    uint8_t b[4];
+
+    bcm_set_window(qts, addr & ~0x7fffu);
+    sdio_cmd53(qts, false, 1, 0x8000 | (addr & 0x7fff), b, 4);
+    return ldl_le_p(b);
+}
+
+static void bcm_bp_write32(QTestState *qts, uint32_t addr, uint32_t v)
+{
+    uint8_t b[4];
+
+    stl_le_p(b, v);
+    bcm_set_window(qts, addr & ~0x7fffu);
+    sdio_cmd53(qts, true, 1, 0x8000 | (addr & 0x7fff), b, 4);
+}
+
+static void test_sdio_reset_and_clock(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    qtest_writeb(qts, SDIO_BASE + SDHCI_SWRESET, 1);
+    g_assert_cmphex(qtest_readb(qts, SDIO_BASE + SDHCI_SWRESET), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SDIO_BASE + SDHCI_CAPS), !=, 0);
+    /* nothing inhibited, card present */
+    g_assert_cmphex(qtest_readl(qts, SDIO_BASE + SDHCI_PRESENT) & 0x10003, ==, 0x10000);
+    /* the internal clock reports stable as soon as it is enabled */
+    qtest_writew(qts, SDIO_BASE + SDHCI_CLKCTL, 0x0101);
+    g_assert_cmphex(qtest_readw(qts, SDIO_BASE + SDHCI_CLKCTL), ==, 0x0103);
+    qtest_writew(qts, SDIO_BASE + SDHCI_CLKCTL, 0x0100);
+    g_assert_cmphex(qtest_readw(qts, SDIO_BASE + SDHCI_CLKCTL), ==, 0x0100);
+    qtest_quit(qts);
+}
+
+static void test_sdio_cmd5_ocr(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* ready, two io functions, no memory */
+    g_assert_cmphex(sdio_cmd(qts, 5, 0, 0x02), ==, 0xa0ff8000);
+    /* status bits are write one to clear */
+    g_assert_cmphex(qtest_readw(qts, SDIO_BASE + SDHCI_NIS), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_sdio_cis_manufacturer(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t cis = sdio_cmd52(qts, false, 0, 0x09, 0) |
+                   (sdio_cmd52(qts, false, 0, 0x0a, 0) << 8) |
+                   (sdio_cmd52(qts, false, 0, 0x0b, 0) << 16);
+    static const uint8_t manfid[] = { 0x20, 0x04, 0xd0, 0x02, 0x29, 0x43 };
+
+    for (unsigned i = 0; i < sizeof(manfid); i++) {
+        g_assert_cmphex(sdio_cmd52(qts, false, 0, cis + i, 0), ==, manfid[i]);
+    }
+    qtest_quit(qts);
+}
+
+static void test_sdio_backplane_chip_id(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* bcm4329 revision b1 with five cores, as the apple chip manager expects */
+    g_assert_cmphex(bcm_bp_read32(qts, BCM_ENUM_BASE), ==, 0x05034329);
+    /* every core identifies itself as broadcom in sbidhigh */
+    g_assert_cmphex(bcm_bp_read32(qts, BCM_ENUM_BASE + 0xffc) >> 16, ==, 0x4243);
+    qtest_quit(qts);
+}
+
+static void test_sdio_cdma_fifo_read(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    const uint64_t chan = 0x87000000ULL + (3 << 12);
+    const uint32_t dst = 0x41000000, entry = 0x41000100;
+    uint32_t arg = (1u << 28) | (1u << 26) | (0x8000u << 9) | 4;
+
+    bcm_set_window(qts, BCM_ENUM_BASE);
+    qtest_writel(qts, dst, 0);
+    qtest_writel(qts, entry, 0);
+    qtest_writel(qts, entry + 4, 0x103);
+    qtest_writel(qts, entry + 8, dst);
+    qtest_writel(qts, entry + 12, 4);
+    /* the firmware issues the command first and then starts channel 3 on the data port */
+    qtest_writew(qts, SDIO_BASE + SDHCI_BLKSIZE, 4);
+    qtest_writew(qts, SDIO_BASE + SDHCI_BLKCNT, 1);
+    qtest_writew(qts, SDIO_BASE + SDHCI_XFERMODE, XFER_READ_SINGLE);
+    sdio_cmd(qts, 53, arg, CMD_FLAGS_R5 | CMD_FLAGS_DATA);
+    qtest_writel(qts, chan + 0x04, 0);
+    qtest_writel(qts, chan + 0x08, SDIO_BASE + SDHCI_DATA);
+    qtest_writel(qts, chan + 0x14, entry);
+    qtest_writel(qts, chan, 0x1c0000);
+    g_assert_cmphex(qtest_readl(qts, dst), ==, 0x05034329);
+    g_assert_cmphex(qtest_readw(qts, SDIO_BASE + SDHCI_NIS) & NIS_XFER_DONE, ==, NIS_XFER_DONE);
+    qtest_quit(qts);
+}
+
+static void test_sdio_irq_signal(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* a completed command only interrupts when its signal is enabled */
+    qtest_writel(qts, SDIO_BASE + SDHCI_ARG, 0);
+    qtest_writew(qts, SDIO_BASE + SDHCI_CMD, 0x0502);
+    g_assert_false(vic_line_raw(qts, SDIO_IRQ));
+    qtest_writew(qts, SDIO_BASE + SDHCI_NISSIG, NIS_CMD_DONE);
+    g_assert_true(vic_line_raw(qts, SDIO_IRQ));
+    qtest_writew(qts, SDIO_BASE + SDHCI_NIS, NIS_CMD_DONE);
+    g_assert_false(vic_line_raw(qts, SDIO_IRQ));
+    qtest_quit(qts);
+}
+
+/* boots the model the way the host does, then exchanges one bcdc ioctl over function 2 */
+static void test_sdio_bcm_ioctl_roundtrip(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t fw[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    uint8_t frame[64] = { 0 };
+    uint8_t rx[64];
+    uint32_t arm_tml = BCM_ENUM_BASE + BCM_ARM_CORE * 0x1000 + 0xf98;
+    uint32_t sd = BCM_ENUM_BASE + BCM_SDIOD_CORE * 0x1000;
+    uint16_t flen = 12 + 16 + 4;
+
+    /* function 2 is not ready before the firmware runs */
+    sdio_cmd52(qts, true, 0, 0x02, 0x06);
+    g_assert_cmphex(sdio_cmd52(qts, false, 0, 0x03, 0), ==, 0x02);
+    bcm_set_window(qts, 0);
+    sdio_cmd53(qts, true, 1, 0, fw, sizeof(fw));
+    bcm_bp_write32(qts, arm_tml, 0x10000);
+    g_assert_cmphex(sdio_cmd52(qts, false, 0, 0x03, 0), ==, 0x06);
+
+    /* the frame indication reaches the host as the function 1 card interrupt */
+    sdio_cmd52(qts, true, 0, 0x04, 0x03);
+    bcm_bp_write32(qts, sd + 0x24, 0x40);
+    qtest_writew(qts, SDIO_BASE + SDHCI_NISEN, NIS_CARD_INT);
+
+    stw_le_p(frame, flen);
+    stw_le_p(frame + 2, ~flen);
+    frame[7] = 12;
+    stl_le_p(frame + 12, 0);            /* WLC_GET_MAGIC */
+    stl_le_p(frame + 16, 4);
+    stl_le_p(frame + 20, 7u << 16);     /* request id 7 */
+    sdio_cmd53(qts, true, 2, 0, frame, sizeof(frame));
+    g_assert_cmphex(qtest_readw(qts, SDIO_BASE + SDHCI_NIS) & NIS_CARD_INT, ==, NIS_CARD_INT);
+    g_assert_cmphex(bcm_bp_read32(qts, sd + 0x20) & 0x40, ==, 0x40);
+
+    sdio_cmd53(qts, false, 2, 0, rx, sizeof(rx));
+    g_assert_cmphex(lduw_le_p(rx), ==, flen);
+    g_assert_cmphex(lduw_le_p(rx + 2), ==, (uint16_t)~flen);
+    g_assert_cmphex(rx[5] & 0x0f, ==, 0);
+    g_assert_cmphex(ldl_le_p(rx + 12 + 8) >> 16, ==, 7);
+    g_assert_cmphex(ldl_le_p(rx + 12 + 12), ==, 0);
+    g_assert_cmphex(ldl_le_p(rx + 12 + 16), ==, 0x14e46c77);
+
+    /* once drained and acknowledged, the interrupt drops */
+    bcm_bp_write32(qts, sd + 0x20, 0x40);
+    g_assert_cmphex(qtest_readw(qts, SDIO_BASE + SDHCI_NIS) & NIS_CARD_INT, ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_iop_halt_and_run(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -1118,6 +1366,113 @@ static void test_i2c_nak_absent_address(void)
     qtest_quit(qts);
 }
 
+/* ------------------------------------------------- audio parts on i2c0 */
+
+static void test_i2c_mikey_reset_sequence(void)
+{
+    static const uint8_t reset = 0x80, config = 0x21;
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t got = 0xff;
+
+    /* the driver reports "could not reset Mikey" unless these two writes ack */
+    i2c_write_data(qts, 0, MIKEY_ADDR, 0x01, &reset, 1);
+    g_assert_cmphex(i2c_status(qts, 0) & I2C_STATUS_NAK, ==, 0);
+    qtest_writeb(qts, I2C_BASE(0) + I2C_STATUS, 0xff);
+    i2c_write_data(qts, 0, MIKEY_ADDR, 0x04, &config, 1);
+    g_assert_cmphex(i2c_status(qts, 0) & I2C_STATUS_NAK, ==, 0);
+    qtest_writeb(qts, I2C_BASE(0) + I2C_STATUS, 0xff);
+
+    i2c_read_data(qts, 0, MIKEY_ADDR, 0x04, &got, 1);
+    g_assert_cmphex(i2c_status(qts, 0) & I2C_STATUS_NAK, ==, 0);
+    g_assert_cmphex(got, ==, config);
+    qtest_quit(qts);
+}
+
+static void test_i2c_mikey_reports_no_headset(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t got[3] = { 0xff, 0xff, 0xff };
+
+    /* buttons (0x0a), unused 0x0b and status (0x0c) all read zero at power on */
+    i2c_read_data(qts, 0, MIKEY_ADDR, 0x0a, got, sizeof(got));
+    g_assert_cmphex(i2c_status(qts, 0) & I2C_STATUS_NAK, ==, 0);
+    g_assert_cmphex(got[0], ==, 0);
+    g_assert_cmphex(got[2], ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_i2c_codec_burst_readback(void)
+{
+    static const uint8_t vals[3] = { 0x80, 0x3f, 0x40 };
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t got[3] = { 0 };
+
+    /* the register pointer auto increments across a burst in both directions */
+    i2c_write_data(qts, 0, CODEC_ADDR, 0x06, vals, sizeof(vals));
+    g_assert_cmphex(i2c_status(qts, 0) & I2C_STATUS_NAK, ==, 0);
+    qtest_writeb(qts, I2C_BASE(0) + I2C_STATUS, 0xff);
+    i2c_read_data(qts, 0, CODEC_ADDR, 0x06, got, sizeof(got));
+    g_assert_cmphex(i2c_status(qts, 0) & I2C_STATUS_NAK, ==, 0);
+    g_assert_cmpmem(got, sizeof(got), vals, sizeof(vals));
+
+    /* the first register the driver reads is acked even before any write */
+    i2c_read_data(qts, 0, CODEC_ADDR, 0x05, got, 1);
+    g_assert_cmphex(i2c_status(qts, 0) & I2C_STATUS_NAK, ==, 0);
+    g_assert_cmphex(got[0], ==, 0);
+    qtest_quit(qts);
+}
+
+/* ------------------------------------------------------------------ i2s */
+
+#define I2S_BASE(n)         (0x84500400 + (n) * 0x1000)
+#define I2S_CONTROL_RUNNING (1u << 1)
+
+static void test_i2s_running_after_mode_write(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    for (unsigned n = 0; n < 3; n++) {
+        /* idle until the driver programs a mode */
+        g_assert_cmphex(qtest_readl(qts, I2S_BASE(n)), ==, 0);
+        qtest_writel(qts, I2S_BASE(n), 0x34);
+        g_assert_cmphex(qtest_readl(qts, I2S_BASE(n)), ==, 0x34 | I2S_CONTROL_RUNNING);
+        /* stopping the interface clears the status again */
+        qtest_writel(qts, I2S_BASE(n), 0);
+        g_assert_cmphex(qtest_readl(qts, I2S_BASE(n)), ==, 0);
+        /* the status bit alone cannot be written by the host */
+        qtest_writel(qts, I2S_BASE(n), I2S_CONTROL_RUNNING);
+        g_assert_cmphex(qtest_readl(qts, I2S_BASE(n)), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
+static void test_i2s_config_readback(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    qtest_writel(qts, I2S_BASE(0) + 0x410, 0x300);
+    g_assert_cmphex(qtest_readl(qts, I2S_BASE(0) + 0x410), ==, 0x300);
+    /* the controllers are independent */
+    g_assert_cmphex(qtest_readl(qts, I2S_BASE(1) + 0x410), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_i2c_audio_parts_only_on_bus0(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t got;
+
+    for (unsigned n = 1; n < 3; n++) {
+        i2c_read_data(qts, n, MIKEY_ADDR, 0x0c, &got, 1);
+        g_assert_cmphex(i2c_status(qts, n) & I2C_STATUS_NAK, ==, I2C_STATUS_NAK);
+        qtest_writeb(qts, I2C_BASE(n) + I2C_STATUS, 0xff);
+        i2c_read_data(qts, n, CODEC_ADDR, 0x05, &got, 1);
+        g_assert_cmphex(i2c_status(qts, n) & I2C_STATUS_NAK, ==, I2C_STATUS_NAK);
+        qtest_writeb(qts, I2C_BASE(n) + I2C_STATUS, 0xff);
+    }
+    qtest_quit(qts);
+}
+
 static void test_i2c_other_buses_have_no_pmu(void)
 {
     static const uint8_t val = 0x77;
@@ -1337,6 +1692,128 @@ static void test_displaypipe_regfile(void)
     qtest_quit(qts);
 }
 
+/*
+ * program window a over a framebuffer written into dram and read the pixels back through the
+ * console with screendump: this is the path the boot logo takes to the host window
+ */
+#define DP_WIN_A            0x4000
+#define DP_WIN_CTRL         0x40
+#define DP_WIN_ADDR         0x44
+#define DP_WIN_STRIDE       0x48
+#define DP_WIN_SIZE         0x60
+#define DP_PPM_HEADER       "P6\n640 960\n255\n"
+#define DP_FB_ADDR          0x5f000000ULL
+
+static void dp_dump(QTestState *qts, uint8_t **ppm, gsize *len)
+{
+    g_autofree char *path = NULL;
+    g_autoptr(GError) err = NULL;
+    int fd = g_file_open_tmp("n90-screendump-XXXXXX", &path, &err);
+
+    g_assert_no_error(err);
+    close(fd);
+    g_free(qtest_hmp(qts, "screendump %s", path));
+    g_assert_true(g_file_get_contents(path, (gchar **)ppm, len, &err));
+    unlink(path);
+    g_assert_cmpuint(*len, ==, strlen(DP_PPM_HEADER) + 640 * 960 * 3);
+    g_assert_cmpint(memcmp(*ppm, DP_PPM_HEADER, strlen(DP_PPM_HEADER)), ==, 0);
+}
+
+static void test_displaypipe_scanout(void)
+{
+    /* xrgb8888 little endian is b, g, r, x in memory */
+    static const uint8_t px[] = { 0x10, 0x20, 0x30, 0x00, 0xa0, 0xb0, 0xc0, 0x00 };
+    QTestState *qts = qtest_init(N90_ARGS);
+    g_autofree uint8_t *ppm = NULL;
+    uint8_t *rgb;
+    gsize len;
+
+    dp_dump(qts, &ppm, &len);
+    rgb = ppm + strlen(DP_PPM_HEADER);
+    for (unsigned i = 0; i < 640 * 960 * 3; i++) {
+        g_assert_cmpuint(rgb[i], ==, 0);
+    }
+    g_free(ppm);
+    ppm = NULL;
+
+    qtest_memwrite(qts, DP_FB_ADDR, px, sizeof(px));
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_ADDR, DP_FB_ADDR);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_STRIDE, 640 * 4);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_SIZE, (2u << 16) | 1);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_CTRL, 1);
+    dp_dump(qts, &ppm, &len);
+    rgb = ppm + strlen(DP_PPM_HEADER);
+    g_assert_cmphex(rgb[0], ==, 0x30);
+    g_assert_cmphex(rgb[1], ==, 0x20);
+    g_assert_cmphex(rgb[2], ==, 0x10);
+    g_assert_cmphex(rgb[3], ==, 0xc0);
+    g_assert_cmphex(rgb[4], ==, 0xb0);
+    g_assert_cmphex(rgb[5], ==, 0xa0);
+    /* outside the window size the panel stays black, as does the second row */
+    g_assert_cmphex(rgb[6], ==, 0);
+    g_assert_cmphex(rgb[640 * 3], ==, 0);
+    g_free(ppm);
+    ppm = NULL;
+
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_CTRL, 0);
+    dp_dump(qts, &ppm, &len);
+    g_assert_cmphex(ppm[strlen(DP_PPM_HEADER)], ==, 0);
+    qtest_quit(qts);
+}
+
+/* the pipe latches a vertical blank bit at 60 hz that the guest acknowledges by writing it back */
+#define DP_INT_STATUS  0x102c
+
+static void test_displaypipe_vblank(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 0);
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 1);
+    /* writing a zero acknowledges nothing, writing the bit clears it until the next frame */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_INT_STATUS, 0);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 1);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_INT_STATUS, 1);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 0);
+    qtest_clock_step(qts, 20 * SCALE_MS);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 1);
+    qtest_quit(qts);
+}
+
+/* a committed command fifo packet executes on the next blank: the token shows up and status bit 8 is set */
+#define DP_FIFO_COMMIT  0x1034
+#define DP_FIFO_DATA    0x103c
+#define DP_FIFO_TOKEN   0x1048
+
+static void test_displaypipe_fifo(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* header: magic, two words, token 0x0009; the words are not parsed as headers even if they look like one */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0xa0020009);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0x00012044);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0xa1234567);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_FIFO_TOKEN), ==, 0);
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    /* without a commit nothing completes and only the blank bit is set */
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_FIFO_TOKEN), ==, 0);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_INT_STATUS, 1);
+
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_COMMIT, 8);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_FIFO_TOKEN), ==, 0);
+    qtest_clock_step(qts, 20 * SCALE_MS);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 0x101);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_FIFO_TOKEN), ==, 9);
+    /* acknowledging the blank bit leaves the completion bit until it is acknowledged itself */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_INT_STATUS, 1);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 0x100);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_INT_STATUS, 0x100);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 0);
+    qtest_quit(qts);
+}
+
 /* ---------------------------------------------------------------- fmi */
 
 #define FMI_BASE            0x81200000ULL
@@ -1524,6 +2001,17 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/cdma/flush-then-abort", test_cdma_flush_then_abort);
     qtest_add_func("/fourscore-n90/cdma/plain-abort-clears-flush",
                    test_cdma_plain_abort_clears_flush);
+    qtest_add_func("/fourscore-n90/i2c/mikey-reset-sequence",
+                   test_i2c_mikey_reset_sequence);
+    qtest_add_func("/fourscore-n90/i2c/mikey-no-headset",
+                   test_i2c_mikey_reports_no_headset);
+    qtest_add_func("/fourscore-n90/i2c/codec-burst-readback",
+                   test_i2c_codec_burst_readback);
+    qtest_add_func("/fourscore-n90/i2c/audio-parts-only-on-bus0",
+                   test_i2c_audio_parts_only_on_bus0);
+    qtest_add_func("/fourscore-n90/i2s/running-after-mode-write",
+                   test_i2s_running_after_mode_write);
+    qtest_add_func("/fourscore-n90/i2s/config-readback", test_i2s_config_readback);
     qtest_add_func("/fourscore-n90/i2c/nak-absent-address",
                    test_i2c_nak_absent_address);
     qtest_add_func("/fourscore-n90/i2c/other-buses-have-no-pmu",
@@ -1544,11 +2032,24 @@ int main(int argc, char **argv)
 
     qtest_add_func("/fourscore-n90/displaypipe/regfile",
                    test_displaypipe_regfile);
+    qtest_add_func("/fourscore-n90/displaypipe/scanout",
+                   test_displaypipe_scanout);
+    qtest_add_func("/fourscore-n90/displaypipe/vblank",
+                   test_displaypipe_vblank);
+    qtest_add_func("/fourscore-n90/displaypipe/fifo",
+                   test_displaypipe_fifo);
 
     qtest_add_func("/fourscore-n90/otg/connects-when-reset-irq-unmasked",
                    test_otg_connects_when_reset_irq_unmasked);
     qtest_add_func("/fourscore-n90/otg/soft-disconnect-blocks-connect",
                    test_otg_soft_disconnect_blocks_connect);
+    qtest_add_func("/fourscore-n90/sdio/reset-and-clock", test_sdio_reset_and_clock);
+    qtest_add_func("/fourscore-n90/sdio/cmd5-ocr", test_sdio_cmd5_ocr);
+    qtest_add_func("/fourscore-n90/sdio/cis-manufacturer", test_sdio_cis_manufacturer);
+    qtest_add_func("/fourscore-n90/sdio/backplane-chip-id", test_sdio_backplane_chip_id);
+    qtest_add_func("/fourscore-n90/sdio/cdma-fifo-read", test_sdio_cdma_fifo_read);
+    qtest_add_func("/fourscore-n90/sdio/irq-signal", test_sdio_irq_signal);
+    qtest_add_func("/fourscore-n90/sdio/bcm-ioctl-roundtrip", test_sdio_bcm_ioctl_roundtrip);
     qtest_add_func("/fourscore-n90/iop/halt-and-run", test_iop_halt_and_run);
     qtest_add_func("/fourscore-n90/iop/registers-store-values",
                    test_iop_registers_store_values);

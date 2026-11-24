@@ -58,6 +58,16 @@ struct FourscoreN90MachineState {
 #define BUNDLE_SEGMENT_BYTES 8
 #define BUNDLE_MAX_SEGMENTS 64
 
+/* boot_args layout (kernelboot.py): 6 word video block at offset 20, then base, display, stride, w, h, depth */
+#define BOOT_ARGS_BYTES      320
+#define BOOT_ARGS_VIDEO      20
+#define BOOT_VIDEO_BASE      0
+#define BOOT_VIDEO_STRIDE    8
+#define BOOT_VIDEO_WIDTH     12
+#define BOOT_VIDEO_HEIGHT    16
+#define BOOT_VIDEO_DEPTH     20
+#define BOOT_VIDEO_XRGB_BITS 32
+
 /*
  * iboot refuses to run ("this unit is not supported") unless bits 15:10 of the
  * high ecid word exceed 16, so the synthetic default has to satisfy that.
@@ -83,6 +93,24 @@ static bool n90_in_dram(uint64_t addr, uint64_t len)
 {
     return addr >= S5L8930_DRAM_BASE && len <= N90_DRAM_SIZE &&
            addr - S5L8930_DRAM_BASE <= N90_DRAM_SIZE - len;
+}
+
+/* reads the video block of the boot_args segment; only a sane xrgb8888 mode inside dram is shown */
+static void n90_parse_boot_fb(FourscoreN90MachineState *m, const uint8_t *args)
+{
+    const uint8_t *video = args + BOOT_ARGS_VIDEO;
+    uint32_t base = ldl_le_p(video + BOOT_VIDEO_BASE);
+    uint32_t stride = ldl_le_p(video + BOOT_VIDEO_STRIDE);
+    uint32_t width = ldl_le_p(video + BOOT_VIDEO_WIDTH);
+    uint32_t height = ldl_le_p(video + BOOT_VIDEO_HEIGHT);
+    uint32_t depth = ldl_le_p(video + BOOT_VIDEO_DEPTH);
+
+    if (!base || depth != BOOT_VIDEO_XRGB_BITS || width == 0 || height == 0 ||
+        width > N90_PANEL_WIDTH || height > N90_PANEL_HEIGHT || stride < width * 4 ||
+        !n90_in_dram(base, (uint64_t)stride * height)) {
+        return;
+    }
+    s5l8930_displaypipe_set_boot_fb(&m->soc->displaypipe, base, width, height, stride);
 }
 
 /* loads every segment of a kernel-prep bundle and arms the reset hook; all fields are untrusted */
@@ -131,6 +159,9 @@ static bool n90_load_bundle(FourscoreN90MachineState *m, Error **errp)
         if (seg_len) {
             name = g_strdup_printf("bundle%u", i);
             rom_add_blob_fixed(name, data + data_off, seg_len, phys);
+        }
+        if (phys == r0 && seg_len >= BOOT_ARGS_BYTES) {
+            n90_parse_boot_fb(m, data + data_off);
         }
         data_off += seg_len;
     }

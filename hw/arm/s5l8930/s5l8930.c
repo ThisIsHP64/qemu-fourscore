@@ -19,6 +19,10 @@
 #include "system/address-spaces.h"
 #include "hw/arm/s5l8930/s5l8930.h"
 #include "system/system.h"
+#include "system/reset.h"
+#include "hw/arm/s5l8930/sdhci.h"
+#include "hw/arm/s5l8930/sdio-card.h"
+#include "hw/arm/s5l8930/bcm4329.h"
 #include "chardev/char.h"
 
 static const struct {
@@ -59,6 +63,11 @@ static void s5l8930_init(Object *obj)
         g_autofree char *name = g_strdup_printf("spi%d", i);
 
         object_initialize_child(obj, name, &s->spi[i], TYPE_S5L8930_SPI);
+    }
+    for (int i = 0; i < S5L8930_NUM_I2S; i++) {
+        g_autofree char *name = g_strdup_printf("i2s%d", i);
+
+        object_initialize_child(obj, name, &s->i2s[i], TYPE_S5L8930_I2S);
     }
 }
 
@@ -164,6 +173,13 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
                            s5l8930_irq(s, S5L8930_SPI_IRQ(i)));
     }
 
+    /* the audio engine never starts while the i2s interfaces read back idle */
+    for (int i = 0; i < S5L8930_NUM_I2S; i++) {
+        if (!s5l8930_map(SYS_BUS_DEVICE(&s->i2s[i]), S5L8930_I2S_BASE(i), errp)) {
+            return;
+        }
+    }
+
     for (int i = 0; i < S5L8930_NUM_I2C; i++) {
         if (!s5l8930_map(SYS_BUS_DEVICE(&s->i2c[i]), S5L8930_I2C_BASE(i), errp)) {
             return;
@@ -177,6 +193,8 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->displaypipe), 1, S5L8930_CLCD_BASE);
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->displaypipe), 0,
                        s5l8930_irq(s, S5L8930_DISPLAYPIPE_IRQ));
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->displaypipe), 1,
+                       s5l8930_irq(s, S5L8930_CLCD_IRQ));
 
     {
         DeviceState *dsim = qdev_new("s5l8930-dsim");
@@ -239,6 +257,31 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
     }
     s5l8930_fmi_connect_cdma(&s->fmi, &s->cdma);
 
+    /*
+     * the wi-fi chip is the only card on the sdio host; the iop firmware drives the
+     * host and streams data through cdma, and the card has no bus, so it joins the
+     * reset tree on its own
+     */
+    {
+        DeviceState *wlan = qdev_new(TYPE_BCM4329);
+        DeviceState *sdhci = qdev_new(TYPE_S5L8930_SDHCI);
+
+        object_property_add_child(OBJECT(dev), "wlan", OBJECT(wlan));
+        if (!qdev_realize_and_unref(wlan, NULL, errp)) {
+            return;
+        }
+        qemu_register_resettable(OBJECT(wlan));
+        object_property_add_child(OBJECT(dev), "sdhci", OBJECT(sdhci));
+        object_property_set_link(OBJECT(sdhci), "card", OBJECT(wlan), &error_abort);
+        if (!s5l8930_map(SYS_BUS_DEVICE(sdhci), S5L8930_SDIO_BASE, errp)) {
+            return;
+        }
+        qdev_connect_gpio_out_named(wlan, S5L8930_SDIO_CARD_IRQ, 0,
+                                    qdev_get_gpio_in_named(sdhci, S5L8930_SDIO_CARD_IRQ, 0));
+        s5l8930_connect_shared_irq(s, SYS_BUS_DEVICE(sdhci), 0, S5L8930_SDIO_IRQ);
+        s5l8930_sdhci_connect_cdma(S5L8930_SDHCI(sdhci), &s->cdma, S5L8930_SDIO_BASE);
+    }
+
     /* the pmu is soldered to i2c0 on every a4 board, so the soc owns it */
     {
         I2CSlave *pmu = i2c_slave_create_simple(s->i2c[S5L8930_PMU_I2C_BUS].bus,
@@ -249,6 +292,15 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
                                     qdev_get_gpio_in_named(s->gpio, "pin",
                                                            S5L8930_PMU_GPIO_PIN));
     }
+
+    /*
+     * the headset controller must acknowledge its reset, otherwise it never
+     * publishes and the codec driver that references it stalls before probing
+     */
+    i2c_slave_create_simple(s->i2c[S5L8930_AUDIO_I2C_BUS].bus, "cd3282-mikey",
+                            S5L8930_MIKEY_I2C_ADDR);
+    i2c_slave_create_simple(s->i2c[S5L8930_AUDIO_I2C_BUS].bus, "cs42l61-codec",
+                            S5L8930_CODEC_I2C_ADDR);
 
     /*
      * apple's uart shares the samsung register layout but reports interrupts through

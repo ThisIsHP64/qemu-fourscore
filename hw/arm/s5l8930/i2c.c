@@ -23,6 +23,7 @@
 #include "qemu/module.h"
 #include "migration/vmstate.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/arm/s5l8930/i2c.h"
 
 #define I2C_ADDR      0x00
@@ -47,8 +48,25 @@ static void i2c_update_irq(S5L8930I2CState *s)
     qemu_set_irq(s->irq, (s->status & STATUS_EVENTS) != 0);
 }
 
+/* bytes are a copy of the tx fifo for writes and the received bytes for reads */
+static void i2c_log_transfer(S5L8930I2CState *s, uint8_t cmd, bool nak,
+                             const uint8_t *data, uint32_t len)
+{
+    const char *name = object_get_canonical_path_component(OBJECT(s));
+    g_autoptr(GString) bytes = g_string_new(NULL);
+
+    for (uint32_t i = 0; i < len; i++) {
+        g_string_append_printf(bytes, " %02x", data[i]);
+    }
+    qemu_log("%s: %s addr 0x%02x reg 0x%02x%s%s\n", name ? name : "i2c",
+             cmd == CMD_WRITE ? "write" : "read ", s->addr, s->subaddr,
+             nak ? " nak" : "", bytes->str);
+}
+
 static void i2c_execute(S5L8930I2CState *s, uint8_t cmd)
 {
+    uint8_t logged[S5L8930_I2C_FIFO_DEPTH];
+    uint32_t nlogged = 0;
     bool nak;
 
     if (cmd != CMD_READ && cmd != CMD_WRITE) {
@@ -59,16 +77,25 @@ static void i2c_execute(S5L8930I2CState *s, uint8_t cmd)
     nak = i2c_start_send(s->bus, s->addr) || i2c_send(s->bus, s->subaddr);
     if (!nak && cmd == CMD_WRITE) {
         while (!fifo8_is_empty(&s->tx_fifo) && !nak) {
-            nak = i2c_send(s->bus, fifo8_pop(&s->tx_fifo));
+            uint8_t b = fifo8_pop(&s->tx_fifo);
+
+            logged[nlogged++] = b;
+            nak = i2c_send(s->bus, b);
         }
     }
     if (!nak && cmd == CMD_READ && s->count) {
         nak = i2c_start_recv(s->bus, s->addr);
-        for (unsigned i = 0; !nak && i < s->count; i++) {
-            fifo8_push(&s->rx_fifo, i2c_recv(s->bus));
+        for (unsigned i = 0; !nak && i < s->count && !fifo8_is_full(&s->rx_fifo); i++) {
+            uint8_t b = i2c_recv(s->bus);
+
+            logged[nlogged++] = b;
+            fifo8_push(&s->rx_fifo, b);
         }
     }
     i2c_end_transfer(s->bus);
+    if (s->debug) {
+        i2c_log_transfer(s, cmd, nak, logged, nlogged);
+    }
     fifo8_reset(&s->tx_fifo);
     s->status |= STATUS_DONE | (nak ? STATUS_NAK : STATUS_XFER);
     i2c_update_irq(s);
@@ -214,6 +241,10 @@ static const VMStateDescription i2c_vmstate = {
     },
 };
 
+static const Property i2c_properties[] = {
+    DEFINE_PROP_BOOL("debug", S5L8930I2CState, debug, false),
+};
+
 static void i2c_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -222,6 +253,7 @@ static void i2c_class_init(ObjectClass *klass, const void *data)
     rc->phases.hold = i2c_reset_hold;
     rc->phases.exit = i2c_reset_exit;
     dc->vmsd = &i2c_vmstate;
+    device_class_set_props(dc, i2c_properties);
     dc->user_creatable = false;
 }
 

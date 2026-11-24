@@ -33,6 +33,9 @@ struct S5L8930I2CState {
     uint8_t subaddr;
     uint8_t control;
     uint8_t count;
+
+    /* log every transfer under plain qemu_log, for finding what drivers expect */
+    bool debug;
 };
 
 #endif

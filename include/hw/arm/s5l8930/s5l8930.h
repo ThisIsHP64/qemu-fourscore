@@ -13,6 +13,7 @@
 #include "hw/arm/s5l8930/pmgr.h"
 #include "hw/arm/s5l8930/vic.h"
 #include "hw/arm/s5l8930/spi.h"
+#include "hw/arm/s5l8930/i2s.h"
 #include "hw/arm/s5l8930/chipid.h"
 #include "hw/arm/s5l8930/i2c.h"
 #include "hw/arm/s5l8930/displaypipe.h"
@@ -47,6 +48,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930State, S5L8930)
 #define S5L8930_FMI_BASE(n)     (0x81200000 + (n) * 0x100000)
 #define S5L8930_FMI_IRQ(n)      (0x22 + (n))
 #define S5L8930_DISPLAYPIPE_IRQ 42
+#define S5L8930_CLCD_IRQ        41
 #define S5L8930_CLCD_BASE       0x89200000
 #define S5L8930_DSIM_BASE       0x89500000
 #define S5L8930_DSIM_IRQ        40
@@ -68,9 +70,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930State, S5L8930)
 #define S5L8930_I2C_BASE(n)     (0x83200000 + (n) * 0x100000)
 #define S5L8930_I2C_IRQ(n)      (19 + (n))
 #define S5L8930_NUM_I2C         3
+#define S5L8930_I2S_BASE(n)     (0x84500400 + (n) * 0x1000)
+#define S5L8930_NUM_I2S         3
 #define S5L8930_PMU_I2C_BUS     0
 #define S5L8930_PMU_I2C_ADDR    0x74
 #define S5L8930_PMU_GPIO_PIN    13
+/* audio parts on i2c0, addresses from the n90 device tree */
+#define S5L8930_AUDIO_I2C_BUS   0
+#define S5L8930_MIKEY_I2C_ADDR  0x39
+#define S5L8930_CODEC_I2C_ADDR  0x4a
+/* sdio host of the bcm4329 wi-fi chip, device tree /arm-io/sdio */
+#define S5L8930_SDIO_BASE       0x80000000
+#define S5L8930_SDIO_IRQ        38
 
 #define S5L8930_MAX_SHARED_IRQS 64
 
@@ -105,6 +116,7 @@ struct S5L8930State {
     S5L8930CDMAState cdma;
     S5L8930FMIState fmi;
     S5L8930SPIState spi[S5L8930_NUM_SPI];
+    S5L8930I2SState i2s[S5L8930_NUM_I2S];
 
     /* provided by the board so ram size stays a machine property */
     MemoryRegion *dram;
