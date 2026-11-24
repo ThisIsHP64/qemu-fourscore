@@ -233,6 +233,20 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
         s->gpio = gpio;
     }
     {
+        /* host keys stand in for the five buttons wired to gpio port 0 */
+        DeviceState *keys = qdev_new("fourscore-button-keys");
+
+        object_property_add_child(OBJECT(dev), "button-keys", OBJECT(keys));
+        if (!qdev_realize_and_unref(keys, NULL, errp)) {
+            return;
+        }
+        qemu_register_resettable(OBJECT(keys));
+        for (int n = 0; n < 5; n++) {
+            qdev_connect_gpio_out_named(keys, "button", n,
+                                        qdev_get_gpio_in_named(s->gpio, "button", n));
+        }
+    }
+    {
         DeviceState *iop = qdev_new("s5l8930-iop");
 
         object_property_add_child(OBJECT(dev), "iop", OBJECT(iop));

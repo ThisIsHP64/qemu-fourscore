@@ -1204,6 +1204,178 @@ static void test_gpio_ic_level_follows_pmu_event(void)
     qtest_quit(qts);
 }
 
+/* ---------------------------------------------------- buttons through the gpio ic */
+
+#define GPIO_PIN_BOTH_CFG   0xc
+#define BTN_HOME            0
+#define BTN_HOLD            1
+#define BTN_VOLUP           2
+#define BTN_VOLDOWN         3
+#define BTN_RINGER          4
+
+static void button_set(QTestState *qts, int n, int pressed)
+{
+    qtest_set_irq_in(qts, SOC_PATH "/gpio", "button", n, pressed);
+}
+
+/* bit 0 of a pin word is the board level, and the buttons are active low */
+static bool button_pin_high(QTestState *qts, int n)
+{
+    return qtest_readl(qts, GPIO_BASE + 4 * n) & 1;
+}
+
+static void host_key(QTestState *qts, const char *qcode, bool down)
+{
+    qtest_qmp_assert_success(qts,
+        "{'execute': 'input-send-event', 'arguments': {'events': ["
+        "{'type': 'key', 'data': {'down': %i,"
+        " 'key': {'type': 'qcode', 'data': %s}}}]}}",
+        down, qcode);
+}
+
+static void test_gpio_button_edges_latch(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t bit = 1u << BTN_VOLUP;
+
+    qtest_writel(qts, GPIO_BASE + 4 * BTN_VOLUP, GPIO_PIN_BOTH_CFG);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, bit);
+    g_assert_false(vic_line_raw(qts, GPIO_IRQ));
+
+    button_set(qts, BTN_VOLUP, 1);
+    g_assert_false(button_pin_high(qts, BTN_VOLUP));
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
+    g_assert_true(vic_line_raw(qts, GPIO_IRQ));
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
+    g_assert_false(vic_line_raw(qts, GPIO_IRQ));
+
+    /* a both edge pin interrupts on the release as well */
+    button_set(qts, BTN_VOLUP, 0);
+    g_assert_true(button_pin_high(qts, BTN_VOLUP));
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
+    g_assert_false(vic_line_raw(qts, GPIO_IRQ));
+    qtest_quit(qts);
+}
+
+static void test_gpio_button_masked_is_quiet(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    qtest_writel(qts, GPIO_BASE + 4 * BTN_HOME, GPIO_PIN_BOTH_CFG);
+    button_set(qts, BTN_HOME, 1);
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, 0);
+    g_assert_false(vic_line_raw(qts, GPIO_IRQ));
+    /* the latched edge shows up once the driver unmasks the pin */
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, 1u << BTN_HOME);
+    g_assert_true(vic_line_raw(qts, GPIO_IRQ));
+    qtest_quit(qts);
+}
+
+static void test_gpio_button_level_pin_holds(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t bit = 1u << BTN_VOLDOWN;
+
+    qtest_writel(qts, GPIO_BASE + 4 * BTN_VOLDOWN, GPIO_PIN_LEVEL_CFG);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, bit);
+    button_set(qts, BTN_VOLDOWN, 1);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
+    button_set(qts, BTN_VOLDOWN, 0);
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, 0);
+    g_assert_false(vic_line_raw(qts, GPIO_IRQ));
+    qtest_quit(qts);
+}
+
+static void test_gpio_boot_hold_release_is_clean(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* the power button is held at power on, then let go while the ic is unconfigured */
+    g_assert_false(button_pin_high(qts, BTN_HOLD));
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, 1u << BTN_HOLD);
+    qtest_clock_step(qts, 4 * NANOSECONDS_PER_SECOND);
+    g_assert_true(button_pin_high(qts, BTN_HOLD));
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, 0);
+    g_assert_false(vic_line_raw(qts, GPIO_IRQ));
+    qtest_quit(qts);
+}
+
+static void test_button_keys_follow_host_keys(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t bit = 1u << BTN_VOLDOWN;
+
+    qtest_writel(qts, GPIO_BASE + 4 * BTN_VOLDOWN, GPIO_PIN_BOTH_CFG);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, bit);
+
+    host_key(qts, "pgdn", true);
+    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
+    host_key(qts, "pgdn", false);
+    /* a tap is stretched so the guest's deferred handler still sees it pressed */
+    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
+    qtest_clock_step(qts, 400 * SCALE_MS);
+    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
+    qtest_clock_step(qts, 101 * SCALE_MS);
+    g_assert_true(button_pin_high(qts, BTN_VOLDOWN));
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
+
+    /* keys that are not buttons change nothing */
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
+    host_key(qts, "a", true);
+    host_key(qts, "a", false);
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_button_keys_long_hold_releases_at_once(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    host_key(qts, "end", true);
+    qtest_clock_step(qts, 3 * NANOSECONDS_PER_SECOND);
+    host_key(qts, "end", false);
+    g_assert_true(button_pin_high(qts, BTN_HOLD));
+    qtest_quit(qts);
+}
+
+static void test_button_keys_repress_extends_tap(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* the boot hold of the power button must be over before it is tested */
+    qtest_clock_step(qts, 4 * NANOSECONDS_PER_SECOND);
+    host_key(qts, "home", true);
+    host_key(qts, "home", false);
+    qtest_clock_step(qts, 300 * SCALE_MS);
+    host_key(qts, "home", true);
+    qtest_clock_step(qts, 300 * SCALE_MS);
+    /* the first tap's release timer must not cut the second press short */
+    g_assert_false(button_pin_high(qts, BTN_HOME));
+    host_key(qts, "home", false);
+    qtest_clock_step(qts, 1 * NANOSECONDS_PER_SECOND);
+    g_assert_true(button_pin_high(qts, BTN_HOME));
+    qtest_quit(qts);
+}
+
+static void test_button_keys_ringer_toggles(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    g_assert_true(button_pin_high(qts, BTN_RINGER));
+    host_key(qts, "r", true);
+    host_key(qts, "r", false);
+    /* the switch stays flipped after the key is released */
+    g_assert_false(button_pin_high(qts, BTN_RINGER));
+    host_key(qts, "r", true);
+    host_key(qts, "r", false);
+    g_assert_true(button_pin_high(qts, BTN_RINGER));
+    qtest_quit(qts);
+}
+
 /* uart: apple's interrupt flags live in utrstat and are enabled through ucon */
 #define UART_BASE(n)        (0x82500000ULL + (n) * 0x100000)
 #define UART_IRQ(n)         (22 + (n))
@@ -2290,6 +2462,22 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/gpio-ic/edge-ack", test_gpio_ic_edge_ack);
     qtest_add_func("/fourscore-n90/gpio-ic/level-follows-pmu-event",
                    test_gpio_ic_level_follows_pmu_event);
+    qtest_add_func("/fourscore-n90/gpio-ic/button-edges-latch",
+                   test_gpio_button_edges_latch);
+    qtest_add_func("/fourscore-n90/gpio-ic/button-masked-is-quiet",
+                   test_gpio_button_masked_is_quiet);
+    qtest_add_func("/fourscore-n90/gpio-ic/button-level-pin-holds",
+                   test_gpio_button_level_pin_holds);
+    qtest_add_func("/fourscore-n90/gpio-ic/boot-hold-release-is-clean",
+                   test_gpio_boot_hold_release_is_clean);
+    qtest_add_func("/fourscore-n90/button-keys/follow-host-keys",
+                   test_button_keys_follow_host_keys);
+    qtest_add_func("/fourscore-n90/button-keys/long-hold-releases-at-once",
+                   test_button_keys_long_hold_releases_at_once);
+    qtest_add_func("/fourscore-n90/button-keys/repress-extends-tap",
+                   test_button_keys_repress_extends_tap);
+    qtest_add_func("/fourscore-n90/button-keys/ringer-toggles",
+                   test_button_keys_ringer_toggles);
     qtest_add_func("/fourscore-n90/uart/idle-state", test_uart_idle_state);
     qtest_add_func("/fourscore-n90/uart/unmasked-idle-port-is-quiet",
                    test_uart_unmasked_idle_port_is_quiet);

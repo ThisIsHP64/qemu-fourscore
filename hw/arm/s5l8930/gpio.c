@@ -48,6 +48,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930GPIOState, S5L8930_GPIO)
 #define GPIO_IC_PINS     (GPIO_IC_GROUPS * 32)
 #define PIN_TYPE_MASK    0xc
 #define PIN_TYPE_LEVEL   0x4
+#define PIN_TYPE_BOTH    0xc
 #define PIN_LEVEL        (1u << 0)
 #define PIN_MODE_MASK    0xe
 #define PIN_MODE_OUTPUT  0x2
@@ -202,12 +203,36 @@ static const MemoryRegionOps gpio_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/*
+ * a button changed state. the driver configures every button pin for both edges
+ * (config bits 3:2 == 3), so a press and a release each latch an edge and the
+ * driver reads the pin to tell them apart; a level sensitive pin instead asserts
+ * for as long as the button is held. a pin the driver has not configured yet
+ * (the boot hold released early on) latches nothing.
+ */
+static void gpio_button_ic(S5L8930GPIOState *s, int n, bool pressed)
+{
+    unsigned g = n / 32;
+    uint32_t bit = 1u << (n % 32);
+
+    if ((s->regs[n] & PIN_TYPE_MASK) == PIN_TYPE_BOTH) {
+        s->ic_latched[g] |= bit;
+    }
+    s->ic_line[g] = pressed ? (s->ic_line[g] | bit) : (s->ic_line[g] & ~bit);
+    gpio_ic_update(s);
+}
+
 /* button n pressed (level 1) or released (level 0); the pin itself is active low */
 static void gpio_set_button(void *opaque, int n, int pressed)
 {
     S5L8930GPIOState *s = opaque;
+    uint8_t level = pressed ? 0 : 1;
 
-    s->level[n] = pressed ? 0 : 1;
+    if (s->level[n] == level) {
+        return;
+    }
+    s->level[n] = level;
+    gpio_button_ic(s, n, pressed);
 }
 
 /* external interrupt source on pin n: a rising edge latches, the level feeds level pins */

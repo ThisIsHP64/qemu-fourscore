@@ -22,6 +22,7 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: files(
   'usbip.c',
   'otg.c',
   'gpio.c',
+  'button-keys.c',
   'uart.c',
   'iop.c',
 ))
