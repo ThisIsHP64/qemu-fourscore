@@ -1916,6 +1916,109 @@ static void test_fmi_interleaved_pin_reads(void)
     g_free(path);
 }
 
+#define CDMA_AES(n)         (0x87800000ULL + ((uint64_t)(n) << 12))
+#define FMI_TRIG_CMD0_ADDR  0x09
+#define FMI_TRIG_CMD1       0x02
+#define FMI_XFER_WRITE      0x05
+#define FMI_PAGE_BYTES      8192
+#define ENC_CHAN            5
+#define ENC_SRC             0x41000000u
+#define ENC_CHAIN           0x41010000u
+
+/* opens a page program (80 addr) on pin 0 of bus 0; the data phase starts separately */
+static void fmi_open_program(QTestState *qts, uint32_t row)
+{
+    fmi_write(qts, 0, FMI_CE_MASK, 1);
+    fmi_write(qts, 0, FMI_ADDR1, row >> 16);
+    fmi_write(qts, 0, FMI_ADDR0, row << 16);
+    fmi_write(qts, 0, FMI_NADDR, 4);
+    fmi_write(qts, 0, FMI_CMD, 0x1080);
+    fmi_write(qts, 0, FMI_TRIGGER, FMI_TRIG_CMD0_ADDR);
+}
+
+/* starts an aes-128 encrypting cdma transfer of the source page into the fmi0 data fifo */
+static void cdma_start_encrypted_write(QTestState *qts)
+{
+    const uint64_t chan = CDMA_CH(ENC_CHAN);
+
+    qtest_writel(qts, CDMA_AES(1), (ENC_CHAN << 8) | (1u << 16) | (1u << 20));
+    for (unsigned i = 0; i < 4; i++) {
+        qtest_writel(qts, CDMA_AES(1) + 0x20 + 4 * i, 0x01020304u * (i + 1));
+    }
+    /* an iv load entry, then one page of data that ends the chain */
+    qtest_writel(qts, ENC_CHAIN, ENC_CHAIN + 32);
+    qtest_writel(qts, ENC_CHAIN + 4, 2);
+    for (unsigned i = 0; i < 4; i++) {
+        qtest_writel(qts, ENC_CHAIN + 16 + 4 * i, 0xa0b0c0d0u + i);
+    }
+    qtest_writel(qts, ENC_CHAIN + 32, 0);
+    qtest_writel(qts, ENC_CHAIN + 36, 0x103);
+    qtest_writel(qts, ENC_CHAIN + 40, ENC_SRC);
+    qtest_writel(qts, ENC_CHAIN + 44, FMI_PAGE_BYTES);
+    qtest_writel(qts, chan + 0x04, 1u << 1);
+    qtest_writel(qts, chan + 0x08, (uint32_t)FMI_BASE + FMI_DATA);
+    qtest_writel(qts, chan + 0x14, ENC_CHAIN);
+    qtest_writel(qts, chan, 0x1c0000 | (1u << 8));
+}
+
+static void fmi_read_record_data(const char *path, uint32_t row, uint8_t *out)
+{
+    int fd = open(path, O_RDONLY);
+    off_t off = (off_t)row * FMI_RECORD_BYTES + 1;
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(pread(fd, out, FMI_PAGE_BYTES, off), ==, FMI_PAGE_BYTES);
+    close(fd);
+}
+
+/*
+ * the kernel may start an encrypting dma before the nand accepts data. the
+ * stalled chunk is retried later and must come out exactly as an unstalled
+ * one: a cbc state left advanced by the refused attempt corrupts the first
+ * block of the page, which is where a file's header lives.
+ */
+static void test_fmi_encrypted_write_survives_stall(void)
+{
+    g_autofree uint8_t *plain = g_malloc(FMI_PAGE_BYTES);
+    g_autofree uint8_t *stalled = g_malloc(FMI_PAGE_BYTES);
+    g_autofree uint8_t *direct = g_malloc(FMI_PAGE_BYTES);
+    GError *err = NULL;
+    char *path;
+    int fd = g_file_open_tmp("fourscore-nand-XXXXXX", &path, &err);
+    QTestState *qts;
+
+    g_assert_no_error(err);
+    /* sparse, but long enough that the programmed rows land inside the image */
+    g_assert_cmpint(ftruncate(fd, (off_t)0x80 * FMI_RECORD_BYTES), ==, 0);
+    close(fd);
+    qts = qtest_initf("-M fourscore-n90 -drive if=mtd,file=%s,format=raw", path);
+    fmi_write(qts, 0, FMI_PAGE_CFG, 0xf5);
+    for (unsigned i = 0; i < FMI_PAGE_BYTES; i++) {
+        plain[i] = (uint8_t)(i * 13 + 7);
+    }
+    qtest_memwrite(qts, ENC_SRC, plain, FMI_PAGE_BYTES);
+
+    /* row 0x40: the channel starts first and stalls until the data phase opens */
+    fmi_open_program(qts, 0x40);
+    cdma_start_encrypted_write(qts);
+    fmi_write(qts, 0, FMI_XFER_CTRL, FMI_XFER_WRITE);
+    fmi_write(qts, 0, FMI_TRIGGER, FMI_TRIG_CMD1);
+
+    /* row 0x41: the data phase is open before the channel starts */
+    fmi_open_program(qts, 0x41);
+    fmi_write(qts, 0, FMI_XFER_CTRL, FMI_XFER_WRITE);
+    cdma_start_encrypted_write(qts);
+    fmi_write(qts, 0, FMI_TRIGGER, FMI_TRIG_CMD1);
+    qtest_quit(qts);
+
+    fmi_read_record_data(path, 0x40, stalled);
+    fmi_read_record_data(path, 0x41, direct);
+    g_assert_cmpint(memcmp(direct, plain, 16), !=, 0);
+    g_assert_cmpmem(stalled, FMI_PAGE_BYTES, direct, FMI_PAGE_BYTES);
+    unlink(path);
+    g_free(path);
+}
+
 /* the 0x03 write that follows an ecc readout drops the ecc bit and keeps the page position */
 static void test_fmi_ecc_release_keeps_transfer(void)
 {
@@ -2062,6 +2165,8 @@ int main(int argc, char **argv)
                    test_fmi_interleaved_pin_reads);
     qtest_add_func("/fourscore-n90/fmi/ecc-release-keeps-transfer",
                    test_fmi_ecc_release_keeps_transfer);
+    qtest_add_func("/fourscore-n90/fmi/encrypted-write-survives-stall",
+                   test_fmi_encrypted_write_survives_stall);
 
     return g_test_run();
 }

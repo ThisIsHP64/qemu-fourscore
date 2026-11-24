@@ -248,16 +248,34 @@ static void cdma_run_channel(S5L8930CDMAState *s, int n)
         size_t got;
 
         if (to_periph) {
+            uint8_t iv_before[16];
+
             dma_memory_read(&address_space_memory, c->seg_addr, buf, want,
                             MEMTXATTRS_UNSPECIFIED);
+            memcpy(iv_before, c->iv, sizeof(iv_before));
             if (aes && !cdma_aes_apply(s, n, aes, buf, want)) {
                 cdma_finish(s, n);
                 return;
             }
             got = p->push(p->opaque, buf, want);
-            /* an encrypted chunk is only ever accepted whole, so the cbc state stays aligned */
-            if (got && got != want && aes) {
-                qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-cdma: partial encrypted push\n");
+            /*
+             * the chunk is encrypted before the peripheral says how much it takes,
+             * so the cbc state must be rewound to the last block it accepted: a
+             * busy peripheral retries the same plaintext later, and a page boundary
+             * cuts the chunk short. without this the retried chunk starts from a
+             * later iv and its first block lands corrupted on flash.
+             */
+            if (aes && got != want) {
+                if (got % 16) {
+                    qemu_log_mask(LOG_GUEST_ERROR,
+                                  "s5l8930-cdma: ch%d encrypted push split mid block (%zu of %zu)\n",
+                                  n, got, want);
+                }
+                if (got >= 16) {
+                    memcpy(c->iv, buf + (got & ~(size_t)15) - 16, 16);
+                } else {
+                    memcpy(c->iv, iv_before, 16);
+                }
             }
         } else {
             got = p->pull(p->opaque, buf, want);
