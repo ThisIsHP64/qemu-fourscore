@@ -17,6 +17,7 @@
 #include "hw/arm/s5l8930/chipid.h"
 #include "hw/arm/s5l8930/i2c.h"
 #include "hw/arm/s5l8930/displaypipe.h"
+#include "hw/arm/s5l8930/dart.h"
 #include "hw/arm/s5l8930/cdma.h"
 #include "hw/arm/s5l8930/fmi.h"
 #include "hw/arm/s5l8930/uart.h"
@@ -50,6 +51,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930State, S5L8930)
 #define S5L8930_DISPLAYPIPE_IRQ 42
 #define S5L8930_CLCD_IRQ        41
 #define S5L8930_CLCD_BASE       0x89200000
+/* dart1 fronts jpeg, isp and venc; dart2 fronts clcd (stream 0), rgbout and the scaler */
+#define S5L8930_DART_BASE(n)    ((n) == 1 ? 0x88d00000 : 0x89d00000)
+#define S5L8930_NUM_DART        2
+#define S5L8930_CLCD_DART       1
+#define S5L8930_CLCD_DART_SID   0
 #define S5L8930_DSIM_BASE       0x89500000
 #define S5L8930_DSIM_IRQ        40
 #define S5L8930_OTG_BASE        0x86100000
@@ -113,6 +119,8 @@ struct S5L8930State {
     S5L8930ChipIDState chipid;
     S5L8930I2CState i2c[S5L8930_NUM_I2C];
     S5L8930DisplayPipeState displaypipe;
+    /* dart[0] is dart1, dart[1] is dart2 */
+    S5L8930DartState dart[S5L8930_NUM_DART];
     S5L8930CDMAState cdma;
     S5L8930FMIState fmi;
     S5L8930SPIState spi[S5L8930_NUM_SPI];

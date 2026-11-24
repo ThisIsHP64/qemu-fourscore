@@ -7,12 +7,18 @@
  *   +0x40 control: bit 0 enable, bits 11:8 format (0 xrgb8888, 4 rgb565)
  *   +0x44 framebuffer physical address
  *   +0x48 stride in bytes (low 6 bits are flags)
- *   +0x60 size: width << 16 | height
- * window a lives at 0x4000 and window b at 0x5000. everything else (timing,
+ *   +0x50 start corner: x << 16 | y
+ *   +0x60 end corner (exclusive): x << 16 | y
+ * the corners are 11 bit fields and the ios driver (kernel 0x808982b8) takes
+ * the window size as end minus start; openiboot leaves the start at zero, so
+ * there the end reads as a size. window a lives at 0x4000 and window b at
+ * 0x5000; iboot leaves its framebuffer in window b, and AppleCLCD derives the
+ * panel size it reports to userland from that window. everything else (timing,
  * blend and underrun colour) is stored but does not affect the emulated panel.
- * the panel is redrawn from guest memory on every refresh; dirty tracking is a
- * performance phase concern. scanout reads through the system bus, as the real
- * dma engine does.
+ * a window is drawn only while its bit in the layer enable register (0x1038) is
+ * set. the panel is redrawn from guest memory on every refresh; dirty tracking is
+ * a performance phase concern. window addresses are device addresses of the
+ * clcd stream of dart2, so scanout reads translate page by page through it.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -35,13 +41,26 @@
 #define WIN_CTRL        0x40
 #define WIN_ADDR        0x44
 #define WIN_STRIDE      0x48
-#define WIN_SIZE        0x60
+#define WIN_START       0x50
+#define WIN_END         0x60
+#define WIN_COORD_MASK  0x7ff
+#define WIN_X(v)        (((v) >> 16) & WIN_COORD_MASK)
+#define WIN_Y(v)        ((v) & WIN_COORD_MASK)
+/* the window iboot hands over with its framebuffer */
+#define WIN_BOOT        1
 #define WIN_ENABLE      (1u << 0)
 #define WIN_FMT_SHIFT   8
 #define WIN_FMT_MASK    0xf
 #define WIN_FMT_XRGB    0
 #define WIN_FMT_RGB565  4
 #define NUM_WINDOWS     2
+/*
+ * layer enables: bit 8 is window a and bit 9 window b; every swap rewrites them. when AppleCLCD
+ * adopts a running display (kernel 0x808980a0) it reads the panel size from the first window
+ * enabled here, so a handoff without the bit leaves the size it reports to userland at 0x0
+ */
+#define DP_LAYER_ENABLE 0x1038
+#define DP_LAYER_WIN(n) (1u << (8 + (n)))
 
 /* guest accesses are visible with -d unimp, with the pc of the driver code that made them */
 static void dp_trace(const char *block, bool is_write, hwaddr offset, uint64_t value)
@@ -58,6 +77,26 @@ static uint32_t dp_reg(S5L8930DisplayPipeState *s, hwaddr off)
     return s->regs[off / 4];
 }
 
+/* reads a run of scanout bytes at a device address, splitting it where dart pages end */
+static bool dp_dma_read(S5L8930DisplayPipeState *s, uint32_t dva, uint8_t *buf, uint32_t len)
+{
+    while (len) {
+        uint32_t chunk = MIN(len, S5L8930_DART_PAGE_SIZE - (dva & (S5L8930_DART_PAGE_SIZE - 1)));
+        hwaddr pa = dva;
+
+        if (s->dart && !s5l8930_dart_translate(s->dart, s->dart_sid, dva, &pa)) {
+            return false;
+        }
+        if (address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, buf, chunk) != MEMTX_OK) {
+            return false;
+        }
+        dva += chunk;
+        buf += chunk;
+        len -= chunk;
+    }
+    return true;
+}
+
 static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds)
 {
     hwaddr base = WIN_BASE(n);
@@ -65,30 +104,35 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds
     uint32_t fmt = (ctrl >> WIN_FMT_SHIFT) & WIN_FMT_MASK;
     uint32_t addr = dp_reg(s, base + WIN_ADDR);
     uint32_t stride = dp_reg(s, base + WIN_STRIDE) & ~0x3fu;
-    uint32_t size = dp_reg(s, base + WIN_SIZE);
-    uint32_t w = MIN(size >> 16, N90_PANEL_WIDTH);
-    uint32_t h = MIN(size & 0xffff, N90_PANEL_HEIGHT);
+    uint32_t start = dp_reg(s, base + WIN_START);
+    uint32_t end = dp_reg(s, base + WIN_END);
+    uint32_t x0 = WIN_X(start), y0 = WIN_Y(start);
+    uint32_t x1 = MIN(WIN_X(end), N90_PANEL_WIDTH), y1 = MIN(WIN_Y(end), N90_PANEL_HEIGHT);
     unsigned bpp = fmt == WIN_FMT_RGB565 ? 2 : 4;
-    uint8_t *dst = surface_data(ds);
     int dst_stride = surface_stride(ds);
+    uint8_t *dst;
+    uint32_t w, h;
 
-    if (!(ctrl & WIN_ENABLE) || !w || !h || !addr) {
+    if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n)) || !(ctrl & WIN_ENABLE) || x1 <= x0 || y1 <= y0) {
         return;
     }
     if (fmt != WIN_FMT_XRGB && fmt != WIN_FMT_RGB565) {
         qemu_log_mask(LOG_UNIMP, "s5l8930-displaypipe: window %d format %u\n", n, fmt);
         return;
     }
+    /* the source rows start at the window's own origin; only the panel position moves */
+    w = x1 - x0;
+    h = y1 - y0;
+    dst = surface_data(ds) + y0 * dst_stride + x0 * 4;
     if (stride < w * bpp) {
         stride = w * bpp;
     }
     for (uint32_t y = 0; y < h; y++) {
         uint32_t *out = (uint32_t *)(dst + y * dst_stride);
 
-        if (address_space_read(&address_space_memory, addr + (hwaddr)y * stride,
-                               MEMTXATTRS_UNSPECIFIED, s->scratch, w * bpp) != MEMTX_OK) {
-            qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: bad framebuffer 0x%08x\n",
-                          addr);
+        if (!dp_dma_read(s, addr + y * stride, s->scratch, w * bpp)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: window %d row %u at 0x%08x unreadable\n",
+                          n, y, addr + y * stride);
             return;
         }
         if (bpp == 4) {
@@ -138,6 +182,8 @@ static const GraphicHwOps dp_gfx_ops = {
  * byte, the word count in bits 23:16 and a sequence token in the low half) followed by that many words, and
  * writing the commit bit makes the pipe execute it at the next vertical blank. the driver finishes a swap when
  * status bit 8 is set and the token register holds the token it put in the header (kernel 0x80897530).
+ * the payload is pairs of an opcode word (1 in the high half, a pipe register offset in the low half)
+ * and the value to store there, so a swap moves the window and blend registers all at once.
  */
 #define DP_FIFO_COMMIT    0x1034
 #define DP_FIFO_COMMIT_GO (1u << 3)
@@ -145,6 +191,7 @@ static const GraphicHwOps dp_gfx_ops = {
 #define DP_FIFO_DONE_TOKEN 0x1048
 #define DP_FIFO_HDR_MAGIC 0xa0
 #define DP_INT_FIFO_DONE  (1u << 8)
+#define DP_FIFO_OP_WRITE  1
 
 static void dp_update_irq(S5L8930DisplayPipeState *s)
 {
@@ -155,6 +202,48 @@ static void dp_update_irq(S5L8930DisplayPipeState *s)
             qemu_set_irq(s->irq[i], level);
         }
     }
+}
+
+static void dp_fifo_push(S5L8930DisplayPipeState *s, uint32_t value)
+{
+    if (!s->fifo_left) {
+        if ((value >> 24) != DP_FIFO_HDR_MAGIC) {
+            qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: fifo word 0x%08x outside a packet\n", value);
+            return;
+        }
+        s->fifo_left = (value >> 16) & 0xff;
+        s->fifo_token = value & 0xffff;
+        if ((s->fifo_left & 1) || s->fifo_count + s->fifo_left > S5L8930_DISPLAYPIPE_FIFO_WORDS) {
+            /* the words are still counted off so the next header is recognised, but none are kept */
+            qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: fifo packet of %u words dropped\n",
+                          s->fifo_left);
+            s->fifo_count = S5L8930_DISPLAYPIPE_FIFO_WORDS + 1;
+        }
+        return;
+    }
+    s->fifo_left--;
+    if (s->fifo_count < S5L8930_DISPLAYPIPE_FIFO_WORDS) {
+        s->fifo_words[s->fifo_count++] = value;
+    }
+}
+
+/* runs the pairs uploaded since the last commit; a dropped packet discards the whole batch */
+static void dp_fifo_execute(S5L8930DisplayPipeState *s)
+{
+    if (s->fifo_count <= S5L8930_DISPLAYPIPE_FIFO_WORDS) {
+        for (uint32_t i = 0; i + 1 < s->fifo_count; i += 2) {
+            uint32_t op = s->fifo_words[i] >> 16;
+            uint32_t reg = s->fifo_words[i] & 0xfffc;
+
+            if (op != DP_FIFO_OP_WRITE || reg >= S5L8930_DISPLAYPIPE_SIZE) {
+                qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: fifo command 0x%08x ignored\n",
+                              s->fifo_words[i]);
+                continue;
+            }
+            s->regs[reg / 4] = s->fifo_words[i + 1];
+        }
+    }
+    s->fifo_count = 0;
 }
 
 static uint64_t dp_read(void *opaque, hwaddr offset, unsigned size)
@@ -176,12 +265,7 @@ static void dp_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
         return;
     }
     if (offset == DP_FIFO_DATA) {
-        if (s->fifo_left) {
-            s->fifo_left--;
-        } else if ((value >> 24) == DP_FIFO_HDR_MAGIC) {
-            s->fifo_left = (value >> 16) & 0xff;
-            s->fifo_token = value & 0xffff;
-        }
+        dp_fifo_push(s, value);
         return;
     }
     if (offset == DP_FIFO_COMMIT && (value & DP_FIFO_COMMIT_GO)) {
@@ -255,6 +339,7 @@ static void dp_vblank_tick(void *opaque)
         /* the packet latches on the blank, so completion shows up together with the blank bit: the ios isr
          * acknowledges only the bit it enabled and leaves this one for its work handler to read */
         s->fifo_commit = false;
+        dp_fifo_execute(s);
         s->regs[DP_FIFO_DONE_TOKEN / 4] = s->fifo_token;
         s->regs[DP_INT_STATUS / 4] |= DP_INT_FIFO_DONE;
     }
@@ -265,17 +350,21 @@ static void dp_vblank_tick(void *opaque)
 
 static void dp_apply_boot_fb(S5L8930DisplayPipeState *s)
 {
-    hwaddr base = WIN_BASE(0);
+    hwaddr base = WIN_BASE(WIN_BOOT);
 
     if (!s->boot_fb_stride) {
         return;
     }
     s->regs[(base + WIN_ADDR) / 4] = s->boot_fb_addr;
     s->regs[(base + WIN_STRIDE) / 4] = s->boot_fb_stride;
-    s->regs[(base + WIN_SIZE) / 4] = (s->boot_fb_width << 16) | s->boot_fb_height;
+    s->regs[(base + WIN_START) / 4] = 0;
+    s->regs[(base + WIN_END) / 4] = (s->boot_fb_width << 16) | s->boot_fb_height;
     s->regs[(base + WIN_CTRL) / 4] = WIN_ENABLE | (WIN_FMT_XRGB << WIN_FMT_SHIFT);
-    s->clcd_regs[CLCD_VIDCON / 4] |= CLCD_VIDCON_EN;
-    s->clcd_regs[CLCD_VIDTCON2 / 4] = ((N90_PANEL_WIDTH - 1) << 16) | (N90_PANEL_HEIGHT - 1);
+    s->regs[DP_LAYER_ENABLE / 4] |= DP_LAYER_WIN(WIN_BOOT);
+    if (s->clcd_handoff) {
+        s->clcd_regs[CLCD_VIDCON / 4] |= CLCD_VIDCON_EN;
+        s->clcd_regs[CLCD_VIDTCON2 / 4] = ((N90_PANEL_WIDTH - 1) << 16) | (N90_PANEL_HEIGHT - 1);
+    }
 }
 
 void s5l8930_displaypipe_set_boot_fb(S5L8930DisplayPipeState *s, uint32_t addr,
@@ -297,6 +386,7 @@ static void dp_reset_hold(Object *obj, ResetType type)
     s->fifo_left = 0;
     s->fifo_token = 0;
     s->fifo_commit = false;
+    s->fifo_count = 0;
     /* a direct kernel boot has no iboot to draw the logo, so the reset state is the one it leaves */
     dp_apply_boot_fb(s);
 }
@@ -341,11 +431,14 @@ static void dp_init(Object *obj)
 static const Property dp_properties[] = {
     DEFINE_PROP_UINT32("vblank-hz", S5L8930DisplayPipeState, vblank_hz, 60),
     DEFINE_PROP_UINT32("vblank-lines", S5L8930DisplayPipeState, vblank_lines, 3),
+    DEFINE_PROP_BOOL("clcd-handoff", S5L8930DisplayPipeState, clcd_handoff, true),
+    DEFINE_PROP_LINK("dart", S5L8930DisplayPipeState, dart, TYPE_S5L8930_DART, S5L8930DartState *),
+    DEFINE_PROP_UINT32("dart-sid", S5L8930DisplayPipeState, dart_sid, 0),
 };
 
 static const VMStateDescription dp_vmstate = {
     .name = TYPE_S5L8930_DISPLAYPIPE,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE_REGS),
@@ -353,6 +446,8 @@ static const VMStateDescription dp_vmstate = {
         VMSTATE_UINT32_V(fifo_left, S5L8930DisplayPipeState, 2),
         VMSTATE_UINT32_V(fifo_token, S5L8930DisplayPipeState, 2),
         VMSTATE_BOOL_V(fifo_commit, S5L8930DisplayPipeState, 2),
+        VMSTATE_UINT32_ARRAY_V(fifo_words, S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE_FIFO_WORDS, 3),
+        VMSTATE_UINT32_V(fifo_count, S5L8930DisplayPipeState, 3),
         VMSTATE_END_OF_LIST()
     },
 };

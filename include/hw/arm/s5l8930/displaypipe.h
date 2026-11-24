@@ -11,6 +11,7 @@
 #include "qemu/timer.h"
 #include "qom/object.h"
 #include "ui/console.h"
+#include "hw/arm/s5l8930/dart.h"
 
 #define TYPE_S5L8930_DISPLAYPIPE "s5l8930-displaypipe"
 OBJECT_DECLARE_SIMPLE_TYPE(S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE)
@@ -20,6 +21,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE)
 /* the clcd timing generator that drives the panel, a separate window at 0x89200000 */
 #define S5L8930_CLCD_SIZE         0x2000
 #define S5L8930_CLCD_REGS         (S5L8930_CLCD_SIZE / 4)
+
+/* room for a few packets of the largest kind the ios driver sends (27 address and value pairs) */
+#define S5L8930_DISPLAYPIPE_FIFO_WORDS 256
 
 /* the iphone 4 retina panel */
 #define N90_PANEL_WIDTH   640
@@ -36,6 +40,11 @@ struct S5L8930DisplayPipeState {
     QEMUTimer *vblank_timer;
     /* vblank pulse rate in hz, 0 disables it; lines is a mask of the irq outputs it drives */
     uint32_t vblank_hz, vblank_lines;
+    /* leave the clcd scanning out as iboot does, so the ios driver adopts the running display */
+    bool clcd_handoff;
+    /* iommu the scanout fetches through and its stream; without one, window addresses are physical */
+    S5L8930DartState *dart;
+    uint32_t dart_sid;
 
     uint32_t regs[S5L8930_DISPLAYPIPE_REGS];
     uint32_t clcd_regs[S5L8930_CLCD_REGS];
@@ -43,13 +52,16 @@ struct S5L8930DisplayPipeState {
      * its header) and whether a commit is waiting for the next vertical blank to execute it */
     uint32_t fifo_left, fifo_token;
     bool fifo_commit;
+    /* words of the packets uploaded since the last commit, executed as register writes at the blank */
+    uint32_t fifo_words[S5L8930_DISPLAYPIPE_FIFO_WORDS];
+    uint32_t fifo_count;
     uint8_t *scratch;
     /* framebuffer iboot would have left on screen, reapplied on every reset; stride 0 means none */
     uint32_t boot_fb_addr, boot_fb_width, boot_fb_height, boot_fb_stride;
 };
 
 /*
- * programs window a to scan out an xrgb8888 framebuffer, the state iboot leaves behind after it
+ * programs window b to scan out an xrgb8888 framebuffer, the state iboot leaves behind after it
  * draws the logo; the board calls it once at load time and the pipe reapplies it after each reset
  */
 void s5l8930_displaypipe_set_boot_fb(S5L8930DisplayPipeState *s, uint32_t addr,

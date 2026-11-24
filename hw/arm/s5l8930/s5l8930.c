@@ -53,6 +53,11 @@ static void s5l8930_init(Object *obj)
 
         object_initialize_child(obj, name, &s->i2c[i], TYPE_S5L8930_I2C);
     }
+    for (int i = 0; i < S5L8930_NUM_DART; i++) {
+        g_autofree char *name = g_strdup_printf("dart%d", i + 1);
+
+        object_initialize_child(obj, name, &s->dart[i], TYPE_S5L8930_DART);
+    }
     object_initialize_child(obj, "displaypipe", &s->displaypipe,
                             TYPE_S5L8930_DISPLAYPIPE);
     object_initialize_child(obj, "cdma", &s->cdma, TYPE_S5L8930_CDMA);
@@ -187,6 +192,15 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
         sysbus_connect_irq(SYS_BUS_DEVICE(&s->i2c[i]), 0,
                            s5l8930_irq(s, S5L8930_I2C_IRQ(i)));
     }
+    for (int i = 0; i < S5L8930_NUM_DART; i++) {
+        if (!s5l8930_map(SYS_BUS_DEVICE(&s->dart[i]), S5L8930_DART_BASE(i + 1), errp)) {
+            return;
+        }
+    }
+    /* scanout fetches through the clcd stream of dart2, as the panel dma does */
+    object_property_set_link(OBJECT(&s->displaypipe), "dart",
+                             OBJECT(&s->dart[S5L8930_CLCD_DART]), &error_abort);
+    qdev_prop_set_uint32(DEVICE(&s->displaypipe), "dart-sid", S5L8930_CLCD_DART_SID);
     if (!s5l8930_map(SYS_BUS_DEVICE(&s->displaypipe), S5L8930_DISPLAYPIPE_BASE, errp)) {
         return;
     }

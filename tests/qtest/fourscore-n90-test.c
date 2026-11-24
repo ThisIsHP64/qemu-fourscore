@@ -1700,7 +1700,10 @@ static void test_displaypipe_regfile(void)
 #define DP_WIN_CTRL         0x40
 #define DP_WIN_ADDR         0x44
 #define DP_WIN_STRIDE       0x48
-#define DP_WIN_SIZE         0x60
+#define DP_WIN_START        0x50
+#define DP_WIN_END          0x60
+#define DP_LAYER_ENABLE     0x1038
+#define DP_LAYER_A          0x100
 #define DP_PPM_HEADER       "P6\n640 960\n255\n"
 #define DP_FB_ADDR          0x5f000000ULL
 
@@ -1739,8 +1742,14 @@ static void test_displaypipe_scanout(void)
     qtest_memwrite(qts, DP_FB_ADDR, px, sizeof(px));
     qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_ADDR, DP_FB_ADDR);
     qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_STRIDE, 640 * 4);
-    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_SIZE, (2u << 16) | 1);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_END, (2u << 16) | 1);
     qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_CTRL, 1);
+    /* an enabled window stays off the panel until its layer is enabled too */
+    dp_dump(qts, &ppm, &len);
+    g_assert_cmphex(ppm[strlen(DP_PPM_HEADER)], ==, 0);
+    g_free(ppm);
+    ppm = NULL;
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_LAYER_ENABLE, DP_LAYER_A);
     dp_dump(qts, &ppm, &len);
     rgb = ppm + strlen(DP_PPM_HEADER);
     g_assert_cmphex(rgb[0], ==, 0x30);
@@ -1752,6 +1761,26 @@ static void test_displaypipe_scanout(void)
     /* outside the window size the panel stays black, as does the second row */
     g_assert_cmphex(rgb[6], ==, 0);
     g_assert_cmphex(rgb[640 * 3], ==, 0);
+    g_free(ppm);
+    ppm = NULL;
+
+    /* the corners are start and end, not origin and size: start (1, 1) to end (3, 2) puts the same two
+     * pixels one row down and one column right */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_START, (1u << 16) | 1);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_END, (3u << 16) | 2);
+    dp_dump(qts, &ppm, &len);
+    rgb = ppm + strlen(DP_PPM_HEADER);
+    g_assert_cmphex(rgb[0], ==, 0);
+    g_assert_cmphex(rgb[(640 + 1) * 3], ==, 0x30);
+    g_assert_cmphex(rgb[(640 + 2) * 3], ==, 0xc0);
+    g_assert_cmphex(rgb[(640 + 3) * 3], ==, 0);
+    g_free(ppm);
+    ppm = NULL;
+
+    /* an end corner before the start is an empty window */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_END, (1u << 16) | 2);
+    dp_dump(qts, &ppm, &len);
+    g_assert_cmphex(ppm[strlen(DP_PPM_HEADER) + (640 + 1) * 3], ==, 0);
     g_free(ppm);
     ppm = NULL;
 
@@ -1811,6 +1840,173 @@ static void test_displaypipe_fifo(void)
     g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 0x100);
     qtest_writel(qts, DISPLAYPIPE_BASE + DP_INT_STATUS, 0x100);
     g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 0);
+    qtest_quit(qts);
+}
+
+static void dp_fifo_send(QTestState *qts, uint16_t token, const uint32_t *words, unsigned n)
+{
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0xa0000000u | (n << 16) | token);
+    for (unsigned i = 0; i < n; i++) {
+        qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, words[i]);
+    }
+}
+
+static void dp_fifo_commit(QTestState *qts)
+{
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_COMMIT, 8);
+    qtest_clock_step(qts, 20 * SCALE_MS);
+}
+
+/* the address and value pairs of a committed packet land in the window registers at the blank */
+static void test_displaypipe_fifo_applies_window(void)
+{
+    static const uint8_t px[] = { 0x10, 0x20, 0x30, 0x00 };
+    const uint32_t swap[] = {
+        0x00010000 | (DP_WIN_A + DP_WIN_ADDR), DP_FB_ADDR,
+        0x00010000 | (DP_WIN_A + DP_WIN_STRIDE), 640 * 4,
+        0x00010000 | (DP_WIN_A + DP_WIN_END), (1u << 16) | 1,
+        0x00010000 | DP_LAYER_ENABLE, DP_LAYER_A,
+    };
+    QTestState *qts = qtest_init(N90_ARGS);
+    g_autofree uint8_t *ppm = NULL;
+    gsize len;
+
+    qtest_memwrite(qts, DP_FB_ADDR, px, sizeof(px));
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_CTRL, 1);
+    dp_fifo_send(qts, 7, swap, G_N_ELEMENTS(swap));
+    /* uploaded but not committed: nothing moves */
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_ADDR), ==, 0);
+    dp_fifo_commit(qts);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_FIFO_TOKEN), ==, 7);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_ADDR), ==, DP_FB_ADDR);
+    dp_dump(qts, &ppm, &len);
+    g_assert_cmphex(ppm[strlen(DP_PPM_HEADER)], ==, 0x30);
+    g_free(ppm);
+    ppm = NULL;
+
+    /* a later swap that turns the layer off blanks the window instead of keeping the old frame */
+    const uint32_t blank[] = { 0x00010000 | DP_LAYER_ENABLE, 0 };
+    dp_fifo_send(qts, 8, blank, G_N_ELEMENTS(blank));
+    dp_fifo_commit(qts);
+    dp_dump(qts, &ppm, &len);
+    g_assert_cmphex(ppm[strlen(DP_PPM_HEADER)], ==, 0);
+    qtest_quit(qts);
+}
+
+/* a malformed packet is dropped whole, completes its swap and does not desynchronise the next header */
+static void test_displaypipe_fifo_bad_packets(void)
+{
+    const uint32_t odd[] = { 0x00010000 | (DP_WIN_A + DP_WIN_ADDR), 0x1234, 0x00010000 };
+    const uint32_t wrong_op[] = { 0x00020000 | (DP_WIN_A + DP_WIN_ADDR), 0x5678 };
+    const uint32_t out_of_range[] = { 0x0001fffc, 0x9abc };
+    const uint32_t good[] = { 0x00010000 | (DP_WIN_A + DP_WIN_STRIDE), 0x1400 };
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* the blank pulse starts a second after realize */
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    dp_fifo_send(qts, 1, odd, G_N_ELEMENTS(odd));
+    dp_fifo_commit(qts);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_FIFO_TOKEN), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_ADDR), ==, 0);
+
+    dp_fifo_send(qts, 2, wrong_op, G_N_ELEMENTS(wrong_op));
+    dp_fifo_send(qts, 3, out_of_range, G_N_ELEMENTS(out_of_range));
+    dp_fifo_send(qts, 4, good, G_N_ELEMENTS(good));
+    dp_fifo_commit(qts);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_FIFO_TOKEN), ==, 4);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_ADDR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_STRIDE), ==, 0x1400);
+    qtest_quit(qts);
+}
+
+/* ---------------------------------------------------------------- dart */
+
+/*
+ * dart2 translates the clcd stream: the driver installs a first level entry through the command
+ * register, the second level table lives in dram, and the scanout reads through it
+ */
+#define DART2_BASE          0x89d00000ULL
+#define DART_CMD            0x00
+#define DART_CMD_DATA       0x08
+#define DART_ENABLE         0x0c
+#define DART_L2_TABLE       0x5e000000ULL
+
+static void dart_set_l1(QTestState *qts, uint32_t dva, unsigned sid, uint32_t entry)
+{
+    qtest_writel(qts, DART2_BASE + DART_CMD_DATA, entry);
+    qtest_writel(qts, DART2_BASE + DART_CMD, (dva & 0xffc00000) | (sid << 8) | 5);
+}
+
+static void dp_show_window_a(QTestState *qts, uint32_t addr)
+{
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_ADDR, addr);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_STRIDE, 640 * 4);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_END, (2u << 16) | 1);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_CTRL, 1);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_LAYER_ENABLE, DP_LAYER_A);
+}
+
+static uint8_t dp_first_red(QTestState *qts)
+{
+    g_autofree uint8_t *ppm = NULL;
+    gsize len;
+
+    dp_dump(qts, &ppm, &len);
+    return ppm[strlen(DP_PPM_HEADER)];
+}
+
+static void test_dart_scanout_translates(void)
+{
+    /* the window's two pixels straddle a page boundary of the device space */
+    static const uint8_t lo[] = { 0x10, 0x20, 0x30, 0x00 };
+    static const uint8_t hi[] = { 0xa0, 0xb0, 0xc0, 0x00 };
+    const uint32_t dva = 0x00401ffc;
+    QTestState *qts = qtest_init(N90_ARGS);
+    g_autofree uint8_t *ppm = NULL;
+    gsize len;
+
+    /* the two device pages map to physical pages in the opposite order */
+    qtest_memwrite(qts, DP_FB_ADDR + 0x1ffc, lo, sizeof(lo));
+    qtest_memwrite(qts, DP_FB_ADDR, hi, sizeof(hi));
+    qtest_writel(qts, DART_L2_TABLE + 1 * 4, DP_FB_ADDR + 0x1000);
+    qtest_writel(qts, DART_L2_TABLE + 2 * 4, DP_FB_ADDR);
+    dart_set_l1(qts, dva, 0, DART_L2_TABLE | 1);
+    /* with translation still off the stream passes addresses through, as during the boot logo */
+    dp_show_window_a(qts, dva);
+    g_assert_cmphex(dp_first_red(qts), ==, 0);
+
+    qtest_writel(qts, DART2_BASE + DART_ENABLE, 0x80);
+    dp_dump(qts, &ppm, &len);
+    g_assert_cmphex(ppm[strlen(DP_PPM_HEADER)], ==, 0x30);
+    g_assert_cmphex(ppm[strlen(DP_PPM_HEADER) + 3], ==, 0xc0);
+    /* commands complete at once, so the driver's busy poll reads an idle block */
+    g_assert_cmphex(qtest_readl(qts, DART2_BASE + DART_CMD), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_dart_unmapped_is_black(void)
+{
+    static const uint8_t px[] = { 0x10, 0x20, 0x30, 0x00 };
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    qtest_memwrite(qts, DP_FB_ADDR, px, sizeof(px));
+    qtest_writel(qts, DART_L2_TABLE, DP_FB_ADDR);
+    qtest_writel(qts, DART2_BASE + DART_ENABLE, 0x80);
+    /* no first level entry yet */
+    dp_show_window_a(qts, 0);
+    g_assert_cmphex(dp_first_red(qts), ==, 0);
+    /* an entry for another stream does not map the clcd one */
+    dart_set_l1(qts, 0, 1, DART_L2_TABLE | 1);
+    g_assert_cmphex(dp_first_red(qts), ==, 0);
+    /* an entry without its valid bit is ignored */
+    dart_set_l1(qts, 0, 0, DART_L2_TABLE);
+    g_assert_cmphex(dp_first_red(qts), ==, 0);
+    dart_set_l1(qts, 0, 0, DART_L2_TABLE | 1);
+    g_assert_cmphex(dp_first_red(qts), ==, 0x30);
+    /* a zero second level word is an unmapped page */
+    qtest_writel(qts, DART_L2_TABLE, 0);
+    g_assert_cmphex(dp_first_red(qts), ==, 0);
     qtest_quit(qts);
 }
 
@@ -2139,8 +2335,16 @@ int main(int argc, char **argv)
                    test_displaypipe_scanout);
     qtest_add_func("/fourscore-n90/displaypipe/vblank",
                    test_displaypipe_vblank);
+    qtest_add_func("/fourscore-n90/displaypipe/fifo-applies-window",
+                   test_displaypipe_fifo_applies_window);
+    qtest_add_func("/fourscore-n90/displaypipe/fifo-bad-packets",
+                   test_displaypipe_fifo_bad_packets);
     qtest_add_func("/fourscore-n90/displaypipe/fifo",
                    test_displaypipe_fifo);
+    qtest_add_func("/fourscore-n90/dart/scanout-translates",
+                   test_dart_scanout_translates);
+    qtest_add_func("/fourscore-n90/dart/unmapped-is-black",
+                   test_dart_unmapped_is_black);
 
     qtest_add_func("/fourscore-n90/otg/connects-when-reset-irq-unmasked",
                    test_otg_connects_when_reset_irq_unmasked);
