@@ -41,7 +41,9 @@
 #define CTRL_FLUSH_RX       (1u << 3)
 #define SETUP_RX_IRQ        (1u << 7)
 #define SETUP_DONE_IRQ      (1u << 8)
+#define SETUP_DMA_TX        (1u << 6)
 #define SETUP_TX_IRQ        (1u << 21)
+#define MISC_TX_LENGTH      ((0x4c - SPI_MISC_BASE) / 4)
 #define STATUS_TX_DRAINED   (1u << 1)
 #define STATUS_RX_DONE      (1u << 22)
 #define STATUS_EVENTS       (STATUS_TX_DRAINED | STATUS_RX_DONE)
@@ -64,13 +66,36 @@ static void spi_update_irq(S5L8930SPIState *s)
     qemu_set_irq(s->irq, level);
 }
 
+static bool spi_has_slave(S5L8930SPIState *s)
+{
+    return !QTAILQ_EMPTY(&BUS(s->bus)->children);
+}
+
 /* miso is pulled up on the board, so a transfer with no slave selected reads 0xff */
 static uint8_t spi_shift(S5L8930SPIState *s, uint8_t out)
 {
-    if (QTAILQ_EMPTY(&BUS(s->bus)->children)) {
+    if (!spi_has_slave(s)) {
         return 0xff;
     }
     return ssi_transfer(s->bus, out);
+}
+
+/* clock dummy bytes in until the receive count is met or rx is full */
+static void spi_clock_dummy(S5L8930SPIState *s)
+{
+    if (!(s->ctrl & CTRL_START)) {
+        return;
+    }
+    /* a transfer that sent bytes is full duplex and clocks nothing but those bytes */
+    if (spi_has_slave(s) && s->tx_seen) {
+        return;
+    }
+    while (s->rx_count && !fifo8_is_full(&s->rx_fifo)) {
+        fifo8_push(&s->rx_fifo, spi_shift(s, 0xff));
+        if (--s->rx_count == 0) {
+            s->status |= STATUS_RX_DONE;
+        }
+    }
 }
 
 static void spi_run(S5L8930SPIState *s)
@@ -79,17 +104,69 @@ static void spi_run(S5L8930SPIState *s)
         return;
     }
     while (!fifo8_is_empty(&s->tx_fifo)) {
-        spi_shift(s, fifo8_pop(&s->tx_fifo));
-    }
-    s->status |= STATUS_TX_DRAINED;
-    /* a receive only transfer clocks out dummy bytes until the count is met or rx is full */
-    while (s->rx_count && !fifo8_is_full(&s->rx_fifo)) {
-        fifo8_push(&s->rx_fifo, spi_shift(s, 0xff));
-        if (--s->rx_count == 0) {
-            s->status |= STATUS_RX_DONE;
+        uint8_t in;
+
+        /* the shifter stalls while a full rx fifo has nowhere to put the byte clocked in */
+        if (spi_has_slave(s) && s->rx_count && fifo8_is_full(&s->rx_fifo)) {
+            break;
+        }
+        in = spi_shift(s, fifo8_pop(&s->tx_fifo));
+
+        /* a driver that sets the receive count first clocks in as it clocks out */
+        if (spi_has_slave(s) && s->rx_count) {
+            fifo8_push(&s->rx_fifo, in);
+            if (--s->rx_count == 0) {
+                s->status |= STATUS_RX_DONE;
+            }
         }
     }
+    if (fifo8_is_empty(&s->tx_fifo)) {
+        s->status |= STATUS_TX_DRAINED;
+    }
+    /*
+     * a receive only transfer clocks out dummy bytes right away. with a slave on the
+     * bus the driver sets the count before the bytes to send arrive, so dummy clocking
+     * would run ahead of them; it waits until the guest looks at the result instead
+     */
+    if (!spi_has_slave(s)) {
+        spi_clock_dummy(s);
+    }
     spi_update_irq(s);
+}
+
+/*
+ * a dma transmit clocks the bytes out of the data register address and ends when
+ * the length register's worth has gone. the engine is only ready once the guest has
+ * enabled dma in the setup register, and the guest asserts chip select before that
+ */
+static size_t spi_dma_push(void *opaque, const uint8_t *buf, size_t len)
+{
+    S5L8930SPIState *s = opaque;
+
+    if (!(s->setup & SETUP_DMA_TX)) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        spi_shift(s, buf[i]);
+    }
+    s->dma_sent += len;
+    if (s->dma_sent >= s->regs_misc[MISC_TX_LENGTH]) {
+        s->status |= STATUS_TX_DRAINED;
+        spi_update_irq(s);
+    }
+    return len;
+}
+
+void s5l8930_spi_connect_cdma(S5L8930SPIState *s, S5L8930CDMAState *cdma, hwaddr base)
+{
+    S5L8930CDMAPeripheral tx = {
+        .fifo_addr = base + SPI_TXDATA,
+        .push = spi_dma_push,
+        .opaque = s,
+    };
+
+    s->cdma = cdma;
+    s5l8930_cdma_register_peripheral(cdma, &tx);
 }
 
 static uint64_t spi_read(void *opaque, hwaddr offset, unsigned size)
@@ -97,6 +174,9 @@ static uint64_t spi_read(void *opaque, hwaddr offset, unsigned size)
     S5L8930SPIState *s = opaque;
     uint64_t ret;
 
+    if (offset == SPI_STATUS || offset == SPI_RXDATA || offset == SPI_RXCOUNT) {
+        spi_clock_dummy(s);
+    }
     switch (offset) {
     case SPI_CTRL:
         return s->ctrl;
@@ -148,6 +228,9 @@ static void spi_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
         break;
     case SPI_SETUP:
         s->setup = v;
+        if ((v & SETUP_DMA_TX) && s->cdma) {
+            s5l8930_cdma_kick(s->cdma);
+        }
         break;
     case SPI_STATUS:
         s->status &= ~(v & STATUS_EVENTS);
@@ -162,6 +245,7 @@ static void spi_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
             break;
         }
         fifo8_push(&s->tx_fifo, v);
+        s->tx_seen = true;
         s->status &= ~STATUS_TX_DRAINED;
         spi_run(s);
         break;
@@ -170,6 +254,7 @@ static void spi_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
         break;
     case SPI_RXCOUNT:
         s->rx_count = v;
+        s->tx_seen = false;
         if (v) {
             s->status &= ~STATUS_RX_DONE;
         }
@@ -178,6 +263,9 @@ static void spi_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
     default:
         if (offset >= SPI_MISC_BASE && offset < SPI_MISC_END) {
             s->regs_misc[(offset - SPI_MISC_BASE) / 4] = v;
+            if ((offset - SPI_MISC_BASE) / 4 == MISC_TX_LENGTH) {
+                s->dma_sent = 0;
+            }
             break;
         }
         qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-spi: bad write 0x%" HWADDR_PRIx "\n",
@@ -209,6 +297,8 @@ static void spi_reset_hold(Object *obj, ResetType type)
     s->pin = PIN_CS_HIGH;
     s->clkdiv = 0;
     s->rx_count = 0;
+    s->dma_sent = 0;
+    s->tx_seen = false;
     memset(s->regs_misc, 0, sizeof(s->regs_misc));
 }
 

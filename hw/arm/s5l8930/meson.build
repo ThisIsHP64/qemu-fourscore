@@ -23,6 +23,7 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: files(
   'otg.c',
   'gpio.c',
   'button-keys.c',
+  'multitouch-n1.c',
   'uart.c',
   'iop.c',
 ))

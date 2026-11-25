@@ -9,6 +9,7 @@
 
 #include "hw/core/sysbus.h"
 #include "hw/ssi/ssi.h"
+#include "hw/arm/s5l8930/cdma.h"
 #include "qemu/fifo8.h"
 #include "qom/object.h"
 
@@ -36,6 +37,11 @@ struct S5L8930SPIState {
     uint32_t clkdiv;
     uint32_t rx_count;   /* bytes left to clock in for a receive only transfer */
     uint32_t regs_misc[6];
+    S5L8930CDMAState *cdma;
+    bool tx_seen;        /* bytes were sent since the receive count was set */
+    uint32_t dma_sent;   /* bytes a dma transmit has clocked out since the length was set */
 };
+
+void s5l8930_spi_connect_cdma(S5L8930SPIState *s, S5L8930CDMAState *cdma, hwaddr base);
 
 #endif

@@ -48,6 +48,8 @@
 #define CTRL_ABORT        0x2
 #define CTRL_FLUSH        0x4
 #define CTRL_START_MASK   0x1c0000u
+/* the spi driver starts a stream with go plus bits 4:3 and none of the bits 20:18 */
+#define CTRL_START_PLAIN  0x19u
 #define CTRL_DONE_ACK     (1u << 19)
 #define CTRL_GO           0x1
 #define CTRL_M2M_CFG      0x80
@@ -189,6 +191,10 @@ static void cdma_finish(S5L8930CDMAState *s, int n)
     c->running = false;
     c->remaining = 0;
     c->done_pending = true;
+    if (c->report_end) {
+        /* the engine leaves the chain register on the entry it stopped at */
+        c->chain = c->cur_entry;
+    }
     cdma_update_irq(s, n);
 }
 
@@ -432,6 +438,7 @@ static void cdma_m2m_go(S5L8930CDMAState *s, int n)
     S5L8930CDMAChannel *c = &s->chan[n];
 
     c->m2m_armed = true;
+    c->report_end = false;
     c->running = true;
     c->done_pending = false;
     c->start_cmd = c->m2m_cfg | CTRL_DONE_ACK;
@@ -528,7 +535,14 @@ static void cdma_chan_write(void *opaque, hwaddr offset, uint64_t value, unsigne
             c->flushed = false;
         } else if ((v & CTRL_START_MASK) == CTRL_START_MASK) {
             c->flushed = false;
+            c->report_end = false;
             cdma_start(s, n, v);
+            return;
+        } else if ((v & CTRL_START_PLAIN) == CTRL_START_PLAIN) {
+            /* the driver waits for the completion interrupt, so it counts as enabled */
+            c->flushed = false;
+            c->report_end = true;
+            cdma_start(s, n, v | CTRL_DONE_ACK);
             return;
         } else if (v == CTRL_GO) {
             cdma_m2m_go(s, n);

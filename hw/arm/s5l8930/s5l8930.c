@@ -23,6 +23,7 @@
 #include "hw/arm/s5l8930/sdhci.h"
 #include "hw/arm/s5l8930/sdio-card.h"
 #include "hw/arm/s5l8930/bcm4329.h"
+#include "hw/ssi/ssi.h"
 #include "chardev/char.h"
 
 static const struct {
@@ -247,6 +248,24 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
         }
     }
     {
+        /*
+         * the touch controller sits on spi1. its chip select is gpio 49, its
+         * interrupt gpio 21 and its reset gpio 20 (device tree multi-touch node)
+         */
+        DeviceState *touch = qdev_new("fourscore-multitouch-n1");
+
+        object_property_add_child(OBJECT(dev), "multitouch", OBJECT(touch));
+        if (!ssi_realize_and_unref(touch, s->spi[1].bus, errp)) {
+            return;
+        }
+        qdev_connect_gpio_out_named(touch, "irq", 0,
+                                    qdev_get_gpio_in_named(s->gpio, "pin", 21));
+        qdev_connect_gpio_out_named(s->gpio, "pin-out", 49,
+                                    qdev_get_gpio_in_named(touch, SSI_GPIO_CS, 0));
+        qdev_connect_gpio_out_named(s->gpio, "pin-out", 20,
+                                    qdev_get_gpio_in_named(touch, "reset", 0));
+    }
+    {
         DeviceState *iop = qdev_new("s5l8930-iop");
 
         object_property_add_child(OBJECT(dev), "iop", OBJECT(iop));
@@ -284,6 +303,8 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
         s5l8930_connect_shared_irq(s, SYS_BUS_DEVICE(&s->fmi), i, S5L8930_FMI_IRQ(i));
     }
     s5l8930_fmi_connect_cdma(&s->fmi, &s->cdma);
+    /* only the touch controller's spi1 moves bulk data by dma on this board */
+    s5l8930_spi_connect_cdma(&s->spi[1], &s->cdma, S5L8930_SPI_BASE(1));
 
     /*
      * the wi-fi chip is the only card on the sdio host; the iop firmware drives the

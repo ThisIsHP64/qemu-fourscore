@@ -51,6 +51,7 @@ typedef struct S5L8930CDMAChannel {
     uint32_t m2m_cfg;       /* config word of a memory to memory channel */
     bool m2m_armed;         /* started and waiting for its partner channel */
     bool flushed;           /* a flush request was accepted and not yet aborted */
+    bool report_end;        /* the chain register reads back the stop entry once done */
 } S5L8930CDMAChannel;
 
 typedef struct S5L8930CDMAAesCtx {

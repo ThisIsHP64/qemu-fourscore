@@ -2409,6 +2409,273 @@ static void test_fmi_ecc_release_keeps_transfer(void)
     g_free(path);
 }
 
+/* the multitouch controller on spi1: chip select is gpio 49, reset gpio 20, interrupt gpio 21 */
+#define MT_SPI              1
+#define MT_CS_PIN           49
+#define MT_RESET_PIN        20
+#define MT_IRQ_PIN          21
+#define GPIO_PIN_OUTPUT     0x2
+#define MT_FILL             0x18e1
+
+static void mt_pin(QTestState *qts, unsigned pin, unsigned level)
+{
+    qtest_writel(qts, GPIO_BASE + 4 * pin, GPIO_PIN_OUTPUT | level);
+}
+
+/* one full duplex transfer the way the guest driver does it: count first, then 16 byte chunks */
+static void mt_xfer(QTestState *qts, const uint8_t *tx, uint8_t *rx, unsigned n)
+{
+    spi_write(qts, MT_SPI, SPI_CTRL, SPI_CTRL_START | SPI_CTRL_FLUSH_TX | SPI_CTRL_FLUSH_RX);
+    spi_write(qts, MT_SPI, SPI_RXCOUNT, n);
+    mt_pin(qts, MT_CS_PIN, 0);
+    for (unsigned done = 0; done < n;) {
+        unsigned chunk = MIN(n - done, SPI_FIFO_DEPTH);
+
+        for (unsigned i = 0; i < chunk; i++) {
+            spi_write(qts, MT_SPI, SPI_TXDATA, tx[done + i]);
+        }
+        for (unsigned i = 0; i < chunk; i++) {
+            rx[done + i] = spi_read(qts, MT_SPI, SPI_RXDATA);
+        }
+        done += chunk;
+    }
+    mt_pin(qts, MT_CS_PIN, 1);
+}
+
+static uint16_t mt_sum(const uint8_t *p, unsigned n)
+{
+    uint16_t sum = 0;
+
+    while (n--) {
+        sum += *p++;
+    }
+    return sum;
+}
+
+/* the hbpp probe: the idle pattern must read back as 18 e1 */
+static void mt_probe(QTestState *qts, uint8_t *rx)
+{
+    uint8_t tx[16] = { 0x1a, 0xa1 };
+
+    for (unsigned i = 2; i < 16; i += 2) {
+        tx[i] = MT_FILL >> 8;
+        tx[i + 1] = MT_FILL & 0xff;
+    }
+    mt_xfer(qts, tx, rx, 16);
+}
+
+/* a rom mode data packet with a short payload, acknowledged by an attention ack */
+static uint16_t mt_download(QTestState *qts, const uint8_t *cmd, unsigned n)
+{
+    uint8_t ack[2] = { 0x1a, 0xa1 }, rx[2], scratch[64];
+
+    mt_xfer(qts, cmd, scratch, n);
+    mt_xfer(qts, ack, rx, 2);
+    return (rx[0] << 8) | rx[1];
+}
+
+static void mt_enter_firmware(QTestState *qts)
+{
+    uint8_t exec[12] = { 0x1d, 0x53, 0x18, 0x00, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00 };
+    uint8_t rx[12];
+
+    mt_xfer(qts, exec, rx, sizeof(exec));
+}
+
+static void mt_e_packet(uint8_t *p, uint8_t cmd, uint8_t a, uint8_t b)
+{
+    memset(p, 0, 16);
+    p[0] = cmd;
+    p[1] = a;
+    p[2] = b;
+    p[14] = mt_sum(p, 14);
+    p[15] = mt_sum(p, 14) >> 8;
+}
+
+static void host_touch(QTestState *qts, int x, int y, int down)
+{
+    /* absolute axes run 0 to 0x7fff over the whole panel */
+    qtest_qmp_assert_success(qts,
+        "{'execute': 'input-send-event', 'arguments': {'events': ["
+        "{'type': 'abs', 'data': {'axis': 'x', 'value': %d}},"
+        "{'type': 'abs', 'data': {'axis': 'y', 'value': %d}},"
+        "{'type': 'btn', 'data': {'down': %i, 'button': 'left'}}]}}",
+        x, y, down);
+}
+
+static void test_mt_hbpp_detect(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t rx[16];
+
+    mt_probe(qts, rx);
+    g_assert_cmphex((rx[0] << 8) | rx[1], ==, MT_FILL);
+    g_assert_cmphex((rx[2] << 8) | rx[3], ==, MT_FILL);
+    qtest_quit(qts);
+}
+
+static void test_mt_rom_download_acks(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t data[40] = { 0x18, 0xe1, 0x30, 0x01, 0x00, 0x04 };
+    uint8_t regwr[16] = { 0x1e, 0x33, 0x30, 0x0c, 0x10, 0x00 };
+
+    /* a data packet reads back as 0x4bc1 and a register write as 0x4ad1, the words the driver checks */
+    g_assert_cmphex(mt_download(qts, data, sizeof(data)), ==, 0x4bc1);
+    g_assert_cmphex(mt_download(qts, regwr, sizeof(regwr)), ==, 0x4ad1);
+    qtest_quit(qts);
+}
+
+static void test_mt_firmware_properties(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t tx[16], rx[16];
+
+    mt_enter_firmware(qts);
+
+    /* the device info and report info queries are asked twice, the second transfer collects */
+    mt_e_packet(tx, 0xe2, 0, 0);
+    mt_xfer(qts, tx, rx, 16);
+    mt_xfer(qts, tx, rx, 16);
+    g_assert_cmphex(rx[0], ==, 0xe2);
+    g_assert_cmphex(rx[14] | (rx[15] << 8), ==, mt_sum(rx, 14));
+
+    mt_e_packet(tx, 0xe3, 0xd1, 0);
+    mt_xfer(qts, tx, rx, 16);
+    mt_xfer(qts, tx, rx, 16);
+    g_assert_cmphex(rx[0], ==, 0xe3);
+    g_assert_cmpuint(rx[2], ==, 0);
+    g_assert_cmpuint(rx[3], ==, 1);
+
+    /* an unknown report is refused, not an error on the wire */
+    mt_e_packet(tx, 0xe3, 0x77, 0);
+    mt_xfer(qts, tx, rx, 16);
+    mt_xfer(qts, tx, rx, 16);
+    g_assert_cmpuint(rx[2], ==, 1);
+
+    /* a two stage control read of the family id */
+    mt_e_packet(tx, 0xe6, 0xd1, 0);
+    tx[3] = 1;
+    mt_xfer(qts, tx, rx, 16);
+    tx[2] = 1;
+    mt_xfer(qts, tx, rx, 16);
+    g_assert_cmphex(rx[0], ==, 0xe6);
+    g_assert_cmphex(rx[3], ==, 0x50);
+    qtest_quit(qts);
+}
+
+static void test_mt_touch_frames(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t tx[16], len[16], rx[128];
+    unsigned flen;
+
+    qtest_writel(qts, GPIO_BASE + 4 * MT_IRQ_PIN, 0x20a);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, 1u << MT_IRQ_PIN);
+    mt_enter_firmware(qts);
+
+    /* a touch in the middle of the panel announces a frame on gpio 21 */
+    host_touch(qts, 0x4000, 0x4000, 1);
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS) & (1u << MT_IRQ_PIN), ==,
+                    1u << MT_IRQ_PIN);
+
+    /* the length packet is what the idle chip shifts out during the next transfer */
+    mt_e_packet(tx, 0xeb, 1, 0);
+    mt_xfer(qts, tx, len, 16);
+    g_assert_cmphex(len[0], ==, 0xea);
+    flen = len[1] | (len[2] << 8);
+    g_assert_cmpuint(flen, ==, 0x18 + 0x1c + 2);
+    g_assert_cmphex(len[14] | (len[15] << 8), ==, mt_sum(len, 14));
+
+    /* then the frame itself: a header whose first five bytes sum to zero, the report and its sum */
+    {
+        uint8_t clear[128] = { 0 };
+
+        clear[0] = 0xeb;
+        clear[1] = 1;
+        clear[2] = 1;
+        mt_xfer(qts, clear, rx, flen + 5);
+    }
+    g_assert_cmphex(rx[0], ==, 0xea);
+    g_assert_cmpuint(rx[2] | (rx[3] << 8), ==, flen);
+    g_assert_cmpuint(mt_sum(rx, 5) & 0xff, ==, 0);
+    g_assert_cmphex(rx[5], ==, 0x44);
+    g_assert_cmpuint(rx[5 + 0x10], ==, 1);
+    g_assert_cmpuint(rx[5 + 0x11], ==, 0x1c);
+    /* finger 1 makes touch, in the middle of the sensor surface */
+    g_assert_cmpuint(rx[5 + 0x18], ==, 1);
+    g_assert_cmpuint(rx[5 + 0x18 + 1], ==, 3);
+    {
+        int16_t x = rx[5 + 0x18 + 4] | (rx[5 + 0x18 + 5] << 8);
+        int16_t y = rx[5 + 0x18 + 6] | (rx[5 + 0x18 + 7] << 8);
+
+        g_assert_cmpint(x, >, 2000);
+        g_assert_cmpint(x, <, 3500);
+        g_assert_cmpint(y, >, 3000);
+        g_assert_cmpint(y, <, 5000);
+    }
+    g_assert_cmphex(rx[5 + flen - 2] | (rx[5 + flen - 1] << 8), ==, mt_sum(rx + 5, flen - 2));
+
+    /* a finger near the top of the screen is near the top of the sensor range, y runs upward */
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, 1u << MT_IRQ_PIN);
+    host_touch(qts, 0x4000, 0x0, 1);
+    mt_e_packet(tx, 0xeb, 2, 0);
+    mt_xfer(qts, tx, len, 16);
+    g_assert_cmphex(len[0], ==, 0xea);
+    {
+        uint8_t clear[128] = { 0 };
+        int16_t y;
+
+        clear[0] = 0xeb;
+        clear[1] = 2;
+        clear[2] = 1;
+        mt_xfer(qts, clear, rx, flen + 5);
+        g_assert_cmpuint(rx[5 + 0x18 + 1], ==, 4);
+        y = rx[5 + 0x18 + 6] | (rx[5 + 0x18 + 7] << 8);
+        g_assert_cmpint(y, >, 7000);
+    }
+    qtest_quit(qts);
+}
+
+static void test_mt_reset_returns_to_rom(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t rx[16];
+
+    mt_enter_firmware(qts);
+    mt_probe(qts, rx);
+    /* in firmware mode the idle answer is a length packet, not the rom pattern */
+    g_assert_cmphex(rx[0], ==, 0xea);
+
+    /* the driver resets the chip by pulling the line low; any low drive is a reset */
+    mt_pin(qts, MT_RESET_PIN, 0);
+    mt_probe(qts, rx);
+    g_assert_cmphex((rx[0] << 8) | rx[1], ==, MT_FILL);
+    qtest_quit(qts);
+}
+
+static void test_spi_duplex_longer_than_fifo(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t tx[48] = { 0x18, 0xe1, 0x30, 0x01 }, rx[48];
+
+    /*
+     * the rom chip shifts its idle pattern out of every byte past its answer, so a
+     * transfer of three fifo loads must return the pattern intact: no byte may be
+     * lost or doubled when the rx fifo fills up between chunks
+     */
+    mt_xfer(qts, tx, rx, sizeof(tx));
+    mt_xfer(qts, tx, rx, sizeof(tx));
+    for (unsigned i = 0; i < 2; i++) {
+        g_assert_cmphex(rx[i], ==, 0x4b + 0x76 * i);
+    }
+    for (unsigned i = 2; i < sizeof(tx); i++) {
+        g_assert_cmphex(rx[i], ==, (i & 1) ? 0xe1 : 0x18);
+    }
+    g_assert_cmphex(spi_read(qts, MT_SPI, SPI_RXCOUNT), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -2559,6 +2826,17 @@ int main(int argc, char **argv)
                    test_fmi_ecc_release_keeps_transfer);
     qtest_add_func("/fourscore-n90/fmi/encrypted-write-survives-stall",
                    test_fmi_encrypted_write_survives_stall);
+
+    qtest_add_func("/fourscore-n90/multitouch/hbpp-detect", test_mt_hbpp_detect);
+    qtest_add_func("/fourscore-n90/multitouch/rom-download-acks",
+                   test_mt_rom_download_acks);
+    qtest_add_func("/fourscore-n90/multitouch/firmware-properties",
+                   test_mt_firmware_properties);
+    qtest_add_func("/fourscore-n90/multitouch/touch-frames", test_mt_touch_frames);
+    qtest_add_func("/fourscore-n90/multitouch/reset-returns-to-rom",
+                   test_mt_reset_returns_to_rom);
+    qtest_add_func("/fourscore-n90/spi/duplex-longer-than-fifo",
+                   test_spi_duplex_longer_than_fifo);
 
     return g_test_run();
 }

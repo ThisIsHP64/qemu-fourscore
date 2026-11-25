@@ -53,6 +53,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930GPIOState, S5L8930_GPIO)
 #define PIN_MODE_MASK    0xe
 #define PIN_MODE_OUTPUT  0x2
 
+/* output pins that boards wire to a peripheral: ports 0 to 7 */
+#define GPIO_OUT_PINS    64
+
 /* home, hold (power), volume up, volume down, ringer switch on port 0 */
 #define GPIO_NUM_BUTTONS 5
 #define GPIO_BUTTON_HOLD 1
@@ -62,6 +65,8 @@ struct S5L8930GPIOState {
 
     MemoryRegion iomem;
     qemu_irq irq;
+    /* level a pin drives while its config word selects output mode */
+    qemu_irq pin_out[GPIO_OUT_PINS];
     uint32_t regs[GPIO_WORDS];
     /* board level of every input pin */
     uint8_t level[GPIO_PIN_WORDS];
@@ -190,6 +195,9 @@ static void gpio_write(void *opaque, hwaddr offset, uint64_t value, unsigned siz
         return;
     }
     s->regs[offset / 4] = value;
+    if (offset / 4 < GPIO_OUT_PINS && (value & PIN_MODE_MASK) == PIN_MODE_OUTPUT) {
+        qemu_set_irq(s->pin_out[offset / 4], value & PIN_LEVEL);
+    }
     /* a pin changing its interrupt type can change what is pending */
     if (offset / 4 < GPIO_IC_PINS) {
         gpio_ic_update(s);
@@ -294,6 +302,7 @@ static void gpio_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), gpio_set_button, "button", GPIO_NUM_BUTTONS);
     qdev_init_gpio_in_named(DEVICE(obj), gpio_set_ic_pin, "pin", GPIO_IC_PINS);
+    qdev_init_gpio_out_named(DEVICE(obj), s->pin_out, "pin-out", GPIO_OUT_PINS);
     s->release_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, gpio_release_boot_buttons, s);
 }
 
