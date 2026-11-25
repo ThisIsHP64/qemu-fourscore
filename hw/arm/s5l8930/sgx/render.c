@@ -110,7 +110,7 @@ static inline float as_float(uint32_t v)
 
 static uint32_t usse_address(const SGXRenderJob *job, uint32_t w0)
 {
-    return job->code_base[w0 & 0xf] + (w0 >> 4 & 0xfff);
+    return job->code_base[w0 & 0xf] + (w0 >> 4 & 0x1fff);
 }
 
 static bool load_code(Renderer *r, uint32_t w0, USSEProgram *prog)
@@ -210,7 +210,11 @@ static void handle_state_entry(Renderer *r, uint32_t word)
         if (res.ev[i].dest != PDS_DOUTD) {
             continue;
         }
-        if (program_emits_to_ta(&task)) {
+        uint32_t header;
+
+        /* a constants block can end in an emit of its first dwords too, so a ta state also needs a
+         * header word whose high half is clear (the constants start with floats) */
+        if (program_emits_to_ta(&task) && sgx_mem_read32(r->mem, dma_addr, &header) && !(header >> 16)) {
             /* a ta state entry carries one block */
             if (!read_ta_state(r, dma_addr)) {
                 note_error(r, "ta state block at %#x unreadable", dma_addr);
@@ -391,7 +395,7 @@ static bool run_vertex(Renderer *r, uint32_t vpds, uint32_t index, uint32_t outp
 
     memcpy(vp, r->ta.viewport, sizeof(vp));
     if (w == 0.0f) {
-        note_error(r, "vertex %u has clip w 0", index);
+        note_error(r, "vertex %u of pds %#x has clip w 0", index, vpds);
         return false;
     }
     out->w = w;
@@ -537,6 +541,14 @@ static void handle_draw(Renderer *r, const uint32_t w[6])
             have[indices[i]] = true;
         }
     }
+    if (getenv("SGX_RENDER_VERBOSE")) {
+        /* a one line summary per draw: enough to see where a draw lands and what it samples */
+        const Vertex *v0 = &cache[indices[0]], *v1 = &cache[indices[count > 2 ? 2 : 0]];
+
+        fprintf(stderr, "sgx render: draw %u pds %#x count %u ispa %08x tex %ux%u v0 (%.1f %.1f %.2f w %.2f) "
+                "v2 (%.1f %.1f) var0 %.3f %.3f\n", draw_id, vpds, count, ds->ispa, ds->pix.tex.width, ds->pix.tex.height,
+                v0->x, v0->y, v0->z, v0->w, v1->x, v1->y, v0->var[0], v0->var[1]);
+    }
     if (prim_type == 0) {
         for (uint32_t i = 0; i + 2 < count; i += 3) {
             add_prim(r, &cache[indices[i]], &cache[indices[i + 1]], &cache[indices[i + 2]], draw_id);
@@ -674,11 +686,12 @@ static void raster_prim(Renderer *r, const Prim *p, int row0, int row1, uint32_t
 }
 
 /* runs every segment of the primitive list on one band of rows. pass type 3 objects edit the visible
- * bits in submission order; between them the draws run opaque, punch-through, then translucent, each
- * in submission order */
+ * bits in submission order; between them every draw runs in submission order whatever its pass type: the
+ * guest draws all its layers with depth always and no depth write (nothing for a depth buffer to sort),
+ * and it submits an opaque text layer after the translucent cell background it sits on, which is visible
+ * on the device only when the order is the submission order */
 static void run_band(Renderer *r, int row0, int row1, uint32_t *pixels)
 {
-    static const int pass_order[] = { PASS_OPAQUE, PASS_PUNCH, PASS_TRANSLUCENT, PASS_DISCARD };
     uint32_t seg = 0;
 
     for (uint32_t i = 0; i <= r->nprims; i++) {
@@ -687,13 +700,11 @@ static void run_band(Renderer *r, int row0, int row1, uint32_t *pixels)
         if (i < r->nprims && !is_mask) {
             continue;
         }
-        for (size_t k = 0; k < sizeof(pass_order) / sizeof(pass_order[0]); k++) {
-            for (uint32_t j = seg; j < i; j++) {
-                DrawState *ds = &r->draws[r->prims[j].draw];
+        for (uint32_t j = seg; j < i; j++) {
+            DrawState *ds = &r->draws[r->prims[j].draw];
 
-                if (ds->pass == pass_order[k] && !__atomic_load_n(&ds->pix.failed, __ATOMIC_RELAXED)) {
-                    raster_prim(r, &r->prims[j], row0, row1, pixels);
-                }
+            if (!__atomic_load_n(&ds->pix.failed, __ATOMIC_RELAXED)) {
+                raster_prim(r, &r->prims[j], row0, row1, pixels);
             }
         }
         if (is_mask && !__atomic_load_n(&r->draws[r->prims[i].draw].pix.failed, __ATOMIC_RELAXED)) {

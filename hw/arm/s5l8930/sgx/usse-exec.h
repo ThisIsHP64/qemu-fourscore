@@ -35,6 +35,7 @@ typedef struct USSEState {
     uint32_t sa[USSE_REGS];  /* secondary attributes */
     uint32_t o[USSE_REGS];   /* outputs */
     bool p[4];               /* predicates */
+    uint32_t idx[2];         /* index registers idx1 and idx2, zero at the start of a program */
     int32_t moe_inc[4];      /* repeat increments of dst, src0, src1, src2 (smlsi) */
     bool moe_swizzle[4];     /* an smlsi installed a swizzle for the operand (not modelled) */
     uint32_t emits;          /* emit instructions executed */

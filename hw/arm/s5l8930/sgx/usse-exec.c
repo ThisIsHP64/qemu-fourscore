@@ -20,6 +20,7 @@ typedef struct Operand {
     Bank bank;
     uint32_t num;
     bool c10;  /* per operand format flag of the fixed point classes */
+    uint8_t idx;  /* 1 or 2 when the operand is bank[idxN + num], 0 otherwise */
 } Operand;
 
 static const uint32_t hw_constant_bits[64] = {
@@ -154,6 +155,14 @@ static Operand bad_operand(void)
     return (Operand){ .bank = BANK_BAD };
 }
 
+/* an indexed operand: number = bank (2 bits) | index register (1 bit) | offset (4 bits) */
+static Operand indexed_operand(uint32_t num)
+{
+    static const Bank banks[4] = { BANK_R, BANK_O, BANK_PA, BANK_SA };
+
+    return (Operand){ .bank = banks[num >> 5 & 3], .num = num & 0xf, .idx = (uint8_t)((num >> 4 & 1) + 1) };
+}
+
 static Operand internal_operand(uint32_t n)
 {
     return (Operand){ .bank = BANK_R, .num = INTERNAL_BASE + (n & 3) };
@@ -167,17 +176,19 @@ static Operand decode_dst(uint64_t w, bool ext_allowed)
 
     switch (bank | ext << 2) {
     case 0:
-        return (Operand){ BANK_R, num, false };
+        return (Operand){ BANK_R, num, false, 0 };
     case 1:
-        return (Operand){ BANK_O, num, false };
+        return (Operand){ BANK_O, num, false, 0 };
     case 2:
-        return (Operand){ BANK_PA, num, false };
+        return (Operand){ BANK_PA, num, false, 0 };
+    case 3:
+        return indexed_operand(num);
     case 4:
-        return (Operand){ BANK_SA, num, false };
+        return (Operand){ BANK_SA, num, false, 0 };
     case 7:
         return internal_operand(num);
     default:
-        return bad_operand();  /* indexed, special and index register destinations */
+        return bad_operand();  /* special and index register destinations */
     }
 }
 
@@ -196,21 +207,23 @@ static Operand decode_src(uint64_t w, int slot, bool ext_allowed)
     }
     switch (bank | ext << 2) {
     case 0:
-        return (Operand){ BANK_R, num, false };
+        return (Operand){ BANK_R, num, false, 0 };
     case 1:
-        return (Operand){ BANK_O, num, false };
+        return (Operand){ BANK_O, num, false, 0 };
     case 2:
-        return (Operand){ BANK_PA, num, false };
+        return (Operand){ BANK_PA, num, false, 0 };
     case 3:
-        return (Operand){ BANK_SA, num, false };
+        return (Operand){ BANK_SA, num, false, 0 };
+    case 4:
+        return indexed_operand(num);
     case 5:
-        return num < 64 ? (Operand){ BANK_C, num, false } : bad_operand();
+        return num < 64 ? (Operand){ BANK_C, num, false, 0 } : bad_operand();
     case 6:
-        return (Operand){ BANK_IMM, num, false };
+        return (Operand){ BANK_IMM, num, false, 0 };
     case 7:
         return internal_operand(num);
     default:
-        return bad_operand();  /* indexed sources */
+        return bad_operand();
     }
 }
 
@@ -222,13 +235,13 @@ static Operand decode_src0(uint64_t w, int ext_bit)
 
     switch (bank | ext << 1) {
     case 0:
-        return (Operand){ BANK_R, num, false };
+        return (Operand){ BANK_R, num, false, 0 };
     case 1:
-        return (Operand){ BANK_PA, num, false };
+        return (Operand){ BANK_PA, num, false, 0 };
     case 2:
-        return (Operand){ BANK_O, num, false };
+        return (Operand){ BANK_O, num, false, 0 };
     default:
-        return (Operand){ BANK_SA, num, false };
+        return (Operand){ BANK_SA, num, false, 0 };
     }
 }
 
@@ -236,7 +249,7 @@ static Operand decode_src0(uint64_t w, int ext_bit)
  * registers r124 to r127 keep their whole field and read as c10 */
 static Operand fixed_point(Operand op)
 {
-    if (op.bank <= BANK_SA) {
+    if (op.bank <= BANK_SA && !op.idx) {
         op.c10 = op.num >> 6 & 1;
         if (op.num < INTERNAL_BASE) {
             op.num &= 0x3f;
@@ -263,7 +276,7 @@ static uint32_t *reg_file(USSEState *st, Bank bank)
 
 static bool read_operand(USSEState *st, Operand op, int32_t offset, uint32_t *out)
 {
-    int64_t n = (int64_t)op.num + offset;
+    int64_t n = (int64_t)op.num + offset + (op.idx ? st->idx[op.idx - 1] : 0);
     uint32_t *file;
     bool ok = true;
 
@@ -291,7 +304,7 @@ static bool read_operand(USSEState *st, Operand op, int32_t offset, uint32_t *ou
 
 static bool write_operand(USSEState *st, Operand op, int32_t offset, uint32_t value)
 {
-    int64_t n = (int64_t)op.num + offset;
+    int64_t n = (int64_t)op.num + offset + (op.idx ? st->idx[op.idx - 1] : 0);
     uint32_t *file = reg_file(st, op.bank);
 
     if (!file || n < 0 || n >= USSE_REGS) {
@@ -830,6 +843,46 @@ static USSEStatus exec_sop2(USSEState *st, uint64_t w)
     return write_operand(st, dst, 0, pack_u8(out)) ? USSE_OK : USSE_ERR_REGISTER;
 }
 
+/*
+ * sopwm: per byte (s1 * c1) cop (s2 * c2) written to the bytes the mask names, the other bytes of the
+ * destination stay. the selects are 0 zero, 1 alpha saturate, 2 s1, 3 s1a, 6 s2, 7 s2a; the alpha byte uses
+ * aop and the same selects
+ */
+static USSEStatus exec_sopwm(USSEState *st, uint64_t w)
+{
+    static const uint32_t map[8] = { 0, 5, 1, 3, 8, 8, 2, 4 };  /* to the sop2_factor numbering */
+    Operand dst = fixed_point(decode_dst(w, false));
+    Operand src1 = fixed_point(decode_src(w, 1, true));
+    Operand src2 = fixed_point(decode_src(w, 2, true));
+    uint32_t c1 = (uint32_t)(BITS(w, 38, 40) | BITS(w, 56, 56) << 3);
+    uint32_t c2 = (uint32_t)(BITS(w, 35, 37) | BITS(w, 47, 47) << 3);
+    uint32_t cop = HI(w, 20, 21), aop = HI(w, 9, 10);
+    uint32_t mask = H1(w, 12) | H1(w, 13) << 1 | H1(w, 14) << 2 | H1(w, 11) << 3;
+    uint32_t s1[4], s2[4], out[4], old = 0;
+
+    if (!pred2_ok(st, HI(w, 25, 26))) {
+        return USSE_OK;
+    }
+    if (dst.bank == BANK_BAD || src1.bank == BANK_BAD || src2.bank == BANK_BAD || dst.c10 || dst.idx ||
+        map[c1 & 7] == 8 || map[c2 & 7] == 8) {
+        return USSE_ERR_UNSUPPORTED;
+    }
+    if (!fetch_color(st, src1, s1) || !fetch_color(st, src2, s2) || !read_operand(st, dst, 0, &old)) {
+        return USSE_ERR_REGISTER;
+    }
+    for (int i = 0; i < 4; i++) {
+        uint32_t f1, f2;
+
+        if (!sop2_factor(map[c1 & 7], c1 >> 3, s1[i], s2[i], s1[3], s2[3], &f1) ||
+            !sop2_factor(map[c2 & 7], c2 >> 3, s1[i], s2[i], s1[3], s2[3], &f2)) {
+            return USSE_ERR_UNSUPPORTED;
+        }
+        out[i] = mask >> i & 1 ? sop_combine(i < 3 ? cop : aop, mul255(s1[i], f1), mul255(s2[i], f2))
+                               : (old >> (8 * i) & 0xff);
+    }
+    return write_operand(st, dst, 0, pack_u8(out)) ? USSE_OK : USSE_ERR_REGISTER;
+}
+
 /* factor of the sop3 family: 0 zero, 1 alpha saturate, 2 s1, 3 s1a, 4 s0, 5 s0a, 6 s2, 7 s2a */
 static bool sop3_factor(uint32_t sel, bool comp, const uint32_t s0[4], const uint32_t s1[4],
                         const uint32_t s2[4], int ch, uint32_t *out)
@@ -1024,6 +1077,9 @@ USSEStatus usse_run(USSEState *st, const USSEProgram *prog)
             break;
         case 0x11:
             status = exec_sop3(st, w);
+            break;
+        case 0x12:
+            status = exec_sopwm(st, w);
             break;
         case 0x1f:
             status = exec_special(st, w);

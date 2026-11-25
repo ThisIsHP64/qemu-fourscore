@@ -49,7 +49,7 @@ bool sgx_job_from_packet(const SGXMem *mem, uint32_t packet, const uint32_t code
     for (uint32_t i = 0; i < pds.count; i++) {
         uint32_t n;
 
-        n = end_of_tile_words(mem, job->code_base[pds.ev[i].w[0] & 0xf] + (pds.ev[i].w[0] >> 4 & 0xfff),
+        n = end_of_tile_words(mem, job->code_base[pds.ev[i].w[0] & 0xf] + (pds.ev[i].w[0] >> 4 & 0x1fff),
                               words);
         if (n > best) {
             best = n;

@@ -146,6 +146,40 @@ static void test_fragment_modulate(void)
     g_assert_cmpuint((st.o[0] >> 16) & 0xff, ==, 0);
 }
 
+/* program 0x94003b80 of a text label draw: mov o0, pa[idx1+0]; the index register is zero when a program starts */
+static void test_indexed_source(void)
+{
+    static const uint64_t code[] = { W(0x20002000, 0x28871001) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[0] = 0x1111;
+    st.pa[3] = 0x3333;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0], ==, 0x1111);
+    usse_state_init(&st);
+    st.idx[0] = 3;
+    st.pa[0] = 0x1111;
+    st.pa[3] = 0x3333;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0], ==, 0x3333);
+}
+
+/* sopwm o0, pa0, pa0 [end mask=6 cop=max aop=max] with zero factors clears the masked bytes of the destination */
+static void test_sopwm_mask(void)
+{
+    static const uint64_t code[] = { W(0xa0000000, 0x90b46601) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[0] = 0x12345678;
+    st.o[0] = 0xffffffff;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0], ==, 0xff0000ff);
+}
+
 static void test_unsupported_is_reported(void)
 {
     /* a movc word is not modelled: the run must fail cleanly and name the word */
@@ -209,6 +243,8 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/fragment-copy", test_fragment_copy);
     g_test_add_func("/sgx/usse/fragment-blend", test_fragment_blend);
     g_test_add_func("/sgx/usse/fragment-modulate", test_fragment_modulate);
+    g_test_add_func("/sgx/usse/indexed-source", test_indexed_source);
+    g_test_add_func("/sgx/usse/sopwm-mask", test_sopwm_mask);
     g_test_add_func("/sgx/usse/unsupported", test_unsupported_is_reported);
     g_test_add_func("/sgx/usse/program-load", test_program_load_stops_at_end);
     g_test_add_func("/sgx/usse/end-of-tile-emit-log", test_end_of_tile_emit_log);
