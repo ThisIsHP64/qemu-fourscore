@@ -43,6 +43,7 @@ struct S5L8930SGXState {
     char *dump_path;
     uint32_t dump_depth;
     uint32_t dump_chase;
+    uint32_t dump_full;
     FILE *dump_file;
     /* the last sgx mmu mapping written to the dump, to write it again only when it changes */
     GArray *dump_map;

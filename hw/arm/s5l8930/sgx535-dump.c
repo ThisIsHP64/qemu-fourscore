@@ -25,6 +25,10 @@
  *   base record   u32 magic 'SGXB', u32 kick, then the 16 USE_CODE_BASE register values, written
  *                 before a packet record whenever they differ from the last ones written (all zero
  *                 until the first one)
+ *   full record   u32 magic 'SGXF', u32 kick, u32 count, then count pages {u32 device page, u64
+ *                 physical page, 4096 bytes}: every mapped page that reads back, written before every
+ *                 dump-full'th render packet, so a render can be replayed offline with its vertex,
+ *                 index, texture and target memory (about 11 mb each on a booted guest)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -40,6 +44,7 @@
 #define DUMP_MAP_MAGIC      0x4d584753u
 #define DUMP_PAGE_MAGIC     0x47584753u
 #define DUMP_BASE_MAGIC     0x42584753u
+#define DUMP_FULL_MAGIC     0x46584753u
 #define DUMP_PAGE           0x1000u
 #define USE_CODE_BASE0      0xa0c
 #define USE_CODE_BASES      16
@@ -240,6 +245,41 @@ static bool sgx_dump_code(S5L8930SGXState *s)
     return true;
 }
 
+/* every mapped page, after sgx_dump_map has refreshed dump_map; unreadable pages are left out */
+static bool sgx_dump_full(S5L8930SGXState *s)
+{
+    g_autofree uint8_t *page = g_malloc(DUMP_PAGE);
+    FILE *f = s->dump_file;
+    guint pairs = s->dump_map ? s->dump_map->len / 2 : 0;
+    uint32_t count = 0;
+    long count_at;
+
+    if (!(sgx_dump_put32(f, DUMP_FULL_MAGIC) && sgx_dump_put32(f, s->kicks))) {
+        return false;
+    }
+    /* the count is patched in afterwards since pages that fail to read are skipped */
+    count_at = ftell(f);
+    if (count_at < 0 || !sgx_dump_put32(f, 0)) {
+        return false;
+    }
+    for (guint i = 0; i < pairs; i++) {
+        uint32_t dva = g_array_index(s->dump_map, uint32_t, i * 2);
+        hwaddr pa;
+
+        if (!s5l8930_sgx_translate(s, dva, &pa) ||
+            s5l8930_sgx_read(s, dva, page, DUMP_PAGE) != DUMP_PAGE) {
+            continue;
+        }
+        if (!(sgx_dump_put32(f, dva) && sgx_dump_put32(f, (uint32_t)pa) &&
+              sgx_dump_put32(f, (uint32_t)(pa >> 32)) && fwrite(page, DUMP_PAGE, 1, f) == 1)) {
+            return false;
+        }
+        count++;
+    }
+    return fseek(f, count_at, SEEK_SET) == 0 && sgx_dump_put32(f, count) &&
+           fseek(f, 0, SEEK_END) == 0;
+}
+
 void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet, uint32_t size)
 {
     g_autoptr(GArray) blocks = NULL;
@@ -278,7 +318,10 @@ void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet,
     }
 
     f = s->dump_file;
-    ok = sgx_dump_map(s) && sgx_dump_code(s) && sgx_dump_put32(f, DUMP_RECORD_MAGIC) && sgx_dump_put32(f, kind) &&
+    ok = sgx_dump_map(s) && sgx_dump_code(s) &&
+         (kind != S5L8930_SGX_KIND_RENDER || !s->dump_full || s->renders % s->dump_full ||
+          sgx_dump_full(s)) &&
+         sgx_dump_put32(f, DUMP_RECORD_MAGIC) && sgx_dump_put32(f, kind) &&
          sgx_dump_put32(f, s->kicks) && sgx_dump_put32(f, packet) &&
          sgx_dump_put32(f, blocks->len);
     for (guint i = 0; ok && i < blocks->len; i++) {

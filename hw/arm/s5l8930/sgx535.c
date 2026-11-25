@@ -503,6 +503,8 @@ static const Property sgx_properties[] = {
     /* pointer levels followed from each packet, and bytes captured per pointer target */
     DEFINE_PROP_UINT32("dump-depth", S5L8930SGXState, dump_depth, 2),
     DEFINE_PROP_UINT32("dump-chase", S5L8930SGXState, dump_chase, 0x200),
+    /* every n'th render (counted from 1) also gets a snapshot of all mapped pages; 0 = never */
+    DEFINE_PROP_UINT32("dump-full", S5L8930SGXState, dump_full, 0),
 };
 
 static void sgx_class_init(ObjectClass *klass, const void *data)

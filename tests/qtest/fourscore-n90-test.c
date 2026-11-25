@@ -3159,6 +3159,66 @@ static void test_sgx_dump_code(void)
     unlink(path);
 }
 
+/* checks an 'SGXF' full snapshot at off holds every mapped page; returns the offset past it */
+static size_t sgx_dump_full_record(const uint8_t *buf, size_t len, size_t off, uint32_t marker_dva,
+                                   uint32_t marker)
+{
+    uint32_t count;
+    bool seen = false;
+
+    g_assert_cmpuint(off + 12, <=, len);
+    g_assert_cmphex((uint32_t)ldl_le_p(buf + off), ==, 0x46584753u);
+    count = ldl_le_p(buf + off + 8);
+    g_assert_cmpuint(count, ==, SGX_PAGES);
+    off += 12;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t dva = ldl_le_p(buf + off);
+
+        g_assert_cmpuint(off + 12 + 0x1000, <=, len);
+        g_assert_cmphex((uint32_t)ldl_le_p(buf + off + 4), ==, sgx_pa(dva));
+        if (dva == (marker_dva & ~0xfffu)) {
+            g_assert_cmphex((uint32_t)ldl_le_p(buf + off + 12 + (marker_dva & 0xfff)), ==, marker);
+            seen = true;
+        }
+        off += 12 + 0x1000;
+    }
+    g_assert_true(seen);
+    return off;
+}
+
+static void test_sgx_dump_full(void)
+{
+    g_autoptr(GError) err = NULL;
+    g_autofree char *path = NULL;
+    g_autofree uint8_t *buf = NULL;
+    uint32_t kind, packet, nblocks;
+    size_t len, off;
+    int fd = g_file_open_tmp("fourscore-sgxdump-XXXXXX", &path, &err);
+    QTestState *qts;
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qts = qtest_initf(N90_ARGS " -global s5l8930-sgx535.dump=%s -global s5l8930-sgx535.dump-full=2",
+                      path);
+    sgx_setup(qts);
+    sgx_kick(qts);
+    sgx_mem_write(qts, SGX_DEV + 0x3f008, 0xfeedf00d);
+    sgx_dump_render(qts, 0);
+    sgx_dump_render(qts, 0x2c0);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(path, (gchar **)&buf, &len, &err));
+    off = 8 + 12 + SGX_PAGES * 8;
+    /* render 1 has no snapshot, render 2 has one right before its packet record */
+    off = sgx_dump_record(buf, len, off, &kind, &packet, &nblocks);
+    g_assert_cmpuint(off, >, 0);
+    off = sgx_dump_full_record(buf, len, off, SGX_DEV + 0x3f008, 0xfeedf00d);
+    off = sgx_dump_record(buf, len, off, &kind, &packet, &nblocks);
+    g_assert_cmpuint(off, ==, len);
+    g_assert_cmpuint(kind, ==, 1);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -3327,6 +3387,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/sgx/power-down", test_sgx_power_down);
     qtest_add_func("/fourscore-n90/sgx/dump", test_sgx_dump);
     qtest_add_func("/fourscore-n90/sgx/dump-code", test_sgx_dump_code);
+    qtest_add_func("/fourscore-n90/sgx/dump-full", test_sgx_dump_full);
 
     return g_test_run();
 }
