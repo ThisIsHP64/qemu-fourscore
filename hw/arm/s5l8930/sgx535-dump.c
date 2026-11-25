@@ -319,7 +319,8 @@ void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet,
 
     f = s->dump_file;
     ok = sgx_dump_map(s) && sgx_dump_code(s) &&
-         (kind != S5L8930_SGX_KIND_RENDER || !s->dump_full || s->renders % s->dump_full ||
+         (kind != S5L8930_SGX_KIND_RENDER || !s->dump_full || s->renders < s->dump_full_min ||
+          s->renders % s->dump_full ||
           sgx_dump_full(s)) &&
          sgx_dump_put32(f, DUMP_RECORD_MAGIC) && sgx_dump_put32(f, kind) &&
          sgx_dump_put32(f, s->kicks) && sgx_dump_put32(f, packet) &&

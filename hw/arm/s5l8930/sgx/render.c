@@ -294,7 +294,13 @@ static bool load_texture(Renderer *r, DrawState *ds)
     if (!ds->pix.has_tex) {
         return true;
     }
-    if (t->format != 0x0c || t->layout != 3) {
+    /* layout 4 (format 0xd) is how the cpu samples the linear offscreen surface it had the gpu render:
+     * rows are width texels apart (its pitch field is not the layout 3 one), texels keep the byte order
+     * the pixel back end stored them in */
+    bool offscreen = t->format == 0x0d && t->layout == 4;
+    uint32_t pitch = offscreen ? t->width : t->pitch;
+
+    if (!offscreen && (t->format != 0x0c || t->layout != 3)) {
         note_error(r, "texture format %#x layout %u is not modelled", t->format, t->layout);
         return false;
     }
@@ -303,8 +309,8 @@ static bool load_texture(Renderer *r, DrawState *ds)
         return false;
     }
     for (uint32_t y = 0; y < t->height; y++) {
-        if (!sgx_mem_read(r->mem, t->address + y * t->pitch * 4, buf + (size_t)y * t->width, t->width * 4)) {
-            note_error(r, "texture row at %#x unmapped", t->address + y * t->pitch * 4);
+        if (!sgx_mem_read(r->mem, t->address + y * pitch * 4, buf + (size_t)y * t->width, t->width * 4)) {
+            note_error(r, "texture row at %#x unmapped", t->address + y * pitch * 4);
             free(buf);
             return false;
         }

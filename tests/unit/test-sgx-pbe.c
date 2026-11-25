@@ -77,10 +77,36 @@ static void test_roundtrip_rows(void)
     g_free(back);
 }
 
+/* word 2 0x153f8000 names a linear surface of pitch 640; the bytes behind it must stay untouched */
+static void test_linear_surface(void)
+{
+    const uint32_t word2 = 0x153f8000u, lw = 640, lh = 4;
+    uint8_t *surface = g_malloc0(SIZE);
+    uint32_t *frame = g_new0(uint32_t, lw * lh);
+    uint32_t *back = g_new0(uint32_t, lw * lh);
+    SGXMem mem = { .opaque = surface, .read = mem_read, .write = mem_write };
+
+    g_assert_true(sgx_pbe_is_linear(word2));
+    g_assert_false(sgx_pbe_is_linear(0x01ff8000u));
+    g_assert_cmpuint(sgx_pbe_pitch(word2), ==, 640);
+    for (uint32_t i = 0; i < lw * lh; i++) {
+        frame[i] = 0xff000000 | i;
+    }
+    g_assert_true(sgx_pbe_surface_store(&mem, word2, BASE, lw, lh, 0, lh, frame));
+    g_assert_cmpint(memcmp(surface, frame, lw * lh * 4), ==, 0);
+    g_assert_cmpuint(((uint32_t *)surface)[lw * lh], ==, 0);
+    g_assert_true(sgx_pbe_surface_load(&mem, word2, BASE, lw, lh, 0, lh, back));
+    g_assert_cmpint(memcmp(back, frame, lw * lh * 4), ==, 0);
+    g_free(surface);
+    g_free(frame);
+    g_free(back);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/sgx/pbe/layout", test_layout);
     g_test_add_func("/sgx/pbe/roundtrip-rows", test_roundtrip_rows);
+    g_test_add_func("/sgx/pbe/linear-surface", test_linear_surface);
     return g_test_run();
 }

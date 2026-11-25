@@ -38,4 +38,26 @@ bool sgx_pbe_load(const SGXMem *mem, uint32_t target, uint32_t width, uint32_t h
 bool sgx_pbe_store(const SGXMem *mem, uint32_t target, uint32_t width, uint32_t height,
                    uint32_t y0, uint32_t y1, const uint32_t *pixels);
 
+/*
+ * word 2 of the end of tile program: bits 16 to 25 hold half the pitch in pixels minus one, bit 26 marks
+ * a linear surface. The cpu allocated the offscreen surface of the language list as 640 x 960 x 4 bytes
+ * (word 2 0x153f8000) right in front of other buffers, so storing it with the tiled band stride
+ * of the swap buffers (word 2 0x01ff8000) wrote over the texture behind it.
+ */
+static inline bool sgx_pbe_is_linear(uint32_t word2)
+{
+    return word2 & 0x04000000u;
+}
+
+static inline uint32_t sgx_pbe_pitch(uint32_t word2)
+{
+    return ((word2 >> 16 & 0x3ffu) + 1) * 2;
+}
+
+/* load or store in whichever layout word 2 names */
+bool sgx_pbe_surface_load(const SGXMem *mem, uint32_t word2, uint32_t target, uint32_t width,
+                          uint32_t height, uint32_t y0, uint32_t y1, uint32_t *pixels);
+bool sgx_pbe_surface_store(const SGXMem *mem, uint32_t word2, uint32_t target, uint32_t width,
+                           uint32_t height, uint32_t y0, uint32_t y1, const uint32_t *pixels);
+
 #endif

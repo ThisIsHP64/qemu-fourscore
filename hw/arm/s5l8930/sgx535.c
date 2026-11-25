@@ -306,7 +306,7 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet)
         return;
     }
     /* the tiles start as the target's previous contents, which partial draws rely on */
-    if (!sgx_pbe_load(&mem, job.pbe[3], fb.width, fb.height, 0, fb.height, fb.pixels)) {
+    if (!sgx_pbe_surface_load(&mem, job.pbe[2], job.pbe[3], fb.width, fb.height, 0, fb.height, fb.pixels)) {
         sgx_render_failed(s, "target surface is not mapped");
     } else {
         bool ended = sgx_render_run(&job, &mem, &fb, &stats);
@@ -317,7 +317,7 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet)
             sgx_render_failed(s, stats.errors ? stats.last_error : "vdm stream not walked to its end");
         }
         if (fb.dirty_y1 > fb.dirty_y0 &&
-            !sgx_pbe_store(&mem, job.pbe[3], fb.width, fb.height, fb.dirty_y0, fb.dirty_y1, fb.pixels)) {
+            !sgx_pbe_surface_store(&mem, job.pbe[2], job.pbe[3], fb.width, fb.height, fb.dirty_y0, fb.dirty_y1, fb.pixels)) {
             sgx_render_failed(s, "target surface is not writable");
         }
     }
@@ -619,6 +619,7 @@ static const Property sgx_properties[] = {
     DEFINE_PROP_UINT32("dump-chase", S5L8930SGXState, dump_chase, 0x200),
     /* every n'th render (counted from 1) also gets a snapshot of all mapped pages; 0 = never */
     DEFINE_PROP_UINT32("dump-full", S5L8930SGXState, dump_full, 0),
+    DEFINE_PROP_UINT32("dump-full-min", S5L8930SGXState, dump_full_min, 0),
     /* draws every render packet with the software renderer; off completes jobs without pixels */
     DEFINE_PROP_BOOL("render", S5L8930SGXState, render, true),
     /* worker threads of the pixel stage, 0 = one per host cpu */
