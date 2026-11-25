@@ -4,9 +4,10 @@
  * the display pipe composites up to two windows from dram onto the 640x960
  * panel. per window registers, as programmed by iboot and by openiboot's
  * plat-a4/clcd.c createWindow():
- *   +0x40 control: bit 0 enable, bits 11:8 format (0 xrgb8888, 4 rgb565)
- *   +0x44 framebuffer physical address
- *   +0x48 stride in bytes (low 6 bits are flags)
+ *   +0x40 control: bit 0 linear (clear for a tiled surface), bits 11:8 format
+ *         (0 xrgb8888, 4 rgb565)
+ *   +0x44 framebuffer device address
+ *   +0x48 linear: bytes per row; tiled: bytes per 16 row band (low 6 bits are flags)
  *   +0x50 start corner: x << 16 | y
  *   +0x60 end corner (exclusive): x << 16 | y
  * the corners are 11 bit fields and the ios driver (kernel 0x808982b8) takes
@@ -16,7 +17,9 @@
  * panel size it reports to userland from that window. everything else (timing,
  * blend and underrun colour) is stored but does not affect the emulated panel.
  * a window is drawn only while its bit in the layer enable register (0x1038) is
- * set. the panel is redrawn from guest memory on every refresh; dirty tracking is
+ * set; the control register has no enable of its own. the ios swap code
+ * (kernel 0x80894bd6) writes control = !surface tiled | format and stride =
+ * bytes per row << 4 for tiled surfaces, which is what the gpu renders to. the panel is redrawn from guest memory on every refresh; dirty tracking is
  * a performance phase concern. window addresses are device addresses of the
  * clcd stream of dart2, so scanout reads translate page by page through it.
  *
@@ -48,7 +51,15 @@
 #define WIN_Y(v)        ((v) & WIN_COORD_MASK)
 /* the window iboot hands over with its framebuffer */
 #define WIN_BOOT        1
-#define WIN_ENABLE      (1u << 0)
+#define WIN_LINEAR      (1u << 0)
+/*
+ * tiled surfaces are 4 kb tiles of 16 rows of 256 bytes laid side by side, so a 16 row band of the
+ * surface is (bytes per row / 256) tiles; the driver demands bytes per row aligned to 256, height to
+ * 16 rows and base to 4 kb. the order inside a tile is taken as row major
+ */
+#define TILE_ROW_BYTES  256
+#define TILE_ROWS       16
+#define TILE_BYTES      (TILE_ROW_BYTES * TILE_ROWS)
 #define WIN_FMT_SHIFT   8
 #define WIN_FMT_MASK    0xf
 #define WIN_FMT_XRGB    0
@@ -97,6 +108,28 @@ static bool dp_dma_read(S5L8930DisplayPipeState *s, uint32_t dva, uint8_t *buf, 
     return true;
 }
 
+/*
+ * reads the first len bytes of window row y. stride is the linear row pitch or, for a tiled window,
+ * the pitch of a 16 row band
+ */
+static bool dp_read_row(S5L8930DisplayPipeState *s, uint32_t addr, uint32_t stride, bool tiled,
+                        uint32_t y, uint8_t *buf, uint32_t len)
+{
+    uint32_t row;
+
+    if (!tiled) {
+        return dp_dma_read(s, addr + y * stride, buf, len);
+    }
+    row = addr + (y / TILE_ROWS) * stride + (y % TILE_ROWS) * TILE_ROW_BYTES;
+    for (uint32_t off = 0; off < len; off += TILE_ROW_BYTES) {
+        if (!dp_dma_read(s, row + (off / TILE_ROW_BYTES) * TILE_BYTES, buf + off,
+                         MIN(TILE_ROW_BYTES, len - off))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds)
 {
     hwaddr base = WIN_BASE(n);
@@ -109,11 +142,12 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds
     uint32_t x0 = WIN_X(start), y0 = WIN_Y(start);
     uint32_t x1 = MIN(WIN_X(end), N90_PANEL_WIDTH), y1 = MIN(WIN_Y(end), N90_PANEL_HEIGHT);
     unsigned bpp = fmt == WIN_FMT_RGB565 ? 2 : 4;
+    bool tiled = !(ctrl & WIN_LINEAR);
     int dst_stride = surface_stride(ds);
     uint8_t *dst;
     uint32_t w, h;
 
-    if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n)) || !(ctrl & WIN_ENABLE) || x1 <= x0 || y1 <= y0) {
+    if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n)) || x1 <= x0 || y1 <= y0) {
         return;
     }
     if (fmt != WIN_FMT_XRGB && fmt != WIN_FMT_RGB565) {
@@ -124,15 +158,18 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds
     w = x1 - x0;
     h = y1 - y0;
     dst = surface_data(ds) + y0 * dst_stride + x0 * 4;
-    if (stride < w * bpp) {
+    /* a pitch too small for the row would make rows overlap; read them as packed instead */
+    if (tiled && stride < DIV_ROUND_UP(w * bpp, TILE_ROW_BYTES) * TILE_BYTES) {
+        stride = DIV_ROUND_UP(w * bpp, TILE_ROW_BYTES) * TILE_BYTES;
+    } else if (!tiled && stride < w * bpp) {
         stride = w * bpp;
     }
     for (uint32_t y = 0; y < h; y++) {
         uint32_t *out = (uint32_t *)(dst + y * dst_stride);
 
-        if (!dp_dma_read(s, addr + y * stride, s->scratch, w * bpp)) {
-            qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: window %d row %u at 0x%08x unreadable\n",
-                          n, y, addr + y * stride);
+        if (!dp_read_row(s, addr, stride, tiled, y, s->scratch, w * bpp)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: window %d row %u of 0x%08x unreadable\n",
+                          n, y, addr);
             return;
         }
         if (bpp == 4) {
@@ -178,8 +215,9 @@ static const GraphicHwOps dp_gfx_ops = {
 #define DP_INT_VBLANK     (1u << 0)
 
 /*
- * the ios driver programs the windows through a command fifo. a packet is a header word (0xa0 in the top
- * byte, the word count in bits 23:16 and a sequence token in the low half) followed by that many words, and
+ * the ios driver programs the windows through a command fifo. a packet is a header word (bit 31 set, the
+ * word count in bits 25:16 and a sequence token in the low half; kernel 0x808935c0 also sets bit 29 on
+ * most swaps but not on the display off packet) followed by that many words, and
  * writing the commit bit makes the pipe execute it at the next vertical blank. the driver finishes a swap when
  * status bit 8 is set and the token register holds the token it put in the header (kernel 0x80897530).
  * the payload is pairs of an opcode word (1 in the high half, a pipe register offset in the low half)
@@ -189,7 +227,8 @@ static const GraphicHwOps dp_gfx_ops = {
 #define DP_FIFO_COMMIT_GO (1u << 3)
 #define DP_FIFO_DATA      0x103c
 #define DP_FIFO_DONE_TOKEN 0x1048
-#define DP_FIFO_HDR_MAGIC 0xa0
+#define DP_FIFO_HDR       (1u << 31)
+#define DP_FIFO_HDR_COUNT(v) (((v) >> 16) & 0x3ff)
 #define DP_INT_FIFO_DONE  (1u << 8)
 #define DP_FIFO_OP_WRITE  1
 
@@ -207,11 +246,11 @@ static void dp_update_irq(S5L8930DisplayPipeState *s)
 static void dp_fifo_push(S5L8930DisplayPipeState *s, uint32_t value)
 {
     if (!s->fifo_left) {
-        if ((value >> 24) != DP_FIFO_HDR_MAGIC) {
+        if (!(value & DP_FIFO_HDR)) {
             qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: fifo word 0x%08x outside a packet\n", value);
             return;
         }
-        s->fifo_left = (value >> 16) & 0xff;
+        s->fifo_left = DP_FIFO_HDR_COUNT(value);
         s->fifo_token = value & 0xffff;
         if ((s->fifo_left & 1) || s->fifo_count + s->fifo_left > S5L8930_DISPLAYPIPE_FIFO_WORDS) {
             /* the words are still counted off so the next header is recognised, but none are kept */
@@ -359,7 +398,7 @@ static void dp_apply_boot_fb(S5L8930DisplayPipeState *s)
     s->regs[(base + WIN_STRIDE) / 4] = s->boot_fb_stride;
     s->regs[(base + WIN_START) / 4] = 0;
     s->regs[(base + WIN_END) / 4] = (s->boot_fb_width << 16) | s->boot_fb_height;
-    s->regs[(base + WIN_CTRL) / 4] = WIN_ENABLE | (WIN_FMT_XRGB << WIN_FMT_SHIFT);
+    s->regs[(base + WIN_CTRL) / 4] = WIN_LINEAR | (WIN_FMT_XRGB << WIN_FMT_SHIFT);
     s->regs[DP_LAYER_ENABLE / 4] |= DP_LAYER_WIN(WIN_BOOT);
     if (s->clcd_handoff) {
         s->clcd_regs[CLCD_VIDCON / 4] |= CLCD_VIDCON_EN;
@@ -429,15 +468,16 @@ static char *dp_get_scanout(Object *obj, Error **errp)
         uint32_t addr = dp_reg(s, base + WIN_ADDR);
         uint32_t stride = dp_reg(s, base + WIN_STRIDE) & ~0x3fu;
         uint32_t end = dp_reg(s, base + WIN_END);
-        uint32_t len = stride * WIN_Y(end);
+        bool tiled = !(ctrl & WIN_LINEAR);
+        uint32_t len = tiled ? stride * DIV_ROUND_UP(WIN_Y(end), TILE_ROWS) : stride * WIN_Y(end);
         hwaddr run_start = 0, run_end = 0, pa;
 
-        if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n)) || !(ctrl & WIN_ENABLE)) {
+        if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n))) {
             continue;
         }
-        g_string_append_printf(out, "win%d dva 0x%08x stride 0x%x size %ux%u fmt %u pa", n, addr,
+        g_string_append_printf(out, "win%d dva 0x%08x stride 0x%x size %ux%u fmt %u%s pa", n, addr,
                                stride, WIN_X(end), WIN_Y(end),
-                               (ctrl >> WIN_FMT_SHIFT) & WIN_FMT_MASK);
+                               (ctrl >> WIN_FMT_SHIFT) & WIN_FMT_MASK, tiled ? " tiled" : "");
         for (uint32_t off = 0; off < len; off += 0x1000 - ((addr + off) & 0xfff)) {
             if (!s->dart) {
                 pa = addr + off;

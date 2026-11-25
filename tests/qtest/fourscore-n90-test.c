@@ -1957,9 +1957,57 @@ static void test_displaypipe_scanout(void)
     g_free(ppm);
     ppm = NULL;
 
-    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_CTRL, 0);
+    /* only the layer bit switches a window off; control bit 0 selects the linear layout */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_END, (3u << 16) | 2);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_LAYER_ENABLE, 0);
     dp_dump(qts, &ppm, &len);
-    g_assert_cmphex(ppm[strlen(DP_PPM_HEADER)], ==, 0);
+    g_assert_cmphex(ppm[strlen(DP_PPM_HEADER) + (640 + 1) * 3], ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * a window with control bit 0 clear reads a tiled surface, as the gpu renders it: 4 kb tiles of 16 rows
+ * of 256 bytes, and the stride register holds the pitch of a 16 row band (bytes per row << 4)
+ */
+static void test_displaypipe_tiled(void)
+{
+    static const uint8_t a[] = { 0x01, 0x02, 0x03, 0x00 };
+    static const uint8_t b[] = { 0x11, 0x12, 0x13, 0x00 };
+    static const uint8_t c[] = { 0x21, 0x22, 0x23, 0x00 };
+    static const uint8_t d[] = { 0x31, 0x32, 0x33, 0x00 };
+    const uint32_t band = 640 * 4 * 16;
+    QTestState *qts = qtest_init(N90_ARGS);
+    g_autofree uint8_t *ppm = NULL;
+    uint8_t *rgb;
+    gsize len;
+
+    /* (0, 0) starts tile 0; (0, 1) is the next 256 byte row of that tile; (64, 0) starts tile 1;
+     * (0, 16) starts the second band */
+    qtest_memwrite(qts, DP_FB_ADDR, a, sizeof(a));
+    qtest_memwrite(qts, DP_FB_ADDR + 256, b, sizeof(b));
+    qtest_memwrite(qts, DP_FB_ADDR + 4096, c, sizeof(c));
+    qtest_memwrite(qts, DP_FB_ADDR + band, d, sizeof(d));
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_ADDR, DP_FB_ADDR);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_STRIDE, band | 2);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_END, (640u << 16) | 960);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_CTRL, 0);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_LAYER_ENABLE, DP_LAYER_A);
+    dp_dump(qts, &ppm, &len);
+    rgb = ppm + strlen(DP_PPM_HEADER);
+    g_assert_cmphex(rgb[0], ==, 0x03);
+    g_assert_cmphex(rgb[640 * 3], ==, 0x13);
+    g_assert_cmphex(rgb[64 * 3], ==, 0x23);
+    g_assert_cmphex(rgb[16 * 640 * 3], ==, 0x33);
+    /* read linearly, (0, 1) would be 2560 bytes in, which is empty */
+    g_free(ppm);
+    ppm = NULL;
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_STRIDE, 640 * 4);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_CTRL, 1);
+    dp_dump(qts, &ppm, &len);
+    rgb = ppm + strlen(DP_PPM_HEADER);
+    g_assert_cmphex(rgb[0], ==, 0x03);
+    g_assert_cmphex(rgb[640 * 3], ==, 0);
+    g_assert_cmphex(rgb[64 * 3], ==, 0x13);
     qtest_quit(qts);
 }
 
@@ -2064,6 +2112,27 @@ static void test_displaypipe_fifo_applies_window(void)
     dp_fifo_commit(qts);
     dp_dump(qts, &ppm, &len);
     g_assert_cmphex(ppm[strlen(DP_PPM_HEADER)], ==, 0);
+    qtest_quit(qts);
+}
+
+/* the display off packet has bit 29 of the header clear; it is still a packet and still applies */
+static void test_displaypipe_fifo_plain_header(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_LAYER_ENABLE, DP_LAYER_A);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0x80020009);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0x00010000 | DP_LAYER_ENABLE);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0);
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    dp_fifo_commit(qts);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_FIFO_TOKEN), ==, 9);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_LAYER_ENABLE), ==, 0);
+    /* a word without bit 31 outside a packet is still not a header */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0x00020005);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0x80000006);
+    dp_fifo_commit(qts);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_FIFO_TOKEN), ==, 6);
     qtest_quit(qts);
 }
 
@@ -3114,6 +3183,8 @@ int main(int argc, char **argv)
 
     qtest_add_func("/fourscore-n90/displaypipe/regfile",
                    test_displaypipe_regfile);
+    qtest_add_func("/fourscore-n90/displaypipe/tiled", test_displaypipe_tiled);
+    qtest_add_func("/fourscore-n90/displaypipe/fifo-plain-header", test_displaypipe_fifo_plain_header);
     qtest_add_func("/fourscore-n90/displaypipe/scanout",
                    test_displaypipe_scanout);
     qtest_add_func("/fourscore-n90/displaypipe/vblank",
