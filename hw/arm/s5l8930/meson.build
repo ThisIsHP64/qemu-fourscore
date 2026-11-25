@@ -27,4 +27,5 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: files(
   'uart.c',
   'iop.c',
   'sgx535.c',
+  'sgx535-dump.c',
 ))

@@ -1,0 +1,227 @@
+/*
+ * fourscore s5l8930 sgx535 packet capture
+ *
+ * the job packets the kext queues are mostly copies of user space command data whose layout is not
+ * in the gpl ddk, so they are reversed from captures. with the "dump" property set, every packet the
+ * hle microkernel drains is appended to that file together with the memory its words point at, so
+ * the decoder (tools/fourscore_tools/sgxdump.py) can follow device addresses offline.
+ *
+ * file layout, all little endian:
+ *   file header   "SGXDUMP1"
+ *   record        u32 magic 'SGXP', u32 kind (1 render, 2 transfer), u32 kick, u32 packet device
+ *                 address, u32 block count, then the blocks
+ *   block         u32 device address, u32 depth (0 = the packet itself), u64 physical address of
+ *                 the first byte, u32 length, then the bytes (cut short at the first unmapped page)
+ * blocks at depth n + 1 are the targets of the aligned words of the blocks at depth n that translate
+ * through the sgx mmu, each captured once per record.
+ *   map record    u32 magic 'SGXM', u32 kick, u32 count, then count pairs {u32 device page, u32
+ *                 physical page}: every valid 4 kb mapping, written before a packet record whenever
+ *                 the mapping differs from the last one written, so any word can be translated
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "system/address-spaces.h"
+#include "hw/arm/s5l8930/sgx535.h"
+
+#define DUMP_FILE_MAGIC     "SGXDUMP1"
+#define DUMP_RECORD_MAGIC   0x50584753u
+#define DUMP_MAP_MAGIC      0x4d584753u
+#define SGX_PT_ENTRIES      1024
+/* bounds a record, so a packet full of address-like words cannot blow up the file */
+#define DUMP_MAX_BLOCKS     1024
+#define DUMP_MAX_CHASE      0x10000u
+
+typedef struct SGXDumpBlock {
+    uint32_t dva;
+    uint32_t depth;
+    hwaddr pa;
+    uint32_t len;
+    uint8_t *data;
+} SGXDumpBlock;
+
+static void sgx_dump_fail(S5L8930SGXState *s, const char *what)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-sgx535: packet dump to %s stopped: %s: %s\n",
+                  s->dump_path, what, strerror(errno));
+    if (s->dump_file) {
+        fclose(s->dump_file);
+        s->dump_file = NULL;
+    }
+    s->dump_failed = true;
+}
+
+static bool sgx_dump_open(S5L8930SGXState *s)
+{
+    if (s->dump_file) {
+        return true;
+    }
+    if (!s->dump_path || !*s->dump_path || s->dump_failed) {
+        return false;
+    }
+    s->dump_file = fopen(s->dump_path, "wb");
+    if (!s->dump_file) {
+        sgx_dump_fail(s, "open");
+        return false;
+    }
+    if (fwrite(DUMP_FILE_MAGIC, 1, 8, s->dump_file) != 8) {
+        sgx_dump_fail(s, "write");
+        return false;
+    }
+    return true;
+}
+
+static bool sgx_dump_put32(FILE *f, uint32_t v)
+{
+    uint32_t le = cpu_to_le32(v);
+
+    return fwrite(&le, 4, 1, f) == 1;
+}
+
+static bool sgx_dump_seen(GArray *blocks, uint32_t dva)
+{
+    for (guint i = 0; i < blocks->len; i++) {
+        if (g_array_index(blocks, SGXDumpBlock, i).dva == dva) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void sgx_dump_capture(S5L8930SGXState *s, GArray *blocks, uint32_t dva, uint32_t depth,
+                             uint32_t len)
+{
+    SGXDumpBlock b = { .dva = dva, .depth = depth };
+
+    if (blocks->len >= DUMP_MAX_BLOCKS || sgx_dump_seen(blocks, dva) ||
+        !s5l8930_sgx_translate(s, dva, &b.pa)) {
+        return;
+    }
+    b.data = g_malloc(len);
+    b.len = s5l8930_sgx_read(s, dva, b.data, len);
+    g_array_append_val(blocks, b);
+}
+
+static void sgx_dump_block_clear(gpointer p)
+{
+    g_free(((SGXDumpBlock *)p)->data);
+}
+
+/* every valid {device page, physical page} pair of directory list 0, in device address order */
+static GArray *sgx_dump_collect_map(S5L8930SGXState *s)
+{
+    GArray *map = g_array_new(false, false, sizeof(uint32_t));
+    g_autofree uint32_t *pd = g_new(uint32_t, SGX_PT_ENTRIES);
+    g_autofree uint32_t *pt = g_new(uint32_t, SGX_PT_ENTRIES);
+    hwaddr base = s->regs[S5L8930_SGX_DIR_LIST_BASE0 / 4] & ~0xfffu;
+
+    if (!base || address_space_read(&address_space_memory, base, MEMTXATTRS_UNSPECIFIED, pd,
+                                    SGX_PT_ENTRIES * 4) != MEMTX_OK) {
+        return map;
+    }
+    for (uint32_t i = 0; i < SGX_PT_ENTRIES; i++) {
+        uint32_t pde = le32_to_cpu(pd[i]);
+
+        /* same rules as s5l8930_sgx_translate: valid, 4 kb pages only */
+        if (!(pde & 1) || (pde & 0xe) ||
+            address_space_read(&address_space_memory, pde & ~0xfffu, MEMTXATTRS_UNSPECIFIED, pt,
+                               SGX_PT_ENTRIES * 4) != MEMTX_OK) {
+            continue;
+        }
+        for (uint32_t j = 0; j < SGX_PT_ENTRIES; j++) {
+            uint32_t pte = le32_to_cpu(pt[j]);
+
+            if (pte & 1) {
+                uint32_t pair[2] = { (i << 22) | (j << 12), pte & ~0xfffu };
+
+                g_array_append_vals(map, pair, 2);
+            }
+        }
+    }
+    return map;
+}
+
+static bool sgx_dump_map(S5L8930SGXState *s)
+{
+    GArray *map = sgx_dump_collect_map(s);
+    FILE *f = s->dump_file;
+    bool ok;
+
+    if (s->dump_map && s->dump_map->len == map->len &&
+        !memcmp(s->dump_map->data, map->data, map->len * sizeof(uint32_t))) {
+        g_array_free(map, true);
+        return true;
+    }
+    if (s->dump_map) {
+        g_array_free(s->dump_map, true);
+    }
+    s->dump_map = map;
+    ok = sgx_dump_put32(f, DUMP_MAP_MAGIC) && sgx_dump_put32(f, s->kicks) &&
+         sgx_dump_put32(f, map->len / 2);
+    for (guint i = 0; ok && i < map->len; i++) {
+        ok = sgx_dump_put32(f, g_array_index(map, uint32_t, i));
+    }
+    return ok;
+}
+
+void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet, uint32_t size)
+{
+    g_autoptr(GArray) blocks = NULL;
+    FILE *f;
+    bool ok;
+
+    if (!sgx_dump_open(s)) {
+        return;
+    }
+    blocks = g_array_new(false, true, sizeof(SGXDumpBlock));
+    g_array_set_clear_func(blocks, sgx_dump_block_clear);
+    sgx_dump_capture(s, blocks, packet, 0, size);
+    /* breadth first: each level only scans the blocks the previous level added */
+    for (guint start = 0, depth = 0; depth < s->dump_depth && start < blocks->len; depth++) {
+        guint end = blocks->len;
+
+        for (guint i = start; i < end; i++) {
+            SGXDumpBlock b = g_array_index(blocks, SGXDumpBlock, i);
+
+            for (uint32_t off = 0; off + 4 <= b.len; off += 4) {
+                uint32_t word = ldl_le_p(b.data + off);
+
+                if (word && !(word & 3)) {
+                    sgx_dump_capture(s, blocks, word, depth + 1,
+                                     MIN(s->dump_chase, DUMP_MAX_CHASE));
+                }
+            }
+        }
+        start = end;
+    }
+
+    f = s->dump_file;
+    ok = sgx_dump_map(s) && sgx_dump_put32(f, DUMP_RECORD_MAGIC) && sgx_dump_put32(f, kind) &&
+         sgx_dump_put32(f, s->kicks) && sgx_dump_put32(f, packet) &&
+         sgx_dump_put32(f, blocks->len);
+    for (guint i = 0; ok && i < blocks->len; i++) {
+        SGXDumpBlock *b = &g_array_index(blocks, SGXDumpBlock, i);
+
+        ok = sgx_dump_put32(f, b->dva) && sgx_dump_put32(f, b->depth) &&
+             sgx_dump_put32(f, (uint32_t)b->pa) && sgx_dump_put32(f, (uint32_t)(b->pa >> 32)) &&
+             sgx_dump_put32(f, b->len) && (!b->len || fwrite(b->data, b->len, 1, f) == 1);
+    }
+    /* flushed per record so a capture stays readable when the boot is killed */
+    if (!ok || fflush(f)) {
+        sgx_dump_fail(s, "write");
+    }
+}
+
+void s5l8930_sgx_dump_close(S5L8930SGXState *s)
+{
+    if (s->dump_map) {
+        g_array_free(s->dump_map, true);
+        s->dump_map = NULL;
+    }
+    if (s->dump_file) {
+        fclose(s->dump_file);
+        s->dump_file = NULL;
+    }
+}

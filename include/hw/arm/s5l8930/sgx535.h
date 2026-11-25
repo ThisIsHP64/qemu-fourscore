@@ -15,6 +15,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930SGXState, S5L8930_SGX)
 
 #define S5L8930_SGX_SIZE        0x1000
 #define S5L8930_SGX_REGS        (S5L8930_SGX_SIZE / 4)
+/* page directory of the core's mmu (EUR_CR_BIF_DIR_LIST_BASE0) */
+#define S5L8930_SGX_DIR_LIST_BASE0  0xc84
 
 struct S5L8930SGXState {
     SysBusDevice parent_obj;
@@ -35,12 +37,32 @@ struct S5L8930SGXState {
     uint32_t commands;
     uint32_t stamps;
     uint32_t slots;
+    uint32_t renders;
+    uint32_t transfers;
+    /* packet capture (sgx535-dump.c), off unless the dump property names a file */
+    char *dump_path;
+    uint32_t dump_depth;
+    uint32_t dump_chase;
+    FILE *dump_file;
+    /* the last sgx mmu mapping written to the dump, to write it again only when it changes */
+    GArray *dump_map;
+    bool dump_failed;
 };
+
+#define S5L8930_SGX_KIND_RENDER     1
+#define S5L8930_SGX_KIND_TRANSFER   2
 
 /*
  * resolves a device address through the core's own mmu (directory list base 0, two levels of 4 kb
  * pages). returns false for an unmapped address.
  */
 bool s5l8930_sgx_translate(S5L8930SGXState *s, uint32_t dva, hwaddr *pa);
+
+/* copies len bytes at a device address; returns how many were read before an unmapped page */
+uint32_t s5l8930_sgx_read(S5L8930SGXState *s, uint32_t dva, void *buf, uint32_t len);
+
+/* appends a drained packet and the memory it points at to the dump file, if one is set */
+void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet, uint32_t size);
+void s5l8930_sgx_dump_close(S5L8930SGXState *s);
 
 #endif

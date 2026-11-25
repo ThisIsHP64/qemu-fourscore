@@ -2891,6 +2891,119 @@ static void test_sgx_power_down(void)
     qtest_quit(qts);
 }
 
+/* walks one dump record: returns the offset past it, or 0 when the bytes run out */
+static size_t sgx_dump_record(const uint8_t *buf, size_t len, size_t off, uint32_t *kind,
+                              uint32_t *packet, uint32_t *nblocks)
+{
+    if (off < len && ldl_le_p(buf + off) != 0x50584753u) {
+        return 0;
+    }
+    if (off + 20 > len || ldl_le_p(buf + off) != 0x50584753u) {
+        return 0;
+    }
+    *kind = ldl_le_p(buf + off + 4);
+    *packet = ldl_le_p(buf + off + 12);
+    *nblocks = ldl_le_p(buf + off + 16);
+    off += 20;
+    for (uint32_t i = 0; i < *nblocks; i++) {
+        g_assert_cmpuint(off + 20, <=, len);
+        off += 20 + ldl_le_p(buf + off + 16);
+    }
+    g_assert_cmpuint(off, <=, len);
+    return off;
+}
+
+/* finds the block captured from a device address in the record starting at off */
+static const uint8_t *sgx_dump_block(const uint8_t *buf, size_t off, uint32_t dva,
+                                     uint32_t *depth, uint32_t *blen)
+{
+    uint32_t nblocks = ldl_le_p(buf + off + 16);
+
+    off += 20;
+    for (uint32_t i = 0; i < nblocks; i++) {
+        uint32_t len = ldl_le_p(buf + off + 16);
+
+        if (ldl_le_p(buf + off) == dva) {
+            *depth = ldl_le_p(buf + off + 4);
+            g_assert_cmphex(ldl_le_p(buf + off + 8), ==, sgx_pa(dva));
+            *blen = len;
+            return buf + off + 20;
+        }
+        off += 20 + len;
+    }
+    return NULL;
+}
+
+static void test_sgx_dump(void)
+{
+    g_autoptr(GError) err = NULL;
+    g_autofree char *path = NULL;
+    g_autofree uint8_t *buf = NULL;
+    const uint8_t *slot;
+    uint32_t kind, packet, nblocks, depth, blen;
+    size_t len, off, next;
+    int fd = g_file_open_tmp("fourscore-sgxdump-XXXXXX", &path, &err);
+    QTestState *qts;
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qts = qtest_initf(N90_ARGS " -global s5l8930-sgx535.dump=%s", path);
+    sgx_setup(qts);
+    sgx_kick(qts);
+
+    /* a render packet whose word points at a busy slot, then a transfer packet */
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x000, 0x2c0);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x100, SGX_SLOT);
+    sgx_mem_write(qts, SGX_SLOT + 0x94, SGX_SLOT + 0x19c);
+    sgx_mem_write(qts, SGX_SLOT + 0x19c, 1);
+    sgx_mem_write(qts, SGX_RENDER_INDEX, 0x2c0);
+    sgx_queue(qts, 0xf0, SGX_RENDER_JOB);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x68, 0x4c0);
+    sgx_mem_write(qts, SGX_XFER_INDEX, 0x4c0);
+    sgx_queue(qts, 0xce, SGX_XFER_JOB);
+    sgx_kick(qts);
+    g_assert_cmpuint(sgx_counter(qts, "renders"), ==, 1);
+    g_assert_cmpuint(sgx_counter(qts, "transfers"), ==, 1);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(path, (gchar **)&buf, &len, &err));
+    g_assert_cmpuint(len, >, 8);
+    g_assert_cmpmem(buf, 8, "SGXDUMP1", 8);
+
+    /* the mmu mapping comes first: the SGX_PAGES pages sgx_setup maps, in device address order */
+    g_assert_cmphex(ldl_le_p(buf + 8), ==, 0x4d584753u);
+    g_assert_cmpuint(ldl_le_p(buf + 16), ==, SGX_PAGES);
+    g_assert_cmphex((uint32_t)ldl_le_p(buf + 20), ==, SGX_DEV);
+    g_assert_cmphex(ldl_le_p(buf + 24), ==, SGX_PHYS);
+    g_assert_cmphex((uint32_t)ldl_le_p(buf + 20 + (SGX_PAGES - 1) * 8), ==, SGX_DEV + (SGX_PAGES - 1) * 0x1000);
+    off = 20 + SGX_PAGES * 8;
+
+    next = sgx_dump_record(buf, len, off, &kind, &packet, &nblocks);
+    g_assert_cmpuint(next, >, 0);
+    g_assert_cmpuint(kind, ==, 1);
+    g_assert_cmphex(packet, ==, SGX_RENDER_RING);
+    g_assert_nonnull(sgx_dump_block(buf, off, SGX_RENDER_RING, &depth, &blen));
+    g_assert_cmpuint(depth, ==, 0);
+    g_assert_cmpuint(blen, ==, 0x2c0);
+    /* the slot is captured one level down, still busy since capture precedes completion */
+    slot = sgx_dump_block(buf, off, SGX_SLOT, &depth, &blen);
+    g_assert_nonnull(slot);
+    g_assert_cmpuint(depth, ==, 1);
+    g_assert_cmpuint(blen, ==, 0x200);
+    g_assert_cmphex(ldl_le_p(slot + 0x19c), ==, 1);
+    /* and the slot's own pointer to its busy word is followed at depth 2 */
+    g_assert_nonnull(sgx_dump_block(buf, off, SGX_SLOT + 0x19c, &depth, &blen));
+    g_assert_cmpuint(depth, ==, 2);
+
+    /* the mapping did not change, so the transfer record follows directly */
+    off = next;
+    next = sgx_dump_record(buf, len, off, &kind, &packet, &nblocks);
+    g_assert_cmpuint(next, ==, len);
+    g_assert_cmpuint(kind, ==, 2);
+    g_assert_cmphex(packet, ==, SGX_XFER_RING);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -3055,6 +3168,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/sgx/power-up", test_sgx_power_up);
     qtest_add_func("/fourscore-n90/sgx/jobs-complete", test_sgx_jobs_complete);
     qtest_add_func("/fourscore-n90/sgx/power-down", test_sgx_power_down);
+    qtest_add_func("/fourscore-n90/sgx/dump", test_sgx_dump);
 
     return g_test_run();
 }

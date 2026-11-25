@@ -51,7 +51,7 @@
 #define SGX_USE_IDLE_SIGNATURE  0xaaaaaaaau
 #define SGX_EVENT_KICKER        0xac4
 #define SGX_EVENT_KICK          0xac8
-#define SGX_BIF_DIR_LIST_BASE0  0xc84
+#define SGX_BIF_DIR_LIST_BASE0  S5L8930_SGX_DIR_LIST_BASE0
 #define SGX_BIF_MEM_REQ_STAT    0xca8
 
 #define SGX_EVENT_MASTER        (1u << 31)
@@ -101,14 +101,19 @@
 
 typedef struct SGXRingLayout {
     const char *name;
+    uint32_t kind;
     /* packet word holding the packet's size in the ring */
     uint32_t size;
     /* packet word holding the number of stamp records, which follow it as {value, address} pairs */
     uint32_t count;
 } SGXRingLayout;
 
-static const SGXRingLayout sgx_render_ring = { "render", 0x00, 0x90 };
-static const SGXRingLayout sgx_transfer_ring = { "transfer", 0x68, 0x70 };
+static const SGXRingLayout sgx_render_ring = {
+    "render", S5L8930_SGX_KIND_RENDER, 0x00, 0x90
+};
+static const SGXRingLayout sgx_transfer_ring = {
+    "transfer", S5L8930_SGX_KIND_TRANSFER, 0x68, 0x70
+};
 
 bool s5l8930_sgx_translate(S5L8930SGXState *s, uint32_t dva, hwaddr *pa)
 {
@@ -133,6 +138,24 @@ bool s5l8930_sgx_translate(S5L8930SGXState *s, uint32_t dva, hwaddr *pa)
     }
     *pa = (pte & ~SGX_PAGE_MASK) | (dva & SGX_PAGE_MASK);
     return true;
+}
+
+uint32_t s5l8930_sgx_read(S5L8930SGXState *s, uint32_t dva, void *buf, uint32_t len)
+{
+    uint32_t done = 0;
+
+    while (done < len) {
+        uint32_t chunk = MIN(len - done, SGX_PAGE_SIZE - ((dva + done) & SGX_PAGE_MASK));
+        hwaddr pa;
+
+        if (!s5l8930_sgx_translate(s, dva + done, &pa) ||
+            address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                               (uint8_t *)buf + done, chunk) != MEMTX_OK) {
+            break;
+        }
+        done += chunk;
+    }
+    return done;
 }
 
 static bool sgx_load(S5L8930SGXState *s, uint32_t dva, uint32_t *value)
@@ -264,6 +287,13 @@ static void sgx_drain_job_ring(S5L8930SGXState *s, uint32_t job, const SGXRingLa
             read = write;
             break;
         }
+        if (layout->kind == S5L8930_SGX_KIND_RENDER) {
+            s->renders++;
+        } else {
+            s->transfers++;
+        }
+        /* captured before completion, while slots and records still hold the host's values */
+        s5l8930_sgx_dump_packet(s, layout->kind, packet, size);
         sgx_release_slots(s, packet, size);
         sgx_apply_records(s, packet, layout);
         read = (read + size) % JOB_RING_SIZE;
@@ -419,6 +449,8 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->commands = 0;
     s->stamps = 0;
     s->slots = 0;
+    s->renders = 0;
+    s->transfers = 0;
 }
 
 static void sgx_reset_exit(Object *obj, ResetType type)
@@ -437,13 +469,15 @@ static void sgx_init(Object *obj)
     object_property_add_uint32_ptr(obj, "commands", &s->commands, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "stamps", &s->stamps, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "slots", &s->slots, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "renders", &s->renders, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "transfers", &s->transfers, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "root", &s->root, OBJ_PROP_FLAG_READ);
 }
 
 static const VMStateDescription sgx_vmstate = {
     .name = TYPE_S5L8930_SGX,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, S5L8930SGXState, S5L8930_SGX_REGS),
         VMSTATE_UINT32(event_status, S5L8930SGXState),
@@ -453,8 +487,22 @@ static const VMStateDescription sgx_vmstate = {
         VMSTATE_UINT32(commands, S5L8930SGXState),
         VMSTATE_UINT32(stamps, S5L8930SGXState),
         VMSTATE_UINT32(slots, S5L8930SGXState),
+        VMSTATE_UINT32(renders, S5L8930SGXState),
+        VMSTATE_UINT32(transfers, S5L8930SGXState),
         VMSTATE_END_OF_LIST()
     },
+};
+
+static void sgx_unrealize(DeviceState *dev)
+{
+    s5l8930_sgx_dump_close(S5L8930_SGX(dev));
+}
+
+static const Property sgx_properties[] = {
+    DEFINE_PROP_STRING("dump", S5L8930SGXState, dump_path),
+    /* pointer levels followed from each packet, and bytes captured per pointer target */
+    DEFINE_PROP_UINT32("dump-depth", S5L8930SGXState, dump_depth, 2),
+    DEFINE_PROP_UINT32("dump-chase", S5L8930SGXState, dump_chase, 0x200),
 };
 
 static void sgx_class_init(ObjectClass *klass, const void *data)
@@ -465,7 +513,9 @@ static void sgx_class_init(ObjectClass *klass, const void *data)
     rc->phases.hold = sgx_reset_hold;
     rc->phases.exit = sgx_reset_exit;
     dc->vmsd = &sgx_vmstate;
+    dc->unrealize = sgx_unrealize;
     dc->user_creatable = false;
+    device_class_set_props(dc, sgx_properties);
 }
 
 static const TypeInfo sgx_info = {

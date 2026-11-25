@@ -414,6 +414,54 @@ static void dp_unrealize(DeviceState *dev)
     s->vblank_timer = NULL;
 }
 
+/*
+ * debugger view of the scanout: each enabled window's device address and the physical page runs
+ * behind it, so captures of other engines (the sgx dump) can be matched against the framebuffer
+ */
+static char *dp_get_scanout(Object *obj, Error **errp)
+{
+    S5L8930DisplayPipeState *s = S5L8930_DISPLAYPIPE(obj);
+    GString *out = g_string_new(NULL);
+
+    for (int n = 0; n < NUM_WINDOWS; n++) {
+        hwaddr base = WIN_BASE(n);
+        uint32_t ctrl = dp_reg(s, base + WIN_CTRL);
+        uint32_t addr = dp_reg(s, base + WIN_ADDR);
+        uint32_t stride = dp_reg(s, base + WIN_STRIDE) & ~0x3fu;
+        uint32_t end = dp_reg(s, base + WIN_END);
+        uint32_t len = stride * WIN_Y(end);
+        hwaddr run_start = 0, run_end = 0, pa;
+
+        if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n)) || !(ctrl & WIN_ENABLE)) {
+            continue;
+        }
+        g_string_append_printf(out, "win%d dva 0x%08x stride 0x%x size %ux%u fmt %u pa", n, addr,
+                               stride, WIN_X(end), WIN_Y(end),
+                               (ctrl >> WIN_FMT_SHIFT) & WIN_FMT_MASK);
+        for (uint32_t off = 0; off < len; off += 0x1000 - ((addr + off) & 0xfff)) {
+            if (!s->dart) {
+                pa = addr + off;
+            } else if (!s5l8930_dart_translate(s->dart, s->dart_sid, addr + off, &pa)) {
+                break;
+            }
+            if (pa != run_end) {
+                if (run_end) {
+                    g_string_append_printf(out, " 0x%" HWADDR_PRIx "+0x%" HWADDR_PRIx, run_start,
+                                           run_end - run_start);
+                }
+                run_start = pa;
+            }
+            run_end = (pa | 0xfff) + 1;
+        }
+        if (run_end) {
+            g_string_append_printf(out, " 0x%" HWADDR_PRIx "+0x%" HWADDR_PRIx, run_start,
+                                   run_end - run_start);
+        }
+        g_string_append(out, "\n");
+    }
+    return g_string_free(out, false);
+}
+
 static void dp_init(Object *obj)
 {
     S5L8930DisplayPipeState *s = S5L8930_DISPLAYPIPE(obj);
@@ -426,6 +474,7 @@ static void dp_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->clcd_iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[0]);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[1]);
+    object_property_add_str(obj, "scanout", dp_get_scanout, NULL);
 }
 
 static const Property dp_properties[] = {
