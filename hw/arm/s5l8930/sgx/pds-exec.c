@@ -1,0 +1,193 @@
+/*
+ * pds interpreter for the sgx535, see pds-exec.h
+ */
+#include <string.h>
+#include "pds-exec.h"
+
+#define DS0_WORDS 8
+#define MAX_CODE_WORDS (PDS_CODE_BYTES / 4)
+#define STEP_LIMIT 4096
+
+typedef struct PDSState {
+    uint32_t ds0[0x40];
+    uint32_t ds1[0x40];
+    uint32_t in[2];
+    bool p0;
+} PDSState;
+
+/* unified numbering of the arithmetic instructions: ds0 below 0x40, ds1 below 0x80, inputs above */
+static uint32_t u_read(const PDSState *st, uint32_t u)
+{
+    if (u < 0x40) {
+        return st->ds0[u];
+    }
+    if (u < 0x80) {
+        return st->ds1[u - 0x40];
+    }
+    return u - 0x80 < 2 ? st->in[u - 0x80] : 0;
+}
+
+static void u_write(PDSState *st, uint32_t u, uint32_t v)
+{
+    if (u < 0x40) {
+        st->ds0[u] = v;
+    } else if (u < 0x80) {
+        st->ds1[u - 0x40] = v;
+    }
+}
+
+/* a ds0 side word of a dout; words from 0x40 up are the inputs */
+static uint32_t ds0_word(const PDSState *st, uint32_t n)
+{
+    if (n >= 0x40) {
+        return n - 0x40 < 2 ? st->in[n - 0x40] : 0;
+    }
+    return st->ds0[n];
+}
+
+/* a 16 bit unit of the ds0 side: field >> 1 is the word, bit 0 the half */
+static uint32_t s1_read(const PDSState *st, uint32_t field, bool half)
+{
+    uint32_t v = ds0_word(st, field >> 1);
+
+    return half ? (field & 1 ? v >> 16 : v & 0xffff) : v;
+}
+
+static uint32_t s2_read(const PDSState *st, uint32_t field, bool half)
+{
+    uint32_t v = st->ds1[(field >> 1) & 0x3f];
+
+    return half ? (field & 1 ? v >> 16 : v & 0xffff) : v;
+}
+
+static bool cc_ok(const PDSState *st, uint32_t cc)
+{
+    return cc != 0 || st->p0;
+}
+
+bool pds_run(const SGXMem *mem, uint32_t addr, uint32_t data_words, uint32_t in0, uint32_t in1,
+             PDSResult *out)
+{
+    uint32_t code_off = (data_words * 4 + 15) & ~15u;
+    uint8_t raw[0x200];
+    uint32_t code[MAX_CODE_WORDS];
+    PDSState st;
+    size_t size;
+    uint32_t pc = 0, steps = 0;
+
+    memset(&st, 0, sizeof(st));
+    out->count = 0;
+    /* take as much code as is mapped after the data segment */
+    for (size = code_off + PDS_CODE_BYTES; size > code_off; size -= 16) {
+        if (size <= sizeof(raw) && sgx_mem_read(mem, addr, raw, size)) {
+            break;
+        }
+    }
+    if (size <= code_off) {
+        return false;
+    }
+    for (uint32_t i = 0; i < data_words; i++) {
+        uint32_t v;
+
+        memcpy(&v, raw + 4 * i, 4);
+        if (i < DS0_WORDS) {
+            st.ds0[i] = v;
+        } else if (i - DS0_WORDS < 0x40) {
+            st.ds1[i - DS0_WORDS] = v;
+        }
+    }
+    for (uint32_t i = 0; i < (size - code_off) / 4; i++) {
+        memcpy(&code[i], raw + code_off + 4 * i, 4);
+    }
+    st.in[0] = in0;
+    st.in[1] = in1;
+
+    while (pc < (size - code_off) / 4) {
+        uint32_t w = code[pc++];
+        uint32_t op = w >> 28, cc = w >> 24 & 7;
+
+        if (++steps > STEP_LIMIT) {
+            return false;
+        }
+        if (w == 0xaf000000) {
+            return true;
+        }
+        switch (op) {
+        case 0:
+        case 2: {
+            uint32_t r1 = w >> 18 & 0x3f, r2 = w >> 13 & 0x1f, sw = w >> 5 & 0xff;
+            uint32_t slot[4] = {
+                ds0_word(&st, r1 * 2), ds0_word(&st, r1 * 2 + 1), st.ds1[(r2 * 2) & 0x3f],
+                st.ds1[(r2 * 2 + 1) & 0x3f],
+            };
+            PDSEvent *e;
+
+            if (!cc_ok(&st, cc)) {
+                break;
+            }
+            if (out->count >= PDS_MAX_EVENTS) {
+                return false;
+            }
+            e = &out->ev[out->count++];
+            e->dest = w & 0x1f;
+            e->x2 = op == 2;
+            for (int i = 0; i < 4; i++) {
+                e->w[i] = slot[sw >> (6 - 2 * i) & 3];
+            }
+            break;
+        }
+        case 4:
+        case 6:
+        case 0xc:
+        case 0xd: {
+            uint32_t s = w >> 27 & 1, a, b, r;
+
+            if (!cc_ok(&st, cc)) {
+                break;
+            }
+            a = s1_read(&st, w >> 16 & 0xff, op == 6);
+            b = s2_read(&st, w >> 9 & 0x7f, op == 6);
+            if (op == 4 && s == 0) {
+                r = a + b;
+            } else if (op == 6 && s == 0) {
+                r = a * b;
+            } else if (op == 0xc) {
+                r = s ? (a & b) : (a | b);
+            } else if (op == 0xd && s == 0) {
+                r = a ^ b;
+            } else {
+                return false;
+            }
+            u_write(&st, w & 0x7f, r);
+            break;
+        }
+        case 8: {
+            uint32_t v = w >> 8 & 1 ? s2_read(&st, w >> 9 & 0x7f, false) : s1_read(&st, w >> 16 & 0xff, false);
+
+            if (cc_ok(&st, cc)) {
+                st.p0 = v == 0;
+            }
+            break;
+        }
+        case 9:
+            if (cc_ok(&st, cc)) {
+                pc = w & 0xffffff;
+            }
+            break;
+        case 0xf: {
+            uint32_t v, amount = w >> 8 & 0xff;
+
+            if (!cc_ok(&st, cc)) {
+                break;
+            }
+            v = u_read(&st, w >> 16 & 0xff);
+            v = amount >= 32 ? 0 : (w >> 27 & 1 ? v >> amount : v << amount);
+            u_write(&st, w & 0xff, v);
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    return false;
+}

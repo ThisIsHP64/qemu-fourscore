@@ -42,6 +42,7 @@ tests = {
   'test-bitcnt': [],
   'test-qgraph': ['../qtest/libqos/qgraph.c'],
   'test-sgx-usse': ['../../hw/arm/s5l8930/sgx/usse-exec.c'],
+  'test-sgx-pds': ['../../hw/arm/s5l8930/sgx/pds-exec.c'],
   'check-qom-interface': [qom],
   'check-qom-proplist': [qom],
   'test-qemu-opts': [],

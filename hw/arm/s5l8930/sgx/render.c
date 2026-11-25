@@ -1,0 +1,676 @@
+/*
+ * software renderer of the sgx535, see render.h
+ */
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pds-exec.h"
+#include "render.h"
+#include "usse-exec.h"
+
+#define VDM_END 0xc0000000u
+#define VDM_MAX_WORDS 0x4000
+#define VDM_DATA_WORDS 12
+#define MAX_VARYINGS 16
+#define MAX_VERTICES 65536
+#define TILE 16
+
+enum { PASS_OPAQUE = 0, PASS_TRANSLUCENT = 1, PASS_DISCARD = 2, PASS_VIEWPORT = 3, PASS_PUNCH = 4,
+       PASS_DEPTH_ONLY = 5 };
+
+typedef struct Texture {
+    uint32_t words[4];
+    uint32_t width, height, pitch, format, layout, address;
+    bool min_linear, mag_linear;
+} Texture;
+
+/* what the pixel pds program of a draw sends, resolved once per draw */
+typedef struct PixelProgram {
+    bool valid;
+    USSEProgram code;
+    bool has_code;
+    Texture tex;
+    bool has_tex;
+    bool failed;
+    uint32_t douti[4];
+} PixelProgram;
+
+/* a draw's pixel state shared by its primitives */
+typedef struct DrawState {
+    uint32_t ispa, ispb, ispc;
+    int pass;
+    int clip[4];  /* x0, y0, x1, y1 in pixels, half open */
+    PixelProgram pix;
+    uint32_t *tex_pixels;  /* the texture loaded into host memory */
+} DrawState;
+
+typedef struct Vertex {
+    float x, y, z, w;  /* screen position, w is the clip w */
+    float var[MAX_VARYINGS];
+} Vertex;
+
+typedef struct Prim {
+    Vertex v[3];
+    uint32_t draw;
+} Prim;
+
+typedef struct TaState {
+    uint32_t ispa, ispb, ispc;
+    uint32_t pds[3];
+    uint32_t region[2];
+    float viewport[6];
+} TaState;
+
+typedef struct Renderer {
+    const SGXRenderJob *job;
+    const SGXMem *mem;
+    SGXFrame *fb;
+    SGXRenderStats *stats;
+    TaState ta;
+    uint32_t sa[USSE_REGS];
+    DrawState *draws;
+    uint32_t ndraws;
+    Prim *prims;
+    uint32_t nprims, cap_prims;
+} Renderer;
+
+static void note_error(Renderer *r, const char *fmt, ...)
+{
+    va_list ap;
+
+    r->stats->errors++;
+    va_start(ap, fmt);
+    vsnprintf(r->stats->last_error, sizeof(r->stats->last_error), fmt, ap);
+    va_end(ap);
+    if (getenv("SGX_RENDER_VERBOSE")) {
+        fprintf(stderr, "sgx render: %s\n", r->stats->last_error);
+    }
+}
+
+static inline float as_float(uint32_t v)
+{
+    float f;
+
+    memcpy(&f, &v, sizeof(f));
+    return f;
+}
+
+static uint32_t usse_address(const SGXRenderJob *job, uint32_t w0)
+{
+    return job->code_base[w0 & 0xf] + (w0 >> 4 & 0xfff);
+}
+
+static bool load_code(Renderer *r, uint32_t w0, USSEProgram *prog)
+{
+    return usse_program_load(prog, r->mem, usse_address(r->job, w0)) == USSE_OK;
+}
+
+/* a state task that emits to the ta carries a ta state block; any other task (a nop) only
+ * receives constants for the vertex programs */
+static bool program_emits_to_ta(const USSEProgram *prog)
+{
+    for (uint32_t i = 0; i < prog->count; i++) {
+        uint64_t w = prog->insn[i];
+
+        if ((w >> 59) == 0x1f && ((w >> 52) & 3) == 2 && ((w >> 56) & 7) == 3 && ((w >> 46) & 3) == 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const struct { uint32_t bit; int words; } ta_groups[] = {
+    { 0x1, 1 }, { 0x2, 1 }, { 0x4, 1 }, { 0x8, 1 }, { 0x10, 1 }, { 0x20, 1 }, { 0x40, 3 }, { 0x80, 2 },
+    { 0x100, 6 }, { 0x200, 1 }, { 0x400, 1 }, { 0x800, 1 }, { 0x1000, 1 }, { 0x4000, 2 },
+};
+
+static bool read_ta_state(Renderer *r, uint32_t addr)
+{
+    uint32_t header, pos = addr + 4;
+
+    if (!sgx_mem_read32(r->mem, addr, &header) || header >> 16) {
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(ta_groups) / sizeof(ta_groups[0]); i++) {
+        uint32_t w[6];
+
+        if (!(header & ta_groups[i].bit)) {
+            continue;
+        }
+        if (!sgx_mem_read(r->mem, pos, w, ta_groups[i].words * 4)) {
+            return false;
+        }
+        pos += ta_groups[i].words * 4;
+        switch (ta_groups[i].bit) {
+        case 0x1:
+            r->ta.ispa = w[0];
+            break;
+        case 0x2:
+            r->ta.ispb = w[0];
+            break;
+        case 0x4:
+            r->ta.ispc = w[0];
+            break;
+        case 0x40:
+            memcpy(r->ta.pds, w, sizeof(r->ta.pds));
+            break;
+        case 0x80:
+            memcpy(r->ta.region, w, sizeof(r->ta.region));
+            break;
+        case 0x100:
+            for (int k = 0; k < 6; k++) {
+                r->ta.viewport[k] = as_float(w[k]);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return true;
+}
+
+static void handle_state_entry(Renderer *r, uint32_t word)
+{
+    PDSResult res;
+    USSEProgram task;
+    uint32_t dma_addr = 0, dma_ctrl = 0, task_w0 = 0;
+    bool have_dma = false, have_task = false;
+
+    if (!pds_run(r->mem, (word & 0x0fffffffu) << 4, VDM_DATA_WORDS, 0, 0, &res)) {
+        note_error(r, "state program at %#x did not run", (word & 0x0fffffffu) << 4);
+        return;
+    }
+    for (uint32_t i = 0; i < res.count; i++) {
+        if (res.ev[i].dest == PDS_DOUTD && !have_dma) {
+            dma_addr = res.ev[i].w[0];
+            dma_ctrl = res.ev[i].w[1];
+            have_dma = true;
+        } else if (res.ev[i].dest == PDS_DOUTU) {
+            task_w0 = res.ev[i].w[0];
+            have_task = true;
+        }
+    }
+    if (!have_dma || !have_task || !load_code(r, task_w0, &task)) {
+        return;
+    }
+    if (program_emits_to_ta(&task)) {
+        if (!read_ta_state(r, dma_addr)) {
+            note_error(r, "ta state block at %#x unreadable", dma_addr);
+        }
+    } else {
+        uint32_t n = (dma_ctrl & 0xff) + 1, reg = dma_ctrl >> 8 & 0x3fff;
+
+        if (reg + n <= USSE_REGS) {
+            sgx_mem_read(r->mem, dma_addr, &r->sa[reg], n * 4);
+        }
+    }
+}
+
+static void texture_from_words(Texture *t, const uint32_t w[4])
+{
+    memcpy(t->words, w, sizeof(t->words));
+    t->width = (w[1] >> 12 & 0xfff) + 1;
+    t->height = (w[1] & 0xfff) + 1;
+    t->format = w[1] >> 24 & 0x1f;
+    t->layout = w[1] >> 29;
+    t->address = w[2];
+    t->pitch = (w[0] & 0xff) + ((w[0] >> 8 & 1) << 8) + ((w[0] >> 17 & 0xf) << 8) + 1;
+    t->min_linear = w[0] >> 10 & 1;
+    t->mag_linear = w[0] >> 12 & 1;
+}
+
+/* resolves the pixel pds program the current ta state names */
+static void resolve_pixel_program(Renderer *r, DrawState *ds)
+{
+    PDSResult res;
+    uint32_t word = r->ta.pds[2];
+    uint32_t addr = SGX_PIXEL_PDS_BASE + ((word & 0x03ffffffu) << 4), rows = word >> 26;
+    PixelProgram *p = &ds->pix;
+
+    memset(p, 0, sizeof(*p));
+    if (!word || !pds_run(r->mem, addr, rows * 4, 0, 0, &res)) {
+        note_error(r, "pixel program %#x did not run", addr);
+        p->failed = true;
+        return;
+    }
+    p->valid = true;
+    for (uint32_t i = 0; i < res.count; i++) {
+        switch (res.ev[i].dest) {
+        case PDS_DOUTU:
+            p->has_code = load_code(r, res.ev[i].w[0], &p->code);
+            break;
+        case PDS_DOUTT:
+            if (!p->has_tex) {
+                texture_from_words(&p->tex, res.ev[i].w);
+                p->has_tex = true;
+            }
+            break;
+        case PDS_DOUTI:
+            memcpy(p->douti, res.ev[i].w, sizeof(p->douti));
+            break;
+        default:
+            break;
+        }
+    }
+    if (!p->has_code) {
+        note_error(r, "pixel program %#x starts no usse task", addr);
+        p->failed = true;
+    }
+}
+
+static bool load_texture(Renderer *r, DrawState *ds)
+{
+    const Texture *t = &ds->pix.tex;
+    uint32_t *buf;
+
+    if (!ds->pix.has_tex) {
+        return true;
+    }
+    if (t->format != 0x0c || t->layout != 3) {
+        note_error(r, "texture format %#x layout %u is not modelled", t->format, t->layout);
+        return false;
+    }
+    buf = calloc((size_t)t->width * t->height, 4);
+    if (!buf) {
+        return false;
+    }
+    for (uint32_t y = 0; y < t->height; y++) {
+        if (!sgx_mem_read(r->mem, t->address + y * t->pitch * 4, buf + (size_t)y * t->width, t->width * 4)) {
+            note_error(r, "texture row at %#x unmapped", t->address + y * t->pitch * 4);
+            free(buf);
+            return false;
+        }
+    }
+    ds->tex_pixels = buf;
+    return true;
+}
+
+static uint32_t texel(const DrawState *ds, int x, int y)
+{
+    const Texture *t = &ds->pix.tex;
+
+    x = x < 0 ? 0 : (x >= (int)t->width ? (int)t->width - 1 : x);
+    y = y < 0 ? 0 : (y >= (int)t->height ? (int)t->height - 1 : y);
+    return ds->tex_pixels[(size_t)y * t->width + x];
+}
+
+static uint32_t sample(const DrawState *ds, float u, float v)
+{
+    const Texture *t = &ds->pix.tex;
+    float fx = u * (float)t->width, fy = v * (float)t->height;
+
+    if (!t->mag_linear && !t->min_linear) {
+        return texel(ds, (int)floorf(fx), (int)floorf(fy));
+    }
+    fx -= 0.5f;
+    fy -= 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float ax = fx - (float)x0, ay = fy - (float)y0;
+    uint32_t t00 = texel(ds, x0, y0), t10 = texel(ds, x0 + 1, y0);
+    uint32_t t01 = texel(ds, x0, y0 + 1), t11 = texel(ds, x0 + 1, y0 + 1);
+    uint32_t out = 0;
+
+    for (int c = 0; c < 4; c++) {
+        float a = (float)(t00 >> (8 * c) & 0xff) * (1 - ax) + (float)(t10 >> (8 * c) & 0xff) * ax;
+        float b = (float)(t01 >> (8 * c) & 0xff) * (1 - ax) + (float)(t11 >> (8 * c) & 0xff) * ax;
+
+        out |= (uint32_t)(a * (1 - ay) + b * ay + 0.5f) << (8 * c);
+    }
+    return out;
+}
+
+/* vertex stage: one vertex through the vertex pds program and its usse tasks */
+static bool run_vertex(Renderer *r, uint32_t vpds, uint32_t index, uint32_t outputs, Vertex *out)
+{
+    PDSResult res;
+    USSEState st;
+    uint32_t tasks[PDS_MAX_EVENTS], ntasks = 0;
+
+    if (!pds_run(r->mem, vpds, VDM_DATA_WORDS, index, 0, &res)) {
+        note_error(r, "vertex program %#x did not run", vpds);
+        return false;
+    }
+    usse_state_init(&st);
+    memcpy(st.sa, r->sa, sizeof(st.sa));
+    for (uint32_t i = 0; i < res.count; i++) {
+        const PDSEvent *e = &res.ev[i];
+
+        if (e->dest == PDS_DOUTD) {
+            uint32_t n = (e->w[1] & 0xff) + 1, reg = e->w[1] >> 8 & 0x3fff;
+            uint32_t addr = e->w[0] + (e->x2 ? e->w[2] : 0);
+
+            if (reg + n > USSE_REGS || !sgx_mem_read(r->mem, addr, &st.pa[reg], n * 4)) {
+                note_error(r, "vertex fetch at %#x failed", addr);
+                return false;
+            }
+        } else if (e->dest == PDS_DOUTU) {
+            tasks[ntasks++] = e->w[0];
+        }
+    }
+    for (uint32_t i = 0; i < ntasks; i++) {
+        USSEProgram code;
+        USSEStatus s;
+
+        if (!load_code(r, tasks[i], &code)) {
+            note_error(r, "vertex code %#x unreadable", usse_address(r->job, tasks[i]));
+            return false;
+        }
+        s = usse_run(&st, &code);
+        if (s != USSE_OK) {
+            note_error(r, "vertex usse %#x: %s (insn %u word %016llx)", usse_address(r->job, tasks[i]),
+                       usse_status_name(s), st.fault_pc, (unsigned long long)st.fault_word);
+            return false;
+        }
+    }
+    float w = as_float(st.o[3]);
+    float vp[6];
+
+    memcpy(vp, r->ta.viewport, sizeof(vp));
+    if (w == 0.0f) {
+        note_error(r, "vertex %u has clip w 0", index);
+        return false;
+    }
+    out->w = w;
+    out->x = as_float(st.o[0]) / w * vp[1] + vp[0];
+    out->y = as_float(st.o[1]) / w * vp[3] + vp[2];
+    out->z = as_float(st.o[2]) / w * vp[5] + vp[4];
+    for (int i = 0; i < MAX_VARYINGS; i++) {
+        uint32_t reg = 4 + i;
+
+        out->var[i] = reg < USSE_REGS && reg < outputs ? as_float(st.o[reg]) : 0.0f;
+    }
+    return true;
+}
+
+static bool add_prim(Renderer *r, const Vertex *a, const Vertex *b, const Vertex *c, uint32_t draw)
+{
+    if (r->nprims == r->cap_prims) {
+        uint32_t cap = r->cap_prims ? r->cap_prims * 2 : 256;
+        Prim *p = realloc(r->prims, cap * sizeof(*p));
+
+        if (!p) {
+            return false;
+        }
+        r->prims = p;
+        r->cap_prims = cap;
+    }
+    r->prims[r->nprims].v[0] = *a;
+    r->prims[r->nprims].v[1] = *b;
+    r->prims[r->nprims].v[2] = *c;
+    r->prims[r->nprims].draw = draw;
+    r->nprims++;
+    return true;
+}
+
+static void clip_rect(const Renderer *r, int clip[4])
+{
+    uint32_t r0 = r->ta.region[0], r1 = r->ta.region[1];
+
+    clip[0] = 0;
+    clip[1] = 0;
+    clip[2] = (int)r->fb->width;
+    clip[3] = (int)r->fb->height;
+    if (r0 >> 31) {
+        int x0 = (int)(r0 >> 16 & 0x7fff) * TILE, x1 = ((int)(r0 & 0x7fff) + 1) * TILE;
+        int y0 = (int)(r1 >> 16 & 0x7fff) * TILE, y1 = ((int)(r1 & 0x7fff) + 1) * TILE;
+
+        clip[0] = x0 > clip[0] ? x0 : clip[0];
+        clip[1] = y0 > clip[1] ? y0 : clip[1];
+        clip[2] = x1 < clip[2] ? x1 : clip[2];
+        clip[3] = y1 < clip[3] ? y1 : clip[3];
+    }
+}
+
+static void handle_draw(Renderer *r, const uint32_t w[6])
+{
+    uint32_t prim_type = w[0] >> 26 & 3, count = w[0] & 0x3fffff;
+    bool fan = prim_type == 0 && (w[0] >> 28 & 1);
+    uint32_t isize = w[2] >> 24 & 1 ? 4 : 2, vpds = (w[4] & 0x0fffffffu) << 4;
+    uint32_t outputs = (w[5] >> 24) * 4;
+    uint32_t *indices;
+    DrawState *ds;
+    Vertex *cache;
+    bool *have;
+    uint32_t draw_id;
+    uint8_t *raw;
+
+    r->stats->draws++;
+    DrawState *nd = realloc(r->draws, (r->ndraws + 1) * sizeof(*nd));
+
+    if (!nd) {
+        return;
+    }
+    r->draws = nd;
+    draw_id = r->ndraws++;
+    ds = &r->draws[draw_id];
+    memset(ds, 0, sizeof(*ds));
+    ds->ispa = r->ta.ispa;
+    ds->ispb = r->ta.ispb;
+    ds->ispc = r->ta.ispc;
+    ds->pass = ds->ispa >> 25 & 7;
+    clip_rect(r, ds->clip);
+    resolve_pixel_program(r, ds);
+
+    if (fan || prim_type == 1 || prim_type == 2 || count < 3 || count > MAX_VERTICES) {
+        note_error(r, "primitive type %u (fan %d) count %u is not modelled", prim_type, fan, count);
+        r->stats->skipped_draws++;
+        ds->pix.failed = true;
+        return;
+    }
+    if (ds->pass == PASS_VIEWPORT || ds->pass == PASS_DEPTH_ONLY || (ds->ispa >> 21 & 1)) {
+        r->stats->skipped_draws++;  /* scissor objects and depth only passes write no colour */
+        ds->pix.failed = true;
+        return;
+    }
+    if ((ds->ispa >> 22 & 7) != 7 || !(ds->ispa >> 20 & 1)) {
+        note_error(r, "depth state ispa %08x is not modelled", ds->ispa);
+        r->stats->skipped_draws++;
+        ds->pix.failed = true;
+        return;
+    }
+    if (ds->pix.failed || !load_texture(r, ds)) {
+        r->stats->skipped_draws++;
+        ds->pix.failed = true;
+        return;
+    }
+
+    raw = malloc((size_t)count * isize);
+    indices = malloc((size_t)count * sizeof(*indices));
+    cache = calloc(65536, sizeof(*cache));
+    have = calloc(65536, sizeof(*have));
+    if (!raw || !indices || !cache || !have ||
+        !sgx_mem_read(r->mem, w[1] & ~3u, raw, (size_t)count * isize)) {
+        note_error(r, "index buffer at %#x unreadable", w[1] & ~3u);
+        r->stats->skipped_draws++;
+        ds->pix.failed = true;
+        goto out;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (isize == 2) {
+            uint16_t v;
+
+            memcpy(&v, raw + 2 * i, 2);
+            indices[i] = v;
+        } else {
+            memcpy(&indices[i], raw + 4 * i, 4);
+        }
+        if (indices[i] >= 65536) {
+            note_error(r, "index %u out of range", indices[i]);
+            r->stats->skipped_draws++;
+            ds->pix.failed = true;
+            goto out;
+        }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (!have[indices[i]]) {
+            if (!run_vertex(r, vpds, indices[i], outputs, &cache[indices[i]])) {
+                r->stats->skipped_draws++;
+                ds->pix.failed = true;
+                goto out;
+            }
+            have[indices[i]] = true;
+        }
+    }
+    if (prim_type == 0) {
+        for (uint32_t i = 0; i + 2 < count; i += 3) {
+            add_prim(r, &cache[indices[i]], &cache[indices[i + 1]], &cache[indices[i + 2]], draw_id);
+        }
+    } else {
+        for (uint32_t i = 0; i + 2 < count; i++) {
+            add_prim(r, &cache[indices[i]], &cache[indices[i + 1]], &cache[indices[i + 2]], draw_id);
+        }
+    }
+out:
+    free(raw);
+    free(indices);
+    free(cache);
+    free(have);
+}
+
+static void raster_prim(Renderer *r, const Prim *p)
+{
+    DrawState *ds = &r->draws[p->draw];
+    const Vertex *v0 = &p->v[0], *v1 = &p->v[1], *v2 = &p->v[2];
+    double area = ((double)v1->x - v0->x) * ((double)v2->y - v0->y) -
+                  ((double)v2->x - v0->x) * ((double)v1->y - v0->y);
+    float minx, maxx, miny, maxy;
+    int x0, x1, y0, y1;
+
+    if (area == 0.0) {
+        return;
+    }
+    if (area < 0.0) {
+        const Vertex *t = v1;
+
+        v1 = v2;
+        v2 = t;
+        area = -area;
+    }
+    minx = fminf(v0->x, fminf(v1->x, v2->x));
+    maxx = fmaxf(v0->x, fmaxf(v1->x, v2->x));
+    miny = fminf(v0->y, fminf(v1->y, v2->y));
+    maxy = fmaxf(v0->y, fmaxf(v1->y, v2->y));
+    x0 = (int)floorf(minx) > ds->clip[0] ? (int)floorf(minx) : ds->clip[0];
+    y0 = (int)floorf(miny) > ds->clip[1] ? (int)floorf(miny) : ds->clip[1];
+    x1 = (int)ceilf(maxx) < ds->clip[2] ? (int)ceilf(maxx) : ds->clip[2];
+    y1 = (int)ceilf(maxy) < ds->clip[3] ? (int)ceilf(maxy) : ds->clip[3];
+
+    /* edge function e_i(x, y) >= 0 inside; top-left edges include their boundary */
+    const Vertex *vs[3] = { v0, v1, v2 };
+    double ea[3], eb[3], ec[3];
+    bool top_left[3];
+
+    for (int i = 0; i < 3; i++) {
+        const Vertex *a = vs[(i + 1) % 3], *b = vs[(i + 2) % 3];
+
+        ea[i] = (double)a->y - b->y;
+        eb[i] = (double)b->x - a->x;
+        ec[i] = (double)a->x * b->y - (double)a->y * b->x;
+        top_left[i] = ea[i] > 0.0 || (ea[i] == 0.0 && eb[i] > 0.0);
+    }
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            double px = x + 0.5, py = y + 0.5, e[3];
+            bool inside = true;
+
+            for (int i = 0; i < 3; i++) {
+                e[i] = ea[i] * px + eb[i] * py + ec[i];
+                if (e[i] < 0.0 || (e[i] == 0.0 && !top_left[i])) {
+                    inside = false;
+                    break;
+                }
+            }
+            if (!inside) {
+                continue;
+            }
+            double l0 = e[0] / area, l1 = e[1] / area, l2 = e[2] / area;
+            double iw = l0 / v0->w + l1 / v1->w + l2 / v2->w;
+            float u = 0, v = 0;
+            USSEState st;
+            USSEStatus s;
+            uint32_t *dst = &r->fb->pixels[(size_t)y * r->fb->width + x];
+
+            if (iw != 0.0) {
+                u = (float)((l0 * v0->var[0] / v0->w + l1 * v1->var[0] / v1->w + l2 * v2->var[0] / v2->w) / iw);
+                v = (float)((l0 * v0->var[1] / v0->w + l1 * v1->var[1] / v1->w + l2 * v2->var[1] / v2->w) / iw);
+            }
+            usse_state_init(&st);
+            if (ds->tex_pixels) {
+                st.pa[0] = sample(ds, u, v);
+            }
+            st.o[0] = *dst;
+            s = usse_run(&st, &ds->pix.code);
+            if (s != USSE_OK) {
+                note_error(r, "fragment usse: %s (insn %u word %016llx)", usse_status_name(s), st.fault_pc,
+                           (unsigned long long)st.fault_word);
+                ds->pix.failed = true;
+                r->stats->skipped_draws++;
+                return;
+            }
+            *dst = st.o[0];
+            r->stats->pixels++;
+        }
+    }
+}
+
+bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SGXRenderStats *stats)
+{
+    Renderer r;
+    uint32_t pos = job->vdm_start;
+    bool ended = false;
+    static const int pass_order[] = { PASS_OPAQUE, PASS_PUNCH, PASS_TRANSLUCENT, PASS_DISCARD };
+
+    memset(&r, 0, sizeof(r));
+    memset(stats, 0, sizeof(*stats));
+    r.job = job;
+    r.mem = mem;
+    r.fb = fb;
+    r.stats = stats;
+
+    while (pos - job->vdm_start < VDM_MAX_WORDS * 4) {
+        uint32_t word;
+
+        if (!sgx_mem_read32(mem, pos, &word)) {
+            break;
+        }
+        if (word == VDM_END) {
+            ended = true;
+            break;
+        }
+        if (word >> 28 == 4 || word >> 28 == 6) {
+            if (word >> 28 == 4) {
+                handle_state_entry(&r, word);
+            }
+            pos += 8;
+        } else if (word >> 31) {
+            uint32_t w[6];
+
+            if (!sgx_mem_read(mem, pos, w, sizeof(w))) {
+                break;
+            }
+            handle_draw(&r, w);
+            pos += 24;
+        } else {
+            note_error(&r, "unknown vdm word %08x", word);
+            break;
+        }
+    }
+    stats->prims = r.nprims;
+    for (size_t k = 0; k < sizeof(pass_order) / sizeof(pass_order[0]); k++) {
+        for (uint32_t i = 0; i < r.nprims; i++) {
+            DrawState *ds = &r.draws[r.prims[i].draw];
+
+            if (ds->pass == pass_order[k] && !ds->pix.failed) {
+                raster_prim(&r, &r.prims[i]);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < r.ndraws; i++) {
+        free(r.draws[i].tex_pixels);
+    }
+    free(r.draws);
+    free(r.prims);
+    return ended;
+}
