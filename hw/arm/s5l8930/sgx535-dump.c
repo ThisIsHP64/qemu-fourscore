@@ -13,10 +13,18 @@
  *   block         u32 device address, u32 depth (0 = the packet itself), u64 physical address of
  *                 the first byte, u32 length, then the bytes (cut short at the first unmapped page)
  * blocks at depth n + 1 are the targets of the aligned words of the blocks at depth n that translate
- * through the sgx mmu, each captured once per record.
+ * through the sgx mmu, each captured once per record. a word whose top nibble is 4, 6 or 7 is also
+ * followed as (word & 0x0fffffff) << 4, the way the vdm control stream names pds programs.
  *   map record    u32 magic 'SGXM', u32 kick, u32 count, then count pairs {u32 device page, u32
  *                 physical page}: every valid 4 kb mapping, written before a packet record whenever
  *                 the mapping differs from the last one written, so any word can be translated
+ *   page record   u32 magic 'SGXG', u32 kick, u32 device page, u64 physical page, then 4096 bytes:
+ *                 a mapped page inside the 2 mb window of a set USE_CODE_BASE register (usse code),
+ *                 written before a packet record when its content differs from the last copy written,
+ *                 so shader code is captured once rather than per packet
+ *   base record   u32 magic 'SGXB', u32 kick, then the 16 USE_CODE_BASE register values, written
+ *                 before a packet record whenever they differ from the last ones written (all zero
+ *                 until the first one)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -24,11 +32,20 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "system/address-spaces.h"
+#include "qemu/crc32c.h"
 #include "hw/arm/s5l8930/sgx535.h"
 
 #define DUMP_FILE_MAGIC     "SGXDUMP1"
 #define DUMP_RECORD_MAGIC   0x50584753u
 #define DUMP_MAP_MAGIC      0x4d584753u
+#define DUMP_PAGE_MAGIC     0x47584753u
+#define DUMP_BASE_MAGIC     0x42584753u
+#define DUMP_PAGE           0x1000u
+#define USE_CODE_BASE0      0xa0c
+#define USE_CODE_BASES      16
+#define USE_CODE_ADDR_MASK  0x01ffffffu
+/* a doutu names code by an 18 bit offset in 8 byte units from its base register */
+#define USE_CODE_WINDOW     0x200000u
 #define SGX_PT_ENTRIES      1024
 /* bounds a record, so a packet full of address-like words cannot blow up the file */
 #define DUMP_MAX_BLOCKS     1024
@@ -166,6 +183,63 @@ static bool sgx_dump_map(S5L8930SGXState *s)
     return ok;
 }
 
+/* writes the usse code pages that are new or changed since the last copy written */
+static bool sgx_dump_code(S5L8930SGXState *s)
+{
+    g_autoptr(GHashTable) visited = g_hash_table_new(NULL, NULL);
+    g_autofree uint8_t *page = g_malloc(DUMP_PAGE);
+    FILE *f = s->dump_file;
+
+    if (!s->dump_pages) {
+        s->dump_pages = g_hash_table_new(NULL, NULL);
+    }
+    /* dump_bases starts zeroed, so a capture whose bases were never set has no base record */
+    if (memcmp(s->dump_bases, &s->regs[USE_CODE_BASE0 / 4], sizeof(s->dump_bases))) {
+        memcpy(s->dump_bases, &s->regs[USE_CODE_BASE0 / 4], sizeof(s->dump_bases));
+        if (!(sgx_dump_put32(f, DUMP_BASE_MAGIC) && sgx_dump_put32(f, s->kicks))) {
+            return false;
+        }
+        for (int n = 0; n < USE_CODE_BASES; n++) {
+            if (!sgx_dump_put32(f, s->dump_bases[n])) {
+                return false;
+            }
+        }
+    }
+    for (int n = 0; n < USE_CODE_BASES; n++) {
+        uint32_t base = (s->regs[USE_CODE_BASE0 / 4 + n] & USE_CODE_ADDR_MASK) << 7;
+
+        if (!base) {
+            continue;
+        }
+        for (uint32_t off = 0; off <= USE_CODE_WINDOW; off += DUMP_PAGE) {
+            uint32_t dva = (base & ~(DUMP_PAGE - 1)) + off;
+            /* page addresses have the low bit clear, so | 1 keeps page 0 from being a null key */
+            gpointer key = GUINT_TO_POINTER(dva | 1);
+            gpointer old;
+            uint32_t crc;
+            hwaddr pa;
+
+            if (dva < (base & ~(DUMP_PAGE - 1)) ||
+                !g_hash_table_add(visited, key) || !s5l8930_sgx_translate(s, dva, &pa) ||
+                s5l8930_sgx_read(s, dva, page, DUMP_PAGE) != DUMP_PAGE) {
+                continue;
+            }
+            crc = crc32c(0xffffffff, page, DUMP_PAGE);
+            if (g_hash_table_lookup_extended(s->dump_pages, key, NULL, &old) &&
+                GPOINTER_TO_UINT(old) == crc) {
+                continue;
+            }
+            g_hash_table_insert(s->dump_pages, key, GUINT_TO_POINTER(crc));
+            if (!(sgx_dump_put32(f, DUMP_PAGE_MAGIC) && sgx_dump_put32(f, s->kicks) &&
+                  sgx_dump_put32(f, dva) && sgx_dump_put32(f, (uint32_t)pa) &&
+                  sgx_dump_put32(f, (uint32_t)(pa >> 32)) && fwrite(page, DUMP_PAGE, 1, f) == 1)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet, uint32_t size)
 {
     g_autoptr(GArray) blocks = NULL;
@@ -188,8 +262,14 @@ void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet,
             for (uint32_t off = 0; off + 4 <= b.len; off += 4) {
                 uint32_t word = ldl_le_p(b.data + off);
 
+                uint32_t type = word >> 28;
+
                 if (word && !(word & 3)) {
                     sgx_dump_capture(s, blocks, word, depth + 1,
+                                     MIN(s->dump_chase, DUMP_MAX_CHASE));
+                }
+                if (type == 4 || type == 6 || type == 7) {
+                    sgx_dump_capture(s, blocks, (word & 0x0fffffffu) << 4, depth + 1,
                                      MIN(s->dump_chase, DUMP_MAX_CHASE));
                 }
             }
@@ -198,7 +278,7 @@ void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet,
     }
 
     f = s->dump_file;
-    ok = sgx_dump_map(s) && sgx_dump_put32(f, DUMP_RECORD_MAGIC) && sgx_dump_put32(f, kind) &&
+    ok = sgx_dump_map(s) && sgx_dump_code(s) && sgx_dump_put32(f, DUMP_RECORD_MAGIC) && sgx_dump_put32(f, kind) &&
          sgx_dump_put32(f, s->kicks) && sgx_dump_put32(f, packet) &&
          sgx_dump_put32(f, blocks->len);
     for (guint i = 0; ok && i < blocks->len; i++) {
@@ -219,6 +299,10 @@ void s5l8930_sgx_dump_close(S5L8930SGXState *s)
     if (s->dump_map) {
         g_array_free(s->dump_map, true);
         s->dump_map = NULL;
+    }
+    if (s->dump_pages) {
+        g_hash_table_destroy(s->dump_pages);
+        s->dump_pages = NULL;
     }
     if (s->dump_file) {
         fclose(s->dump_file);

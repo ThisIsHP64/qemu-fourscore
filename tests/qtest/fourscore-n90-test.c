@@ -3073,6 +3073,92 @@ static void test_sgx_dump(void)
     unlink(path);
 }
 
+#define SGX_USE_CODE_BASE0  0xa0c
+#define SGX_CODE            (SGX_DEV + 0x30000)
+#define SGX_CODE_PAGES      (SGX_PAGES - 0x30)
+
+/* skips the usse code page records at off; counts them and returns the offset past the last */
+static size_t sgx_dump_pages(const uint8_t *buf, size_t len, size_t off, uint32_t *count,
+                             uint32_t *first_dva)
+{
+    *count = 0;
+    while (off + 20 + 0x1000 <= len && ldl_le_p(buf + off) == 0x47584753u) {
+        if (!*count) {
+            *first_dva = (uint32_t)ldl_le_p(buf + off + 8);
+        }
+        g_assert_cmphex((uint32_t)ldl_le_p(buf + off + 12), ==, sgx_pa((uint32_t)ldl_le_p(buf + off + 8)));
+        (*count)++;
+        off += 20 + 0x1000;
+    }
+    return off;
+}
+
+static void sgx_dump_render(QTestState *qts, uint32_t ring_off)
+{
+    sgx_mem_write(qts, SGX_RENDER_RING + ring_off, 0x2c0);
+    /* a vdm style packed pointer: type 4 in the top nibble, the address >> 4 below it */
+    sgx_mem_write(qts, SGX_RENDER_RING + ring_off + 0x104, 0x40000000u | (SGX_STAMP >> 4));
+    sgx_mem_write(qts, SGX_RENDER_INDEX, ring_off + 0x2c0);
+    sgx_queue(qts, 0xf0, SGX_RENDER_JOB);
+    sgx_kick(qts);
+}
+
+static void test_sgx_dump_code(void)
+{
+    g_autoptr(GError) err = NULL;
+    g_autofree char *path = NULL;
+    g_autofree uint8_t *buf = NULL;
+    uint32_t kind, packet, nblocks, depth, blen, count, first = 0;
+    size_t len, off;
+    int fd = g_file_open_tmp("fourscore-sgxdump-XXXXXX", &path, &err);
+    QTestState *qts;
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qts = qtest_initf(N90_ARGS " -global s5l8930-sgx535.dump=%s", path);
+    sgx_setup(qts);
+    sgx_kick(qts);
+    /* code base 0 in 128 byte units, with the data master bits the kext sets */
+    qtest_writel(qts, SGX_BASE + SGX_USE_CODE_BASE0, 0x06000000u | (SGX_CODE >> 7));
+    sgx_mem_write(qts, SGX_CODE, 0xdeadbeef);
+    sgx_dump_render(qts, 0);
+    sgx_dump_render(qts, 0x2c0);
+    sgx_mem_write(qts, SGX_CODE + 0x1008, 0x12345678);
+    sgx_dump_render(qts, 0x580);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(path, (gchar **)&buf, &len, &err));
+    off = 8 + 12 + SGX_PAGES * 8;
+
+    /* the code base registers come first, then every mapped page of the code window, then the packet */
+    g_assert_cmphex((uint32_t)ldl_le_p(buf + off), ==, 0x42584753u);
+    g_assert_cmphex((uint32_t)ldl_le_p(buf + off + 8), ==, 0x06000000u | (SGX_CODE >> 7));
+    off += 8 + 16 * 4;
+    off = sgx_dump_pages(buf, len, off, &count, &first);
+    g_assert_cmpuint(count, ==, SGX_CODE_PAGES);
+    g_assert_cmphex(first, ==, SGX_CODE);
+    g_assert_cmphex((uint32_t)ldl_le_p(buf + off - SGX_CODE_PAGES * (20 + 0x1000) + 20), ==, 0xdeadbeef);
+    g_assert_nonnull(sgx_dump_block(buf, off, SGX_STAMP, &depth, &blen));
+    g_assert_cmpuint(depth, ==, 1);
+    off = sgx_dump_record(buf, len, off, &kind, &packet, &nblocks);
+    g_assert_cmpuint(off, >, 0);
+
+    /* unchanged code is not written again */
+    off = sgx_dump_pages(buf, len, off, &count, &first);
+    g_assert_cmpuint(count, ==, 0);
+    off = sgx_dump_record(buf, len, off, &kind, &packet, &nblocks);
+    g_assert_cmpuint(off, >, 0);
+
+    /* a changed page is written again, alone */
+    off = sgx_dump_pages(buf, len, off, &count, &first);
+    g_assert_cmpuint(count, ==, 1);
+    g_assert_cmphex(first, ==, SGX_CODE + 0x1000);
+    g_assert_cmphex((uint32_t)ldl_le_p(buf + off - 0x1000 + 8), ==, 0x12345678);
+    off = sgx_dump_record(buf, len, off, &kind, &packet, &nblocks);
+    g_assert_cmpuint(off, ==, len);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -3240,6 +3326,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/sgx/jobs-complete", test_sgx_jobs_complete);
     qtest_add_func("/fourscore-n90/sgx/power-down", test_sgx_power_down);
     qtest_add_func("/fourscore-n90/sgx/dump", test_sgx_dump);
+    qtest_add_func("/fourscore-n90/sgx/dump-code", test_sgx_dump_code);
 
     return g_test_run();
 }

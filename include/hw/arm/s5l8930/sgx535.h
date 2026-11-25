@@ -46,6 +46,10 @@ struct S5L8930SGXState {
     FILE *dump_file;
     /* the last sgx mmu mapping written to the dump, to write it again only when it changes */
     GArray *dump_map;
+    /* device page (| 1) -> crc32c of the usse code page content last written to the dump */
+    GHashTable *dump_pages;
+    /* USE_CODE_BASE values last written to the dump */
+    uint32_t dump_bases[16];
     bool dump_failed;
 };
 
