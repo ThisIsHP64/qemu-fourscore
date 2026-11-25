@@ -48,6 +48,11 @@ static inline uint32_t as_bits(float f)
     return v;
 }
 
+static inline int32_t sign_extend_bits(uint32_t v, int bits)
+{
+    return (int32_t)(v << (32 - bits)) >> (32 - bits);
+}
+
 static uint32_t hw_constant(uint32_t n, bool *ok)
 {
     /* constants 4 to 27 are powers of two, the rest come from the table */
@@ -79,6 +84,7 @@ bool usse_insn_is_end(uint64_t w)
     switch (op) {
     case 0x1b:  /* fdual has no end bit, h18 is part of its primary op */
     case 0x07:  /* efo has none either */
+    case 0x08:  /* a pck with h18 set runs on into the vertex shader that follows it in the capture */
         return false;
     case 0x1f: {
         uint32_t group = HI(w, 20, 22);
@@ -505,7 +511,10 @@ static USSEStatus exec_move(USSEState *st, uint64_t w)
         if (!(mask >> n & 1)) {
             continue;
         }
-        if (!read_operand(st, src, st->moe_inc[2] * (int32_t)n, &v) ||
+        /* constants and immediates do not step: the clip program fills o2 and o3 with c3 in one repeat */
+        int32_t src_step = src.bank == BANK_C || src.bank == BANK_IMM ? 0 : st->moe_inc[2];
+
+        if (!read_operand(st, src, src_step * (int32_t)n, &v) ||
             !write_operand(st, dst, st->moe_inc[0] * (int32_t)n, v)) {
             return USSE_ERR_REGISTER;
         }
@@ -735,6 +744,35 @@ static bool sop2_factor(uint32_t sel, bool comp, uint32_t s1c, uint32_t s2c, uin
     return true;
 }
 
+/* reads a fixed point operand as four channels 0 to 255: bytes for u8, signed 10 bit channels
+ * (255 is 1.0) clamped to a byte for c10, whose alpha is channel 0 */
+static bool fetch_color(USSEState *st, Operand op, uint32_t c[4])
+{
+    uint32_t v;
+
+    if (!read_operand(st, op, 0, &v)) {
+        return false;
+    }
+    if (op.c10) {
+        for (int i = 0; i < 3; i++) {
+            int32_t ch = sign_extend_bits(v >> (10 * i) & 0x3ff, 10);
+
+            c[i] = ch < 0 ? 0 : (ch > 255 ? 255 : (uint32_t)ch);
+        }
+        c[3] = c[0];
+    } else {
+        for (int i = 0; i < 4; i++) {
+            c[i] = v >> (8 * i) & 0xff;
+        }
+    }
+    return true;
+}
+
+static uint32_t pack_u8(const uint32_t c[4])
+{
+    return c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24;
+}
+
 static USSEStatus exec_sop2(USSEState *st, uint64_t w)
 {
     Operand dst = fixed_point(decode_dst(w, true));
@@ -745,22 +783,17 @@ static USSEStatus exec_sop2(USSEState *st, uint64_t w)
     uint32_t a1 = (uint32_t)(BITS(w, 52, 53) | BITS(w, 43, 43) << 2);
     uint32_t a2 = (uint32_t)(BITS(w, 41, 42) | BITS(w, 34, 34) << 2);
     uint32_t cop = LO(w, 18, 19), aop = LO(w, 16, 17);
-    uint32_t v1, v2, out = 0;
-    uint32_t s1[4], s2[4];
+    uint32_t s1[4], s2[4], out[4];
 
     if (!pred2_ok(st, HI(w, 25, 26))) {
         return USSE_OK;
     }
     if (HI(w, 12, 14) != 0 || L1(w, 14) || dst.bank == BANK_BAD || src1.bank == BANK_BAD ||
-        src2.bank == BANK_BAD || dst.c10 || src1.c10 || src2.c10) {
-        return USSE_ERR_UNSUPPORTED;  /* repeats, alpha negate and c10 operands */
+        src2.bank == BANK_BAD || dst.c10) {
+        return USSE_ERR_UNSUPPORTED;  /* repeats, alpha negate and c10 destinations */
     }
-    if (!read_operand(st, src1, 0, &v1) || !read_operand(st, src2, 0, &v2)) {
+    if (!fetch_color(st, src1, s1) || !fetch_color(st, src2, s2)) {
         return USSE_ERR_REGISTER;
-    }
-    for (int i = 0; i < 4; i++) {
-        s1[i] = v1 >> (8 * i) & 0xff;
-        s2[i] = v2 >> (8 * i) & 0xff;
     }
     if (L1(w, 20)) {
         for (int i = 0; i < 3; i++) {
@@ -771,14 +804,14 @@ static USSEStatus exec_sop2(USSEState *st, uint64_t w)
         s1[3] = 255 - s1[3];
     }
     for (int i = 0; i < 4; i++) {
-        uint32_t f1, f2, r;
+        uint32_t f1, f2;
 
         if (i < 3) {
             if (!sop2_factor(c1 & 7, c1 >> 3, s1[i], s2[i], s1[3], s2[3], &f1) ||
                 !sop2_factor(c2 & 7, c2 >> 3, s1[i], s2[i], s1[3], s2[3], &f2)) {
                 return USSE_ERR_UNSUPPORTED;
             }
-            r = sop_combine(cop, mul255(s1[i], f1), mul255(s2[i], f2));
+            out[i] = sop_combine(cop, mul255(s1[i], f1), mul255(s2[i], f2));
         } else {
             /* alpha selects are zero, s1a, s2a, k18 / k19 (not modelled) */
             static const uint32_t map[4] = { 0, 3, 4, 8 };
@@ -789,19 +822,94 @@ static USSEStatus exec_sop2(USSEState *st, uint64_t w)
                 !sop2_factor(m2, a2 >> 2, 0, 0, s1[3], s2[3], &f2)) {
                 return USSE_ERR_UNSUPPORTED;
             }
-            r = sop_combine(aop, mul255(s1[3], f1), mul255(s2[3], f2));
+            out[3] = sop_combine(aop, mul255(s1[3], f1), mul255(s2[3], f2));
         }
-        out |= r << (8 * i);
     }
-    if (!write_operand(st, dst, 0, out)) {
-        return USSE_ERR_REGISTER;
-    }
-    return USSE_OK;
+    return write_operand(st, dst, 0, pack_u8(out)) ? USSE_OK : USSE_ERR_REGISTER;
 }
 
-static int32_t sign_extend(uint32_t v, int bits)
+/* factor of the sop3 family: 0 zero, 1 alpha saturate, 2 s1, 3 s1a, 4 s0, 5 s0a, 6 s2, 7 s2a */
+static bool sop3_factor(uint32_t sel, bool comp, const uint32_t s0[4], const uint32_t s1[4],
+                        const uint32_t s2[4], int ch, uint32_t *out)
 {
-    return (int32_t)(v << (32 - bits)) >> (32 - bits);
+    uint32_t f;
+
+    switch (sel) {
+    case 0:
+        f = 0;
+        break;
+    case 2:
+        f = s1[ch];
+        break;
+    case 3:
+        f = s1[3];
+        break;
+    case 4:
+        f = s0[ch];
+        break;
+    case 5:
+        f = s0[3];
+        break;
+    case 6:
+        f = s2[ch];
+        break;
+    case 7:
+        f = s2[3];
+        break;
+    default:
+        return false;
+    }
+    *out = comp ? 255 - f : f;
+    return true;
+}
+
+/*
+ * sop3l (h21 = 0, h10 = 1): rgb = s1 * c1 + s2 * c2 (cop add or sub), alpha = lerp(s0a, A2, A1) with A1 and
+ * A2 the zero or s1a / s2a terms. the alpha rule is a guess from the name that reproduces a plain
+ * modulate (a1 zero, a2 s2a: s0a * s2a); the other three forms are not modelled
+ */
+static USSEStatus exec_sop3(USSEState *st, uint64_t w)
+{
+    Operand dst = fixed_point(decode_dst(w, true));
+    Operand src0 = fixed_point(decode_src0(w, -1));
+    Operand src1 = fixed_point(decode_src(w, 1, true));
+    Operand src2 = fixed_point(decode_src(w, 2, true));
+    uint32_t c1 = (uint32_t)(BITS(w, 38, 40) | BITS(w, 56, 56) << 3);
+    uint32_t c2 = (uint32_t)(BITS(w, 35, 37) | BITS(w, 47, 47) << 3);
+    uint32_t s0[4], s1[4], s2[4], out[4];
+    uint32_t a1_sel = H1(w, 13), a1_comp = H1(w, 9), a2_sel = H1(w, 12), a2_comp = H1(w, 14);
+    bool sub = H1(w, 20);
+
+    if (!pred2_ok(st, HI(w, 25, 26))) {
+        return USSE_OK;
+    }
+    if (H1(w, 21) || !H1(w, 10) || H1(w, 11) || dst.bank == BANK_BAD || src0.bank == BANK_BAD ||
+        src1.bank == BANK_BAD || src2.bank == BANK_BAD || dst.c10) {
+        return USSE_ERR_UNSUPPORTED;
+    }
+    if (!fetch_color(st, src0, s0) || !fetch_color(st, src1, s1) || !fetch_color(st, src2, s2)) {
+        return USSE_ERR_REGISTER;
+    }
+    for (int i = 0; i < 3; i++) {
+        uint32_t f1, f2, a, b;
+
+        if (!sop3_factor(c1 & 7, c1 >> 3, s0, s1, s2, i, &f1) ||
+            !sop3_factor(c2 & 7, c2 >> 3, s0, s1, s2, i, &f2)) {
+            return USSE_ERR_UNSUPPORTED;
+        }
+        a = mul255(s1[i], f1);
+        b = mul255(s2[i], f2);
+        out[i] = sop_combine(sub ? 1 : 0, a, b);
+    }
+    {
+        uint32_t t1 = a1_sel ? s1[3] : 0, t2 = a2_sel ? s2[3] : 0;
+
+        t1 = a1_comp ? 255 - t1 : t1;
+        t2 = a2_comp ? 255 - t2 : t2;
+        out[3] = mul255(s0[3], t2) + mul255(255 - s0[3], t1);
+        out[3] = out[3] > 255 ? 255 : out[3];
+    }
+    return write_operand(st, dst, 0, pack_u8(out)) ? USSE_OK : USSE_ERR_REGISTER;
 }
 
 static USSEStatus exec_special(USSEState *st, uint64_t w)
@@ -826,7 +934,7 @@ static USSEStatus exec_special(USSEState *st, uint64_t w)
                     st->moe_swizzle[i] = true;
                 } else {
                     st->moe_swizzle[i] = false;
-                    st->moe_inc[i] = sign_extend(value, 8);
+                    st->moe_inc[i] = sign_extend_bits(value, 8);
                 }
             }
             return USSE_OK;
@@ -901,6 +1009,9 @@ USSEStatus usse_run(USSEState *st, const USSEProgram *prog)
             break;
         case 0x10:
             status = exec_sop2(st, w);
+            break;
+        case 0x11:
+            status = exec_sop3(st, w);
             break;
         case 0x1f:
             status = exec_special(st, w);

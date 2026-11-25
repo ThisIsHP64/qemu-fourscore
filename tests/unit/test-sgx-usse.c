@@ -48,6 +48,7 @@ static void test_clip_vertex(void)
     g_assert_cmpfloat(u2f(st.o[0]), ==, 12.0f);
     g_assert_cmpfloat(u2f(st.o[1]), ==, 34.0f);
     g_assert_cmpfloat(u2f(st.o[2]), ==, 1.0f);
+    g_assert_cmpfloat(u2f(st.o[3]), ==, 1.0f);  /* c3 does not step under the repeat */
     g_assert_cmpuint(st.emits, ==, 1);
     g_assert_cmpuint(st.last_emit_target, ==, 1);
 }
@@ -126,17 +127,36 @@ static void test_fragment_blend(void)
     g_assert_cmphex(st.o[0] & 0xff, ==, 0x00 + (0x40 * 127 + 127) / 255);
 }
 
+/* sop3 pa0, pa2, pa64, pa65 then the blend: modulate the texel (pa2, u8) by the iterated colour (pa0, pa1 as c10) */
+static void test_fragment_modulate(void)
+{
+    static const uint64_t code[] = { W(0xa000a041, 0x88801506), W(0x90000000, 0x81848a1d) };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[0] = 255 | 128 << 10 | 0 << 20;  /* colour r 1.0, g 0.5, b 0 */
+    st.pa[1] = 255;                          /* alpha 1.0 */
+    st.pa[2] = 0xff808080;                   /* opaque grey texel */
+    st.o[0] = 0xff000000;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0] & 0xff000000, ==, 0xff000000);
+    g_assert_cmpuint((st.o[0] >> 0) & 0xff, ==, (255 * 128 + 127) / 255);  /* channel 0 */
+    g_assert_cmpuint((st.o[0] >> 8) & 0xff, ==, (128 * 128 + 127) / 255);  /* channel 1 */
+    g_assert_cmpuint((st.o[0] >> 16) & 0xff, ==, 0);
+}
+
 static void test_unsupported_is_reported(void)
 {
-    /* sop3 is not modelled yet: the run must fail cleanly and name the word */
-    static const uint64_t code[] = { W(0xa000a041, 0x88801506), W(0x90000000, 0x81848a1d) };
+    /* a movc word is not modelled: the run must fail cleanly and name the word */
+    static const uint64_t code[] = { W(0x00000000, 0x28851101), W(0x90000000, 0x81848a1d) };
     USSEProgram prog = prog_of(code, 2);
     USSEState st;
 
     usse_state_init(&st);
     g_assert_cmpint(usse_run(&st, &prog), ==, USSE_ERR_UNSUPPORTED);
     g_assert_cmpuint(st.fault_pc, ==, 0);
-    g_assert_cmphex(st.fault_word, ==, W(0xa000a041, 0x88801506));
+    g_assert_cmphex(st.fault_word, ==, W(0x00000000, 0x28851101));
 }
 
 static bool mem_read(void *opaque, uint32_t dva, void *buf, size_t len)
@@ -168,6 +188,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/quad-vertex", test_quad_vertex);
     g_test_add_func("/sgx/usse/fragment-copy", test_fragment_copy);
     g_test_add_func("/sgx/usse/fragment-blend", test_fragment_blend);
+    g_test_add_func("/sgx/usse/fragment-modulate", test_fragment_modulate);
     g_test_add_func("/sgx/usse/unsupported", test_unsupported_is_reported);
     g_test_add_func("/sgx/usse/program-load", test_program_load_stops_at_end);
     return g_test_run();

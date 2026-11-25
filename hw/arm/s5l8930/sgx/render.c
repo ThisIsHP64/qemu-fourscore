@@ -2,10 +2,13 @@
  * software renderer of the sgx535, see render.h
  */
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include "pbe.h"
 #include "pds-exec.h"
 #include "render.h"
 #include "usse-exec.h"
@@ -34,7 +37,7 @@ typedef struct PixelProgram {
     Texture tex;
     bool has_tex;
     bool failed;
-    uint32_t douti[4];
+    bool colour;  /* a douti iterates the vertex colour (o6 to o9) into pa0 and pa1 as c10 */
 } PixelProgram;
 
 /* a draw's pixel state shared by its primitives */
@@ -74,12 +77,16 @@ typedef struct Renderer {
     uint32_t ndraws;
     Prim *prims;
     uint32_t nprims, cap_prims;
+    uint8_t *mask;  /* the isp's visible bit per pixel, set and reset by pass type 3 objects */
 } Renderer;
+
+static pthread_mutex_t error_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void note_error(Renderer *r, const char *fmt, ...)
 {
     va_list ap;
 
+    pthread_mutex_lock(&error_lock);
     r->stats->errors++;
     va_start(ap, fmt);
     vsnprintf(r->stats->last_error, sizeof(r->stats->last_error), fmt, ap);
@@ -87,6 +94,7 @@ static void note_error(Renderer *r, const char *fmt, ...)
     if (getenv("SGX_RENDER_VERBOSE")) {
         fprintf(stderr, "sgx render: %s\n", r->stats->last_error);
     }
+    pthread_mutex_unlock(&error_lock);
 }
 
 static inline float as_float(uint32_t v)
@@ -248,7 +256,10 @@ static void resolve_pixel_program(Renderer *r, DrawState *ds)
             }
             break;
         case PDS_DOUTI:
-            memcpy(p->douti, res.ev[i].w, sizeof(p->douti));
+            /* sgx535 douti: b24 plain iteration, b22-23 components - 1; four components is the colour */
+            if ((res.ev[i].w[0] >> 24 & 1) && (res.ev[i].w[0] >> 22 & 3) == 3) {
+                p->colour = true;
+            }
             break;
         default:
             break;
@@ -451,7 +462,9 @@ static void handle_draw(Renderer *r, const uint32_t w[6])
     ds->ispc = r->ta.ispc;
     ds->pass = ds->ispa >> 25 & 7;
     clip_rect(r, ds->clip);
-    resolve_pixel_program(r, ds);
+    if (ds->pass != PASS_VIEWPORT) {
+        resolve_pixel_program(r, ds);
+    }
 
     if (fan || prim_type == 1 || prim_type == 2 || count < 3 || count > MAX_VERTICES) {
         note_error(r, "primitive type %u (fan %d) count %u is not modelled", prim_type, fan, count);
@@ -459,18 +472,18 @@ static void handle_draw(Renderer *r, const uint32_t w[6])
         ds->pix.failed = true;
         return;
     }
-    if (ds->pass == PASS_VIEWPORT || ds->pass == PASS_DEPTH_ONLY || (ds->ispa >> 21 & 1)) {
-        r->stats->skipped_draws++;  /* scissor objects and depth only passes write no colour */
+    if (ds->pass == PASS_DEPTH_ONLY || (ds->pass != PASS_VIEWPORT && (ds->ispa >> 21 & 1))) {
+        r->stats->skipped_draws++;  /* depth only passes write no colour */
         ds->pix.failed = true;
         return;
     }
-    if ((ds->ispa >> 22 & 7) != 7 || !(ds->ispa >> 20 & 1)) {
+    if (ds->pass != PASS_VIEWPORT && ((ds->ispa >> 22 & 7) != 7 || !(ds->ispa >> 20 & 1))) {
         note_error(r, "depth state ispa %08x is not modelled", ds->ispa);
         r->stats->skipped_draws++;
         ds->pix.failed = true;
         return;
     }
-    if (ds->pix.failed || !load_texture(r, ds)) {
+    if (ds->pix.failed || (ds->pass != PASS_VIEWPORT && !load_texture(r, ds))) {
         r->stats->skipped_draws++;
         ds->pix.failed = true;
         return;
@@ -529,7 +542,9 @@ out:
     free(have);
 }
 
-static void raster_prim(Renderer *r, const Prim *p)
+/* draws the part of a primitive that falls on rows row0 to row1; every pixel is independent, so bands
+ * of rows can run on separate threads and still match a sequential render */
+static void raster_prim(Renderer *r, const Prim *p, int row0, int row1, uint32_t *pixels)
 {
     DrawState *ds = &r->draws[p->draw];
     const Vertex *v0 = &p->v[0], *v1 = &p->v[1], *v2 = &p->v[2];
@@ -556,6 +571,11 @@ static void raster_prim(Renderer *r, const Prim *p)
     y0 = (int)floorf(miny) > ds->clip[1] ? (int)floorf(miny) : ds->clip[1];
     x1 = (int)ceilf(maxx) < ds->clip[2] ? (int)ceilf(maxx) : ds->clip[2];
     y1 = (int)ceilf(maxy) < ds->clip[3] ? (int)ceilf(maxy) : ds->clip[3];
+    y0 = y0 > row0 ? y0 : row0;
+    y1 = y1 < row1 ? y1 : row1;
+    if (y0 >= y1 || x0 >= x1) {
+        return;
+    }
 
     /* edge function e_i(x, y) >= 0 inside; top-left edges include their boundary */
     const Vertex *vs[3] = { v0, v1, v2 };
@@ -585,33 +605,164 @@ static void raster_prim(Renderer *r, const Prim *p)
             if (!inside) {
                 continue;
             }
+            if (ds->pass == PASS_VIEWPORT) {
+                /* ispc b25-27: 1 sets the visible bit under the object, 0 resets it */
+                r->mask[(size_t)y * r->fb->width + x] = (ds->ispc >> 25 & 7) == 1;
+                continue;
+            }
+            if (!r->mask[(size_t)y * r->fb->width + x]) {
+                continue;
+            }
             double l0 = e[0] / area, l1 = e[1] / area, l2 = e[2] / area;
             double iw = l0 / v0->w + l1 / v1->w + l2 / v2->w;
             float u = 0, v = 0;
             USSEState st;
             USSEStatus s;
             uint32_t *dst = &r->fb->pixels[(size_t)y * r->fb->width + x];
+            uint32_t texel_reg = 0;
 
             if (iw != 0.0) {
                 u = (float)((l0 * v0->var[0] / v0->w + l1 * v1->var[0] / v1->w + l2 * v2->var[0] / v2->w) / iw);
                 v = (float)((l0 * v0->var[1] / v0->w + l1 * v1->var[1] / v1->w + l2 * v2->var[1] / v2->w) / iw);
             }
             usse_state_init(&st);
+            if (ds->pix.colour) {
+                uint32_t c[4];
+
+                for (int k = 0; k < 4; k++) {
+                    double sum = l0 * v0->var[2 + k] / v0->w + l1 * v1->var[2 + k] / v1->w +
+                                 l2 * v2->var[2 + k] / v2->w;
+                    double val = iw != 0.0 ? sum / iw * 255.0 + 0.5 : 0.0;
+
+                    c[k] = val < 0.0 ? 0 : (val > 510.0 ? 510 : (uint32_t)val);
+                }
+                st.pa[0] = c[0] | c[1] << 10 | c[2] << 20;
+                st.pa[1] = c[3];
+                texel_reg = 2;
+            }
             if (ds->tex_pixels) {
-                st.pa[0] = sample(ds, u, v);
+                st.pa[texel_reg] = sample(ds, u, v);
             }
             st.o[0] = *dst;
             s = usse_run(&st, &ds->pix.code);
             if (s != USSE_OK) {
                 note_error(r, "fragment usse: %s (insn %u word %016llx)", usse_status_name(s), st.fault_pc,
                            (unsigned long long)st.fault_word);
-                ds->pix.failed = true;
-                r->stats->skipped_draws++;
+                if (!__atomic_exchange_n(&ds->pix.failed, true, __ATOMIC_RELAXED)) {
+                    __atomic_fetch_add(&r->stats->skipped_draws, 1, __ATOMIC_RELAXED);
+                }
                 return;
             }
             *dst = st.o[0];
-            r->stats->pixels++;
+            (*pixels)++;
         }
+    }
+}
+
+/* runs every segment of the primitive list on one band of rows. pass type 3 objects edit the visible
+ * bits in submission order; between them the draws run opaque, punch-through, then translucent, each
+ * in submission order */
+static void run_band(Renderer *r, int row0, int row1, uint32_t *pixels)
+{
+    static const int pass_order[] = { PASS_OPAQUE, PASS_PUNCH, PASS_TRANSLUCENT, PASS_DISCARD };
+    uint32_t seg = 0;
+
+    for (uint32_t i = 0; i <= r->nprims; i++) {
+        bool is_mask = i < r->nprims && r->draws[r->prims[i].draw].pass == PASS_VIEWPORT;
+
+        if (i < r->nprims && !is_mask) {
+            continue;
+        }
+        for (size_t k = 0; k < sizeof(pass_order) / sizeof(pass_order[0]); k++) {
+            for (uint32_t j = seg; j < i; j++) {
+                DrawState *ds = &r->draws[r->prims[j].draw];
+
+                if (ds->pass == pass_order[k] && !__atomic_load_n(&ds->pix.failed, __ATOMIC_RELAXED)) {
+                    raster_prim(r, &r->prims[j], row0, row1, pixels);
+                }
+            }
+        }
+        if (is_mask && !__atomic_load_n(&r->draws[r->prims[i].draw].pix.failed, __ATOMIC_RELAXED)) {
+            raster_prim(r, &r->prims[i], row0, row1, pixels);
+        }
+        seg = i + 1;
+    }
+}
+
+typedef struct Worker {
+    Renderer *r;
+    uint32_t *next_band;
+    uint32_t first_band, bands;
+    uint32_t pixels;
+} Worker;
+
+static void *worker_main(void *arg)
+{
+    Worker *w = arg;
+
+    for (;;) {
+        uint32_t b = __atomic_fetch_add(w->next_band, 1, __ATOMIC_RELAXED);
+
+        if (b >= w->bands) {
+            return NULL;
+        }
+        int row0 = (int)((w->first_band + b) * SGX_TILE_ROWS);
+
+        run_band(w->r, row0, row0 + (int)SGX_TILE_ROWS, &w->pixels);
+    }
+}
+
+#define MAX_THREADS 64
+
+static void run_pixel_stage(Renderer *r)
+{
+    SGXFrame *fb = r->fb;
+    uint32_t y0 = fb->height, y1 = 0, threads = r->job->threads;
+    uint32_t next = 0;
+    Worker workers[MAX_THREADS];
+    pthread_t tid[MAX_THREADS];
+    bool started[MAX_THREADS] = { false };
+
+    for (uint32_t i = 0; i < r->nprims; i++) {
+        const DrawState *ds = &r->draws[r->prims[i].draw];
+
+        if (ds->pix.failed) {
+            continue;
+        }
+        y0 = (uint32_t)ds->clip[1] < y0 ? (uint32_t)ds->clip[1] : y0;
+        y1 = (uint32_t)ds->clip[3] > y1 ? (uint32_t)ds->clip[3] : y1;
+    }
+    if (y0 >= y1) {
+        fb->dirty_y0 = fb->dirty_y1 = 0;
+        return;
+    }
+    y0 &= ~(SGX_TILE_ROWS - 1);
+    y1 = (y1 + SGX_TILE_ROWS - 1) & ~(SGX_TILE_ROWS - 1);
+    y1 = y1 > fb->height ? fb->height : y1;
+    fb->dirty_y0 = y0;
+    fb->dirty_y1 = y1;
+
+    if (threads == 0) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+
+        threads = n > 0 ? (uint32_t)n : 1;
+    }
+    threads = threads > MAX_THREADS ? MAX_THREADS : threads;
+    for (uint32_t t = 0; t < threads; t++) {
+        workers[t] = (Worker){ .r = r, .next_band = &next, .first_band = y0 / SGX_TILE_ROWS,
+                               .bands = (y1 - y0) / SGX_TILE_ROWS };
+    }
+    for (uint32_t t = 1; t < threads; t++) {
+        started[t] = pthread_create(&tid[t], NULL, worker_main, &workers[t]) == 0;
+    }
+    worker_main(&workers[0]);
+    for (uint32_t t = 1; t < threads; t++) {
+        if (started[t]) {
+            pthread_join(tid[t], NULL);
+        }
+    }
+    for (uint32_t t = 0; t < threads; t++) {
+        r->stats->pixels += workers[t].pixels;
     }
 }
 
@@ -620,7 +771,6 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
     Renderer r;
     uint32_t pos = job->vdm_start;
     bool ended = false;
-    static const int pass_order[] = { PASS_OPAQUE, PASS_PUNCH, PASS_TRANSLUCENT, PASS_DISCARD };
 
     memset(&r, 0, sizeof(r));
     memset(stats, 0, sizeof(*stats));
@@ -658,15 +808,13 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
         }
     }
     stats->prims = r.nprims;
-    for (size_t k = 0; k < sizeof(pass_order) / sizeof(pass_order[0]); k++) {
-        for (uint32_t i = 0; i < r.nprims; i++) {
-            DrawState *ds = &r.draws[r.prims[i].draw];
-
-            if (ds->pass == pass_order[k] && !ds->pix.failed) {
-                raster_prim(&r, &r.prims[i]);
-            }
-        }
+    r.mask = malloc((size_t)fb->width * fb->height);
+    if (!r.mask) {
+        return false;
     }
+    memset(r.mask, 1, (size_t)fb->width * fb->height);
+    run_pixel_stage(&r);
+    free(r.mask);
     for (uint32_t i = 0; i < r.ndraws; i++) {
         free(r.draws[i].tex_pixels);
     }

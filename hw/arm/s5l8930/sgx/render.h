@@ -13,13 +13,15 @@
 typedef struct SGXRenderJob {
     uint32_t vdm_start;                  /* device address of the vdm control stream */
     uint32_t code_base[SGX_CODE_BASES];  /* device addresses of the USE_CODE_BASE registers */
-    uint32_t pbe[4];                     /* end of tile state: word 1 holds the frame size */
+    uint32_t pbe[4];                     /* end of tile state: word 1 holds the frame size, word 3 the target */
+    uint32_t threads;                    /* worker threads for the pixel stage, 0 picks the cpu count */
 } SGXRenderJob;
 
 typedef struct SGXFrame {
     uint32_t *pixels;  /* bgra, one word per pixel, row 0 first */
     uint32_t width;
     uint32_t height;
+    uint32_t dirty_y0, dirty_y1;  /* rows the render touched, set by sgx_render_run (half open) */
 } SGXFrame;
 
 typedef struct SGXRenderStats {
