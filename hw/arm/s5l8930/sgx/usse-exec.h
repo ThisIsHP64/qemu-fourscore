@@ -14,6 +14,7 @@
 
 #define USSE_REGS 128
 #define USSE_MAX_INSNS 4096
+#define USSE_EMIT_LOG 16
 
 typedef enum USSEStatus {
     USSE_OK = 0,
@@ -38,6 +39,10 @@ typedef struct USSEState {
     bool moe_swizzle[4];     /* an smlsi installed a swizzle for the operand (not modelled) */
     uint32_t emits;          /* emit instructions executed */
     uint32_t last_emit_target;
+    /* the first two source operands of every emit.t0, which is how an end of tile program hands its
+     * state words to the pixel back end; the log stops when it is full */
+    uint32_t emit_words[USSE_EMIT_LOG];
+    uint32_t emit_word_count;
     uint32_t steps;
     uint32_t fault_pc;       /* instruction index of the last error */
     uint64_t fault_word;

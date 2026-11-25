@@ -37,6 +37,8 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/arm/s5l8930/sgx535.h"
+#include "sgx/job.h"
+#include "sgx/pbe.h"
 
 #define SGX_CLKGATESTATUS       0x004
 #define SGX_SOFT_RESET          0x080
@@ -49,6 +51,7 @@
 /* apple's microkernel scratch register; it holds this pattern once the core has gone idle */
 #define SGX_USE_IDLE            0xaa4
 #define SGX_USE_IDLE_SIGNATURE  0xaaaaaaaau
+#define SGX_USE_CODE_BASE0      0xa0c
 #define SGX_EVENT_KICKER        0xac4
 #define SGX_EVENT_KICK          0xac8
 #define SGX_BIF_DIR_LIST_BASE0  S5L8930_SGX_DIR_LIST_BASE0
@@ -98,6 +101,10 @@
 /* command slot words, see the header comment */
 #define SLOT_RELEASE_PTR        0x94
 #define SLOT_BUSY               0x19c
+
+/* the largest frame the renderer accepts (the iphone 4 panel is 640 x 960) and how many failures are logged */
+#define SGX_RENDER_MAX_DIM      2048u
+#define SGX_RENDER_LOG_LIMIT    8
 
 typedef struct SGXRingLayout {
     const char *name;
@@ -151,6 +158,24 @@ uint32_t s5l8930_sgx_read(S5L8930SGXState *s, uint32_t dva, void *buf, uint32_t 
         if (!s5l8930_sgx_translate(s, dva + done, &pa) ||
             address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
                                (uint8_t *)buf + done, chunk) != MEMTX_OK) {
+            break;
+        }
+        done += chunk;
+    }
+    return done;
+}
+
+uint32_t s5l8930_sgx_write(S5L8930SGXState *s, uint32_t dva, const void *buf, uint32_t len)
+{
+    uint32_t done = 0;
+
+    while (done < len) {
+        uint32_t chunk = MIN(len - done, SGX_PAGE_SIZE - ((dva + done) & SGX_PAGE_MASK));
+        hwaddr pa;
+
+        if (!s5l8930_sgx_translate(s, dva + done, &pa) ||
+            address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                                (const uint8_t *)buf + done, chunk) != MEMTX_OK) {
             break;
         }
         done += chunk;
@@ -226,6 +251,80 @@ static bool sgx_find_root(S5L8930SGXState *s)
     return false;
 }
 
+static bool sgx_mem_read_cb(void *opaque, uint32_t dva, void *buf, size_t len)
+{
+    return len <= UINT32_MAX && s5l8930_sgx_read(opaque, dva, buf, len) == len;
+}
+
+static bool sgx_mem_write_cb(void *opaque, uint32_t dva, const void *buf, size_t len)
+{
+    return len <= UINT32_MAX && s5l8930_sgx_write(opaque, dva, buf, len) == len;
+}
+
+static void sgx_render_failed(S5L8930SGXState *s, const char *why)
+{
+    s->render_errors++;
+    /* a broken scene repeats every frame, so only the first few are worth a log line */
+    if (s->render_errors <= SGX_RENDER_LOG_LIMIT) {
+        qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-sgx535: render %u: %s\n", s->renders, why);
+    }
+}
+
+/*
+ * draws a render packet into its target surface with the software renderer. the job completes
+ * either way: a render that cannot be drawn only costs the picture, never the guest's stamps.
+ */
+static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet)
+{
+    SGXMem mem = { .opaque = s, .read = sgx_mem_read_cb, .write = sgx_mem_write_cb };
+    uint32_t bases[SGX_CODE_BASES];
+    SGXRenderJob job;
+    SGXRenderStats stats;
+    SGXFrame fb;
+    int64_t start = g_get_monotonic_time();
+
+    if (!s->render) {
+        return;
+    }
+    for (int i = 0; i < SGX_CODE_BASES; i++) {
+        bases[i] = s->regs[SGX_USE_CODE_BASE0 / 4 + i];
+    }
+    if (!sgx_job_from_packet(&mem, packet, bases, &job)) {
+        sgx_render_failed(s, "no vdm stream or end of tile state");
+        return;
+    }
+    job.threads = s->render_threads;
+    fb.width = sgx_job_width(&job);
+    fb.height = sgx_job_height(&job);
+    if (fb.width > SGX_RENDER_MAX_DIM || fb.height > SGX_RENDER_MAX_DIM) {
+        sgx_render_failed(s, "implausible frame size");
+        return;
+    }
+    fb.pixels = g_try_new0(uint32_t, (size_t)fb.width * fb.height);
+    if (!fb.pixels) {
+        sgx_render_failed(s, "out of memory");
+        return;
+    }
+    /* the tiles start as the target's previous contents, which partial draws rely on */
+    if (!sgx_pbe_load(&mem, job.pbe[3], fb.width, fb.height, 0, fb.height, fb.pixels)) {
+        sgx_render_failed(s, "target surface is not mapped");
+    } else {
+        bool ended = sgx_render_run(&job, &mem, &fb, &stats);
+
+        s->draws += stats.draws;
+        s->draws_skipped += stats.skipped_draws;
+        if (!ended || stats.errors) {
+            sgx_render_failed(s, stats.errors ? stats.last_error : "vdm stream not walked to its end");
+        }
+        if (fb.dirty_y1 > fb.dirty_y0 &&
+            !sgx_pbe_store(&mem, job.pbe[3], fb.width, fb.height, fb.dirty_y0, fb.dirty_y1, fb.pixels)) {
+            sgx_render_failed(s, "target surface is not writable");
+        }
+    }
+    g_free(fb.pixels);
+    s->render_us += g_get_monotonic_time() - start;
+}
+
 static void sgx_apply_records(S5L8930SGXState *s, uint32_t packet, const SGXRingLayout *layout)
 {
     uint32_t count, value, addr;
@@ -294,6 +393,9 @@ static void sgx_drain_job_ring(S5L8930SGXState *s, uint32_t job, const SGXRingLa
         }
         /* captured before completion, while slots and records still hold the host's values */
         s5l8930_sgx_dump_packet(s, layout->kind, packet, size);
+        if (layout->kind == S5L8930_SGX_KIND_RENDER) {
+            sgx_render_packet(s, packet);
+        }
         sgx_release_slots(s, packet, size);
         sgx_apply_records(s, packet, layout);
         read = (read + size) % JOB_RING_SIZE;
@@ -451,6 +553,10 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->slots = 0;
     s->renders = 0;
     s->transfers = 0;
+    s->draws = 0;
+    s->draws_skipped = 0;
+    s->render_errors = 0;
+    s->render_us = 0;
 }
 
 static void sgx_reset_exit(Object *obj, ResetType type)
@@ -472,12 +578,16 @@ static void sgx_init(Object *obj)
     object_property_add_uint32_ptr(obj, "renders", &s->renders, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "transfers", &s->transfers, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "root", &s->root, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "draws", &s->draws, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "draws-skipped", &s->draws_skipped, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "render-errors", &s->render_errors, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "render-us", &s->render_us, OBJ_PROP_FLAG_READ);
 }
 
 static const VMStateDescription sgx_vmstate = {
     .name = TYPE_S5L8930_SGX,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, S5L8930SGXState, S5L8930_SGX_REGS),
         VMSTATE_UINT32(event_status, S5L8930SGXState),
@@ -489,6 +599,10 @@ static const VMStateDescription sgx_vmstate = {
         VMSTATE_UINT32(slots, S5L8930SGXState),
         VMSTATE_UINT32(renders, S5L8930SGXState),
         VMSTATE_UINT32(transfers, S5L8930SGXState),
+        VMSTATE_UINT32(draws, S5L8930SGXState),
+        VMSTATE_UINT32(draws_skipped, S5L8930SGXState),
+        VMSTATE_UINT32(render_errors, S5L8930SGXState),
+        VMSTATE_UINT64(render_us, S5L8930SGXState),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -505,6 +619,10 @@ static const Property sgx_properties[] = {
     DEFINE_PROP_UINT32("dump-chase", S5L8930SGXState, dump_chase, 0x200),
     /* every n'th render (counted from 1) also gets a snapshot of all mapped pages; 0 = never */
     DEFINE_PROP_UINT32("dump-full", S5L8930SGXState, dump_full, 0),
+    /* draws every render packet with the software renderer; off completes jobs without pixels */
+    DEFINE_PROP_BOOL("render", S5L8930SGXState, render, true),
+    /* worker threads of the pixel stage, 0 = one per host cpu */
+    DEFINE_PROP_UINT32("render-threads", S5L8930SGXState, render_threads, 0),
 };
 
 static void sgx_class_init(ObjectClass *klass, const void *data)

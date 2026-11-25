@@ -65,18 +65,16 @@ static bool cc_ok(const PDSState *st, uint32_t cc)
     return cc != 0 || st->p0;
 }
 
-bool pds_run(const SGXMem *mem, uint32_t addr, uint32_t data_words, uint32_t in0, uint32_t in1,
-             PDSResult *out)
+/* reads a program and splits it into its data segment (in st) and code words; returns the number of
+ * code words, 0 when it cannot be read */
+static uint32_t pds_load(const SGXMem *mem, uint32_t addr, uint32_t data_words, PDSState *st,
+                         uint32_t code[MAX_CODE_WORDS])
 {
     uint32_t code_off = (data_words * 4 + 15) & ~15u;
     uint8_t raw[0x200];
-    uint32_t code[MAX_CODE_WORDS];
-    PDSState st;
     size_t size;
-    uint32_t pc = 0, steps = 0;
 
-    memset(&st, 0, sizeof(st));
-    out->count = 0;
+    memset(st, 0, sizeof(*st));
     /* take as much code as is mapped after the data segment */
     for (size = code_off + PDS_CODE_BYTES; size > code_off; size -= 16) {
         if (size <= sizeof(raw) && sgx_mem_read(mem, addr, raw, size)) {
@@ -84,25 +82,89 @@ bool pds_run(const SGXMem *mem, uint32_t addr, uint32_t data_words, uint32_t in0
         }
     }
     if (size <= code_off) {
-        return false;
+        return 0;
     }
     for (uint32_t i = 0; i < data_words; i++) {
         uint32_t v;
 
         memcpy(&v, raw + 4 * i, 4);
         if (i < DS0_WORDS) {
-            st.ds0[i] = v;
+            st->ds0[i] = v;
         } else if (i - DS0_WORDS < 0x40) {
-            st.ds1[i - DS0_WORDS] = v;
+            st->ds1[i - DS0_WORDS] = v;
         }
     }
     for (uint32_t i = 0; i < (size - code_off) / 4; i++) {
         memcpy(&code[i], raw + code_off + 4 * i, 4);
     }
+    return (size - code_off) / 4;
+}
+
+/* the values a dout instruction sends, from the data segment as loaded */
+static void dout_event(const PDSState *st, uint32_t w, PDSEvent *e)
+{
+    uint32_t r1 = w >> 18 & 0x3f, r2 = w >> 13 & 0x1f, sw = w >> 5 & 0xff;
+    uint32_t slot[4] = {
+        ds0_word(st, r1 * 2), ds0_word(st, r1 * 2 + 1), st->ds1[(r2 * 2) & 0x3f],
+        st->ds1[(r2 * 2 + 1) & 0x3f],
+    };
+
+    e->dest = w & 0x1f;
+    e->x2 = w >> 28 == 2;
+    for (int i = 0; i < 4; i++) {
+        e->w[i] = slot[sw >> (6 - 2 * i) & 3];
+    }
+}
+
+bool pds_scan_douts(const SGXMem *mem, uint32_t addr, uint32_t data_words, uint32_t dest, PDSResult *out)
+{
+    uint32_t code[MAX_CODE_WORDS];
+    PDSState st;
+    uint32_t n = pds_load(mem, addr, data_words, &st, code);
+    uint32_t furthest = 0;
+
+    out->count = 0;
+    if (!n) {
+        return false;
+    }
+    /* straight line scan up to the last halt that no jump skips over, like decode_code in pds.py */
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t w = code[i], op = w >> 28;
+
+        if (op == 9) {
+            if ((w & 0xffffff) > furthest) {
+                furthest = w & 0xffffff;
+            }
+        }
+        if ((op == 0 || op == 2) && (w & 0x1f) == dest) {
+            if (out->count >= PDS_MAX_EVENTS) {
+                return false;
+            }
+            dout_event(&st, w, &out->ev[out->count++]);
+        }
+        if (w == 0xaf000000 && i >= furthest) {
+            break;
+        }
+    }
+    return true;
+}
+
+bool pds_run(const SGXMem *mem, uint32_t addr, uint32_t data_words, uint32_t in0, uint32_t in1,
+             PDSResult *out)
+{
+    uint32_t code[MAX_CODE_WORDS];
+    PDSState st;
+    uint32_t ncode = pds_load(mem, addr, data_words, &st, code);
+    uint32_t pc = 0, steps = 0;
+
+    out->count = 0;
+    if (!ncode) {
+        return false;
+    }
     st.in[0] = in0;
     st.in[1] = in1;
 
-    while (pc < (size - code_off) / 4) {
+    while (pc < ncode) {
         uint32_t w = code[pc++];
         uint32_t op = w >> 28, cc = w >> 24 & 7;
 
@@ -114,28 +176,15 @@ bool pds_run(const SGXMem *mem, uint32_t addr, uint32_t data_words, uint32_t in0
         }
         switch (op) {
         case 0:
-        case 2: {
-            uint32_t r1 = w >> 18 & 0x3f, r2 = w >> 13 & 0x1f, sw = w >> 5 & 0xff;
-            uint32_t slot[4] = {
-                ds0_word(&st, r1 * 2), ds0_word(&st, r1 * 2 + 1), st.ds1[(r2 * 2) & 0x3f],
-                st.ds1[(r2 * 2 + 1) & 0x3f],
-            };
-            PDSEvent *e;
-
+        case 2:
             if (!cc_ok(&st, cc)) {
                 break;
             }
             if (out->count >= PDS_MAX_EVENTS) {
                 return false;
             }
-            e = &out->ev[out->count++];
-            e->dest = w & 0x1f;
-            e->x2 = op == 2;
-            for (int i = 0; i < 4; i++) {
-                e->w[i] = slot[sw >> (6 - 2 * i) & 3];
-            }
+            dout_event(&st, w, &out->ev[out->count++]);
             break;
-        }
         case 4:
         case 6:
         case 0xc:

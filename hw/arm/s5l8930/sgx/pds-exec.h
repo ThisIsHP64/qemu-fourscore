@@ -34,4 +34,9 @@ typedef struct PDSResult {
 bool pds_run(const SGXMem *mem, uint32_t addr, uint32_t data_words, uint32_t in0, uint32_t in1,
              PDSResult *out);
 
+/* every dout to dest in the program's straight line code, whatever its condition, with the values the data
+ * segment holds as loaded. a pixel event pds program picks its task from inputs the host sets, so the
+ * tasks it can start are found statically. false when the program cannot be read */
+bool pds_scan_douts(const SGXMem *mem, uint32_t addr, uint32_t data_words, uint32_t dest, PDSResult *out);
+
 #endif

@@ -2937,6 +2937,159 @@ static void test_sgx_jobs_complete(void)
     qtest_quit(qts);
 }
 
+/*
+ * software renderer wiring: a render packet whose pixel event, end of tile program (render 99 of the
+ * lock screen capture) and code base lead to a 640 x 960 surface at 0xe0000000, with an empty vdm
+ * stream. nothing is drawn, so the surface must come back as it was, and the job must still complete.
+ */
+#define SGX_R_CMD           (SGX_DEV + 0xe000)
+#define SGX_R_PDS           (SGX_DEV + 0xf000)
+#define SGX_R_VDM           (SGX_DEV + 0x30000)
+#define SGX_R_CODE          (SGX_DEV + 0x38000)
+#define SGX_USE_CODE_BASE2  0xa14
+#define SGX_R_TARGET        0xe0000000u
+#define SGX_R_TARGET_PHYS   0x48100000ULL
+#define SGX_R_BANDS         60
+#define SGX_R_BAND_PAGES    10
+#define SGX_R_STRIDE        0x10000u
+
+static const uint32_t sgx_r_pds[] = {
+    0x00004e02, 0x00000000, 0x00004f02, 0x08000000, 0x0007f800, 0x10000000, 0x07f80000, 0x08000000,
+    0x00000000, 0x18000000, 0x00005602, 0x20000000, 0x00000008, 0x00000002, 0x00000004, 0x00000000,
+    0xcf821070, 0x8700c100, 0x90000005, 0x07000305, 0xaf000000, 0xcf821470, 0x8700c100, 0x90000013,
+    0xf7800b70, 0xcf08c070, 0xc70ac030, 0xf7800b70, 0xcf0cc070, 0xc760c030, 0xf7811970, 0xcf0ec070,
+    0xc760c030, 0x07603605, 0xaf000000, 0xcf821870, 0x8700c100, 0x90000017, 0x07040385, 0xaf000000,
+};
+static const uint32_t sgx_r_task_a[] = { 0x00000000, 0xf8348000 };
+static const uint32_t sgx_r_task_eot[] = {
+    0x00000000, 0xfca00000, 0x003bf27f, 0xfca00010, 0x005f8000, 0xfca000f0,
+    0x00600000, 0xfca38000, 0x04200080, 0xfb200000, 0x01208180, 0xfb240000,
+};
+static const uint32_t sgx_r_task_b[] = { 0x00000000, 0xfca00000, 0x81200000, 0xfb260000 };
+
+static void sgx_mem_write_words(QTestState *qts, uint32_t dva, const uint32_t *words, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        sgx_mem_write(qts, dva + i * 4, words[i]);
+    }
+}
+
+/* physical address of a byte of the tiled target surface, bands 0x10000 apart in device space */
+static uint64_t sgx_r_target_pa(uint32_t dva)
+{
+    uint32_t off = dva - SGX_R_TARGET;
+
+    return SGX_R_TARGET_PHYS + (uint64_t)(off / SGX_R_STRIDE) * SGX_R_BAND_PAGES * 0x1000 +
+           off % SGX_R_STRIDE;
+}
+
+/* maps the target surface (ten of every sixteen pages of each band) behind its own page table */
+static void sgx_r_map_target(QTestState *qts)
+{
+    uint32_t pt = SGX_PT + 0x1000;
+
+    qtest_writel(qts, SGX_PD + (SGX_R_TARGET >> 22) * 4, pt | 1);
+    for (unsigned band = 0; band < SGX_R_BANDS; band++) {
+        for (unsigned page = 0; page < SGX_R_BAND_PAGES; page++) {
+            uint32_t dva = SGX_R_TARGET + band * SGX_R_STRIDE + page * 0x1000;
+
+            qtest_writel(qts, pt + ((dva >> 12) & 0x3ff) * 4,
+                         (uint32_t)(SGX_R_TARGET_PHYS + (band * SGX_R_BAND_PAGES + page) * 0x1000) | 1);
+        }
+    }
+}
+
+/* one render packet in the ring at offset 0, stamp record included */
+static void sgx_r_queue_render(QTestState *qts, uint32_t vdm)
+{
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x000, 0x2c0);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x04c, SGX_R_CMD);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x090, 1);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x094, 3);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x098, SGX_STAMP);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x25c, vdm);
+    sgx_mem_write(qts, SGX_R_CMD + 0x54, SGX_R_PDS);
+    sgx_mem_write(qts, SGX_R_CMD + 0x58, 4);
+    sgx_mem_write(qts, SGX_R_VDM, 0xc0000000);
+    sgx_mem_write_words(qts, SGX_R_PDS, sgx_r_pds, ARRAY_SIZE(sgx_r_pds));
+    sgx_mem_write_words(qts, SGX_R_CODE + 0x4e0, sgx_r_task_a, ARRAY_SIZE(sgx_r_task_a));
+    sgx_mem_write_words(qts, SGX_R_CODE + 0x560, sgx_r_task_eot, ARRAY_SIZE(sgx_r_task_eot));
+    sgx_mem_write_words(qts, SGX_R_CODE + 0x4f0, sgx_r_task_b, ARRAY_SIZE(sgx_r_task_b));
+    qtest_writel(qts, SGX_BASE + SGX_USE_CODE_BASE2, SGX_R_CODE >> 7);
+    sgx_mem_write(qts, SGX_RENDER_INDEX, 0x2c0);
+    sgx_queue(qts, 0xf0, SGX_RENDER_JOB);
+    sgx_kick(qts);
+}
+
+static void test_sgx_render_empty_scene(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t pixel_dva = SGX_R_TARGET + 3 * 256 + 5 * 4;
+
+    sgx_setup(qts);
+    sgx_r_map_target(qts);
+    sgx_kick(qts);
+    qtest_writel(qts, sgx_r_target_pa(pixel_dva), 0x11223344);
+
+    sgx_r_queue_render(qts, SGX_R_VDM);
+    g_assert_cmpuint(sgx_counter(qts, "renders"), ==, 1);
+    g_assert_cmpuint(sgx_counter(qts, "draws"), ==, 0);
+    g_assert_cmpuint(sgx_counter(qts, "render-errors"), ==, 0);
+    /* nothing was drawn, so no row is written back and the surface keeps what the guest left */
+    g_assert_cmphex(qtest_readl(qts, sgx_r_target_pa(pixel_dva)), ==, 0x11223344);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 4);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_RENDER_INDEX + 4), ==, 0x2c0);
+    qtest_quit(qts);
+}
+
+static void test_sgx_render_unmapped_target(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    sgx_setup(qts);
+    sgx_kick(qts);
+
+    /* the surface has no page table: the render is counted as failed and the job still completes */
+    sgx_r_queue_render(qts, SGX_R_VDM);
+    g_assert_cmpuint(sgx_counter(qts, "render-errors"), ==, 1);
+    g_assert_cmpuint(sgx_counter(qts, "draws"), ==, 0);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 4);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_RENDER_INDEX + 4), ==, 0x2c0);
+    qtest_quit(qts);
+}
+
+static void test_sgx_render_unreachable_programs(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    sgx_setup(qts);
+    sgx_kick(qts);
+
+    /* the guest's test packets of other tests point nowhere: a packet without a vdm stream fails cleanly */
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x000, 0x2c0);
+    sgx_mem_write(qts, SGX_RENDER_INDEX, 0x2c0);
+    sgx_queue(qts, 0xf0, SGX_RENDER_JOB);
+    sgx_kick(qts);
+    g_assert_cmpuint(sgx_counter(qts, "render-errors"), ==, 1);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_RENDER_INDEX + 4), ==, 0x2c0);
+    qtest_quit(qts);
+}
+
+static void test_sgx_render_off(void)
+{
+    QTestState *qts = qtest_initf(N90_ARGS " -global s5l8930-sgx535.render=off");
+
+    sgx_setup(qts);
+    sgx_r_map_target(qts);
+    sgx_kick(qts);
+    sgx_r_queue_render(qts, SGX_R_VDM);
+    g_assert_cmpuint(sgx_counter(qts, "renders"), ==, 1);
+    g_assert_cmpuint(sgx_counter(qts, "render-errors"), ==, 0);
+    g_assert_cmpuint(sgx_counter(qts, "render-us"), ==, 0);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 4);
+    qtest_quit(qts);
+}
+
 static void test_sgx_power_down(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -3384,6 +3537,10 @@ int main(int argc, char **argv)
                    test_spi_duplex_longer_than_fifo);
     qtest_add_func("/fourscore-n90/sgx/power-up", test_sgx_power_up);
     qtest_add_func("/fourscore-n90/sgx/jobs-complete", test_sgx_jobs_complete);
+    qtest_add_func("/fourscore-n90/sgx/render-empty-scene", test_sgx_render_empty_scene);
+    qtest_add_func("/fourscore-n90/sgx/render-unmapped-target", test_sgx_render_unmapped_target);
+    qtest_add_func("/fourscore-n90/sgx/render-unreachable-programs", test_sgx_render_unreachable_programs);
+    qtest_add_func("/fourscore-n90/sgx/render-off", test_sgx_render_off);
     qtest_add_func("/fourscore-n90/sgx/power-down", test_sgx_power_down);
     qtest_add_func("/fourscore-n90/sgx/dump", test_sgx_dump);
     qtest_add_func("/fourscore-n90/sgx/dump-code", test_sgx_dump_code);

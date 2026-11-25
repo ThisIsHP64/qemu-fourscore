@@ -16,6 +16,8 @@
 #define VDM_END 0xc0000000u
 #define VDM_MAX_WORDS 0x4000
 #define VDM_DATA_WORDS 12
+/* the destination register of a doutd control word; bits 21 to 24 are flags (a 16 dword constants block sets all four) */
+#define DOUTD_REG_MASK 0x1fffu
 #define MAX_VARYINGS 16
 #define MAX_VERTICES 65536
 #define TILE 16
@@ -82,6 +84,7 @@ typedef struct Renderer {
 
 static pthread_mutex_t error_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static void note_error(Renderer *r, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void note_error(Renderer *r, const char *fmt, ...)
 {
     va_list ap;
@@ -183,7 +186,7 @@ static void handle_state_entry(Renderer *r, uint32_t word)
 {
     PDSResult res;
     USSEProgram task;
-    uint32_t dma_addr = 0, dma_ctrl = 0, task_w0 = 0;
+    uint32_t task_w0 = 0;
     bool have_dma = false, have_task = false;
 
     if (!pds_run(r->mem, (word & 0x0fffffffu) << 4, VDM_DATA_WORDS, 0, 0, &res)) {
@@ -191,9 +194,7 @@ static void handle_state_entry(Renderer *r, uint32_t word)
         return;
     }
     for (uint32_t i = 0; i < res.count; i++) {
-        if (res.ev[i].dest == PDS_DOUTD && !have_dma) {
-            dma_addr = res.ev[i].w[0];
-            dma_ctrl = res.ev[i].w[1];
+        if (res.ev[i].dest == PDS_DOUTD) {
             have_dma = true;
         } else if (res.ev[i].dest == PDS_DOUTU) {
             task_w0 = res.ev[i].w[0];
@@ -203,15 +204,25 @@ static void handle_state_entry(Renderer *r, uint32_t word)
     if (!have_dma || !have_task || !load_code(r, task_w0, &task)) {
         return;
     }
-    if (program_emits_to_ta(&task)) {
-        if (!read_ta_state(r, dma_addr)) {
-            note_error(r, "ta state block at %#x unreadable", dma_addr);
-        }
-    } else {
-        uint32_t n = (dma_ctrl & 0xff) + 1, reg = dma_ctrl >> 8 & 0x3fff;
+    for (uint32_t i = 0; i < res.count; i++) {
+        uint32_t dma_addr = res.ev[i].w[0], dma_ctrl = res.ev[i].w[1];
 
-        if (reg + n <= USSE_REGS) {
-            sgx_mem_read(r->mem, dma_addr, &r->sa[reg], n * 4);
+        if (res.ev[i].dest != PDS_DOUTD) {
+            continue;
+        }
+        if (program_emits_to_ta(&task)) {
+            /* a ta state entry carries one block */
+            if (!read_ta_state(r, dma_addr)) {
+                note_error(r, "ta state block at %#x unreadable", dma_addr);
+            }
+            break;
+        } else {
+            /* constants entries may carry several blocks, each into the sa register its control word names */
+            uint32_t n = (dma_ctrl & 0xff) + 1, reg = dma_ctrl >> 8 & DOUTD_REG_MASK;
+
+            if (reg + n <= USSE_REGS) {
+                sgx_mem_read(r->mem, dma_addr, &r->sa[reg], n * 4);
+            }
         }
     }
 }
@@ -349,7 +360,7 @@ static bool run_vertex(Renderer *r, uint32_t vpds, uint32_t index, uint32_t outp
         const PDSEvent *e = &res.ev[i];
 
         if (e->dest == PDS_DOUTD) {
-            uint32_t n = (e->w[1] & 0xff) + 1, reg = e->w[1] >> 8 & 0x3fff;
+            uint32_t n = (e->w[1] & 0xff) + 1, reg = e->w[1] >> 8 & DOUTD_REG_MASK;
             uint32_t addr = e->w[0] + (e->x2 ? e->w[2] : 0);
 
             if (reg + n > USSE_REGS || !sgx_mem_read(r->mem, addr, &st.pa[reg], n * 4)) {
@@ -628,10 +639,13 @@ static void raster_prim(Renderer *r, const Prim *p, int row0, int row1, uint32_t
             usse_state_init(&st);
             if (ds->pix.colour) {
                 uint32_t c[4];
+                /* the iterated varyings are packed in order: texture coordinates, when the program samples a
+                 * texture, then the colour */
+                int base = ds->pix.has_tex ? 2 : 0;
 
                 for (int k = 0; k < 4; k++) {
-                    double sum = l0 * v0->var[2 + k] / v0->w + l1 * v1->var[2 + k] / v1->w +
-                                 l2 * v2->var[2 + k] / v2->w;
+                    double sum = l0 * v0->var[base + k] / v0->w + l1 * v1->var[base + k] / v1->w +
+                                 l2 * v2->var[base + k] / v2->w;
                     double val = iw != 0.0 ? sum / iw * 255.0 + 0.5 : 0.0;
 
                     c[k] = val < 0.0 ? 0 : (val > 510.0 ? 510 : (uint32_t)val);

@@ -28,4 +28,9 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: files(
   'iop.c',
   'sgx535.c',
   'sgx535-dump.c',
+  'sgx/job.c',
+  'sgx/pbe.c',
+  'sgx/pds-exec.c',
+  'sgx/render.c',
+  'sgx/usse-exec.c',
 ))

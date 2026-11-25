@@ -39,6 +39,13 @@ struct S5L8930SGXState {
     uint32_t slots;
     uint32_t renders;
     uint32_t transfers;
+    /* software renderer (sgx/render.c): draws made, draws it could not make, renders that went wrong */
+    uint32_t draws;
+    uint32_t draws_skipped;
+    uint32_t render_errors;
+    uint64_t render_us;
+    bool render;
+    uint32_t render_threads;
     /* packet capture (sgx535-dump.c), off unless the dump property names a file */
     char *dump_path;
     uint32_t dump_depth;
@@ -65,6 +72,9 @@ bool s5l8930_sgx_translate(S5L8930SGXState *s, uint32_t dva, hwaddr *pa);
 
 /* copies len bytes at a device address; returns how many were read before an unmapped page */
 uint32_t s5l8930_sgx_read(S5L8930SGXState *s, uint32_t dva, void *buf, uint32_t len);
+
+/* copies len bytes to a device address; returns how many were written before an unmapped page */
+uint32_t s5l8930_sgx_write(S5L8930SGXState *s, uint32_t dva, const void *buf, uint32_t len);
 
 /* appends a drained packet and the memory it points at to the dump file, if one is set */
 void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet, uint32_t size);

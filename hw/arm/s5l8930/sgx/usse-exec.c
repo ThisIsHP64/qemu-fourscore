@@ -953,6 +953,16 @@ static USSEStatus exec_special(USSEState *st, uint64_t w)
         case 3:  /* emit: the caller reads the outputs after the run */
             st->emits++;
             st->last_emit_target = HI(w, 14, 15);
+            if (st->last_emit_target == 0 && st->emit_word_count + 2 <= USSE_EMIT_LOG) {
+                uint32_t v0, v1;
+
+                if (!read_operand(st, decode_src0(w, 19), 0, &v0) ||
+                    !read_operand(st, decode_src(w, 1, true), 0, &v1)) {
+                    return USSE_ERR_REGISTER;
+                }
+                st->emit_words[st->emit_word_count++] = v0;
+                st->emit_words[st->emit_word_count++] = v1;
+            }
             return USSE_OK;
         case 4: {  /* limm */
             Operand dst = decode_dst(w, true);

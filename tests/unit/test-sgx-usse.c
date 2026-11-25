@@ -181,6 +181,26 @@ static void test_program_load_stops_at_end(void)
     g_assert_cmpint(usse_program_load(&prog, &mem, 0x2000), ==, USSE_ERR_FETCH);
 }
 
+/* end of tile program 0x94000560 (render 99): limm loads, then emit.t0 sends the pixel back end state words */
+static void test_end_of_tile_emit_log(void)
+{
+    static const uint64_t code[] = {
+        W(0x00000000, 0xfca00000), W(0x003bf27f, 0xfca00010), W(0x005f8000, 0xfca000f0),
+        W(0x00600000, 0xfca38000), W(0x04200080, 0xfb200000), W(0x01208180, 0xfb240000),
+    };
+    USSEProgram prog = prog_of(code, 6);
+    USSEState st;
+
+    usse_state_init(&st);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmpuint(st.emits, ==, 2);
+    g_assert_cmpuint(st.emit_word_count, ==, 4);
+    g_assert_cmphex(st.emit_words[0], ==, 0x00000000);
+    g_assert_cmphex(st.emit_words[1], ==, 0x003bf27f);
+    g_assert_cmphex(st.emit_words[2], ==, 0x01ff8000);
+    g_assert_cmphex(st.emit_words[3], ==, 0xe0000000);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -191,5 +211,6 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/fragment-modulate", test_fragment_modulate);
     g_test_add_func("/sgx/usse/unsupported", test_unsupported_is_reported);
     g_test_add_func("/sgx/usse/program-load", test_program_load_stops_at_end);
+    g_test_add_func("/sgx/usse/end-of-tile-emit-log", test_end_of_tile_emit_log);
     return g_test_run();
 }
