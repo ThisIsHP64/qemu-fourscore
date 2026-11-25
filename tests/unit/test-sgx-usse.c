@@ -520,6 +520,22 @@ static void test_program_load_stops_at_end(void)
     g_assert_cmpint(usse_program_load(&prog, &mem, 0x2000, 0x2000), ==, USSE_ERR_FETCH);
 }
 
+/* pck ends on h18 in the mask form (the es2 uniform loader, glprobe render 1) but not in the rcnt form (the
+ * ca vertex task's colour expansion, whose position code follows) */
+static void test_pck_end_needs_mask_form(void)
+{
+    static const uint64_t loader[] = { W(0xa0a60285, 0x40801a1a), W(0xa0a48306, 0x40841a26) };
+    static const uint64_t expand[] = { W(0xa2840a00, 0x40a401be), W(0xa0200000, 0xfb275000) };
+    SGXMem mem = { .opaque = (void *)loader, .read = mem_read };
+    USSEProgram prog;
+
+    g_assert_false(usse_insn_is_end(loader[0]));
+    g_assert_true(usse_insn_is_end(loader[1]));
+    g_assert_false(usse_insn_is_end(expand[0]));
+    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000), ==, USSE_OK);
+    g_assert_cmpuint(prog.count, ==, 2);
+}
+
 /* end of tile program 0x94000560 (render 99): limm loads, then emit.t0 sends the pixel back end state words */
 static void test_end_of_tile_emit_log(void)
 {
@@ -569,5 +585,6 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/unsupported", test_unsupported_is_reported);
     g_test_add_func("/sgx/usse/program-load", test_program_load_stops_at_end);
     g_test_add_func("/sgx/usse/end-of-tile-emit-log", test_end_of_tile_emit_log);
+    g_test_add_func("/sgx/usse/pck-end", test_pck_end_needs_mask_form);
     return g_test_run();
 }

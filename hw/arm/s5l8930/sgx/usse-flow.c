@@ -22,9 +22,10 @@ bool usse_insn_is_end(uint64_t w)
     case 0x1e:
         return false;
     case 0x08:
-        /* the 535's vertex task `pck x4` sets h18 on its last pck and runs on into the colour shader after
-         * it (session 41), so pck's h18 is not an end here */
-        return false;
+        /* h18 ends a pck only in the mask form. the 535's ca vertex tasks expand a u8 colour with four pcks in
+         * the repeat form (h21 rcnt) whose last sets h18, and the position code after them must still run; the
+         * es2 compiler's uniform loader ends on a mask form pck with h18 and nothing but zeros after it */
+        return H1(w, 18) && !H1(w, 21);
     case 0x1f: {
         uint32_t group = HI(w, 20, 22);
 

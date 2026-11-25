@@ -72,6 +72,7 @@ static bool run_secondary(Renderer *r, PixelProgram *p)
     uint32_t addr = SGX_PIXEL_PDS_BASE + ((word & 0x03ffffffu) << 4), rows = word >> 26;
     PDSResult res;
     USSEState st;
+    uint32_t sa_loaded[USSE_REGS];
 
     if (!word) {
         return true;
@@ -95,6 +96,10 @@ static bool run_secondary(Renderer *r, PixelProgram *p)
             }
         }
     }
+    /* a secondary task's primary attribute bank is the secondary attribute store it fills: the es2 uniform
+     * loader converts sa words in place through pa operands (pck.u8.f16 pa5, pa5, ...) */
+    memcpy(st.pa, st.sa, sizeof(st.pa));
+    memcpy(sa_loaded, st.sa, sizeof(sa_loaded));
     for (uint32_t i = 0; i < res.count; i++) {
         const USSEProgram *code;
         USSEStatus s;
@@ -114,7 +119,10 @@ static bool run_secondary(Renderer *r, PixelProgram *p)
             return false;
         }
     }
-    memcpy(p->sa, st.sa, sizeof(p->sa));
+    /* both names reach one store, so a word written through either bank is the result */
+    for (uint32_t i = 0; i < USSE_REGS; i++) {
+        p->sa[i] = st.pa[i] != st.sa[i] && st.sa[i] == sa_loaded[i] ? st.pa[i] : st.sa[i];
+    }
     p->has_sa = true;
     return true;
 }
