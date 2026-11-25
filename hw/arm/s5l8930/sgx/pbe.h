@@ -1,7 +1,17 @@
 /*
- * pixel back end of the sgx535: moves a frame between the renderer's linear bgra buffer and the
- * tiled surface layout the display pipe scans out (displaypipe.c): 4 kb tiles of 16 rows of
- * 256 bytes, laid side by side along a 16 row band, bands one below the other
+ * pixel back end of the sgx535: moves a frame between the renderer's linear buffer of 32 bit words and the
+ * target surface the end of tile program names
+ *
+ * the four pbe words, from the guest driver's _SetupPBESidebandWords (IMGSGX535GLDriver 0x36251ccc):
+ *   word 0: clip x0 b0-11, clip y0 b12-23; twiddled targets add log2(height / 16) in b24-27 and
+ *           log2(width / 16) in b28-31
+ *   word 1: clip x1 b0-11, clip y1 b12-23 (inclusive, so the frame is x1 + 1 by y1 + 1)
+ *   word 2: b15 always, b16-25 half the pitch in pixels minus one, b26 linear, b27 twiddled (neither is the
+ *           tiled layout of the swap chain), b28-31 the pixel format (_TexFormat* record + 0x40)
+ *   word 3: the target address, b0-1 a rotation of the store
+ *
+ * the tiled layout (displaypipe.c reads it): 4 kb tiles of 16 rows of 256 bytes, side by side along a
+ * 16 row band, bands pitch * bytes per pixel * 16 apart
  */
 #ifndef HW_ARM_S5L8930_SGX_PBE_H
 #define HW_ARM_S5L8930_SGX_PBE_H
@@ -12,14 +22,36 @@
 #define SGX_TILE_ROWS 16u
 #define SGX_TILE_BYTES (SGX_TILE_ROW_BYTES * SGX_TILE_ROWS)
 
-/* bytes of one 16 row band of a surface width pixels wide in physical memory (what the display pipe reads) */
+/* word 2 b28-31, one per renderable _TexFormat* record */
+enum {
+    SGX_PBE_BGRA8888 = 0x0,   /* ARGB8888, the frame's own word */
+    SGX_PBE_RGBA8888 = 0x1,   /* ABGR8888 and RGB888: r and b swap places in memory */
+    SGX_PBE_RGB565 = 0x3,
+    SGX_PBE_ARGB1555 = 0x4,
+    SGX_PBE_ARGB4444 = 0x5,
+    SGX_PBE_RAW32 = 0xb,      /* float and half float chunks: the fragment's dword is stored as it is */
+};
+
+enum { SGX_PBE_TILED = 0, SGX_PBE_LINEAR = 1, SGX_PBE_TWIDDLED = 2 };
+
+typedef struct SGXPbeTarget {
+    uint32_t addr;
+    uint32_t x0, y0, x1, y1;  /* clip rectangle, inclusive */
+    uint32_t format;
+    uint32_t layout;
+    uint32_t pitch;           /* row length in pixels of tiled and linear targets */
+    uint32_t tw_width, tw_height;  /* the power of two size of a twiddled target */
+    uint32_t bpp;
+} SGXPbeTarget;
+
+/* bytes of one 16 row band of a 4 byte surface width pixels wide in physical memory (what the display reads) */
 static inline uint32_t sgx_pbe_band_bytes(uint32_t width)
 {
     return (width * 4 + SGX_TILE_ROW_BYTES - 1) / SGX_TILE_ROW_BYTES * SGX_TILE_BYTES;
 }
 
-/* distance between bands in the sgx address space, which pads each band to a power of two: a 640 pixel
- * surface uses 10 of the 16 pages of every 64 kb, so the three swap buffers sit 0x3c0000 apart */
+/* the swap chain's band stride: its pitch is the width rounded up to a power of two, so a 640 pixel surface
+ * uses 10 of the 16 pages of every 64 kb and the three swap buffers sit 0x3c0000 apart */
 static inline uint32_t sgx_pbe_band_stride(uint32_t width)
 {
     uint32_t n = sgx_pbe_band_bytes(width), p = SGX_TILE_BYTES;
@@ -30,33 +62,25 @@ static inline uint32_t sgx_pbe_band_stride(uint32_t width)
     return p;
 }
 
-/* loads rows y0 to y1 (half open) of the surface at target into pixels (a width x height frame) */
-bool sgx_pbe_load(const SGXMem *mem, uint32_t target, uint32_t width, uint32_t height,
-                  uint32_t y0, uint32_t y1, uint32_t *pixels);
-
-/* stores rows y0 to y1 (half open) of the frame to the surface at target */
-bool sgx_pbe_store(const SGXMem *mem, uint32_t target, uint32_t width, uint32_t height,
-                   uint32_t y0, uint32_t y1, const uint32_t *pixels);
-
-/*
- * word 2 of the end of tile program: bits 16 to 25 hold half the pitch in pixels minus one, bit 26 marks
- * a linear surface. The cpu allocated the offscreen surface of the language list as 640 x 960 x 4 bytes
- * (word 2 0x153f8000) right in front of other buffers, so storing it with the tiled band stride
- * of the swap buffers (word 2 0x01ff8000) wrote over the texture behind it.
- */
 static inline bool sgx_pbe_is_linear(uint32_t word2)
 {
     return word2 & 0x04000000u;
 }
 
-/*
- * bit 28 stores rgba bytes instead of bgra. every offscreen target of the captures sets it (0x153f8000) and
- * the swap chain does not (0x01ff8000), and every format 0x0d (rgba) texture the guest samples is one of
- * those targets: the texture unit swaps 0x0d back, so a surface rendered and then sampled keeps its colours
- */
+static inline bool sgx_pbe_is_twiddled(uint32_t word2)
+{
+    return word2 & 0x08000000u;
+}
+
+static inline uint32_t sgx_pbe_format(uint32_t word2)
+{
+    return word2 >> 28;
+}
+
+/* format 1 is the only one with b28 alone: every offscreen target of the captures (0x153f8000) */
 static inline bool sgx_pbe_swaps_rb(uint32_t word2)
 {
-    return word2 & 0x10000000u;
+    return sgx_pbe_format(word2) == SGX_PBE_RGBA8888;
 }
 
 static inline uint32_t sgx_pbe_pitch(uint32_t word2)
@@ -64,10 +88,34 @@ static inline uint32_t sgx_pbe_pitch(uint32_t word2)
     return ((word2 >> 16 & 0x3ffu) + 1) * 2;
 }
 
-/* load or store in whichever layout word 2 names */
-bool sgx_pbe_surface_load(const SGXMem *mem, uint32_t word2, uint32_t target, uint32_t width,
-                          uint32_t height, uint32_t y0, uint32_t y1, uint32_t *pixels);
-bool sgx_pbe_surface_store(const SGXMem *mem, uint32_t word2, uint32_t target, uint32_t width,
-                           uint32_t height, uint32_t y0, uint32_t y1, const uint32_t *pixels);
+/* bytes per pixel of a pbe format, 0 for a format the driver never packs */
+uint32_t sgx_pbe_format_bytes(uint32_t format);
+
+/* decodes the four words; NULL on success, otherwise why the target cannot be stored */
+const char *sgx_pbe_decode(const uint32_t words[4], SGXPbeTarget *t);
+
+/* converts one stored pixel to the frame's bgra word and back */
+uint32_t sgx_pbe_unpack(uint32_t format, uint32_t v);
+uint32_t sgx_pbe_pack(uint32_t format, uint32_t bgra);
+
+/* loads rows y0 to y1 (half open) of a width x height frame from the target; pixels outside the clip
+ * rectangle are left alone */
+bool sgx_pbe_target_load(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t height,
+                         uint32_t y0, uint32_t y1, uint32_t *pixels);
+/* stores rows y0 to y1 of the frame inside the clip rectangle */
+bool sgx_pbe_target_store(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t height,
+                          uint32_t y0, uint32_t y1, const uint32_t *pixels);
+
+/* the swap chain's layout: tiled bgra at the power of two band stride */
+bool sgx_pbe_load(const SGXMem *mem, uint32_t target, uint32_t width, uint32_t height,
+                  uint32_t y0, uint32_t y1, uint32_t *pixels);
+bool sgx_pbe_store(const SGXMem *mem, uint32_t target, uint32_t width, uint32_t height,
+                   uint32_t y0, uint32_t y1, const uint32_t *pixels);
+
+/* decode and transfer in one step; why (may be NULL) receives the reason of a failure */
+bool sgx_pbe_surface_load(const SGXMem *mem, const uint32_t words[4], uint32_t width, uint32_t height,
+                          uint32_t y0, uint32_t y1, uint32_t *pixels, const char **why);
+bool sgx_pbe_surface_store(const SGXMem *mem, const uint32_t words[4], uint32_t width, uint32_t height,
+                           uint32_t y0, uint32_t y1, const uint32_t *pixels, const char **why);
 
 #endif

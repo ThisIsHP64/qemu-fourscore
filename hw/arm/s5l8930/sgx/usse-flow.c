@@ -91,6 +91,14 @@ static bool visit_add(Visit *v, uint32_t addr, uint64_t word, bool *was_new)
  * point of a call), later phases (phas.i) and the straight line code up to each end. the program is the
  * window between the lowest and highest reachable instruction, unreachable slots hold zero
  */
+/* derivatives (hw 04) and smp (hw 1c) read the other lanes of the quad */
+static bool quad_aware(uint64_t w)
+{
+    uint32_t op = HI(w, 27, 31);
+
+    return op == 0x04 || op == 0x1c;
+}
+
 USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code_base, uint32_t entry_va)
 {
     Visit *v = calloc(1, sizeof(*v));
@@ -170,9 +178,11 @@ USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code
     prog->entry = (entry_va - lo) / 8;
     prog->count = (hi - lo) / 8 + 1;
     memset(prog->insn, 0, prog->count * sizeof(prog->insn[0]));
+    prog->quad_ops = false;
     for (uint32_t i = 0; i < VISIT_SLOTS; i++) {
         if (v->used[i]) {
             prog->insn[(v->addr[i] - lo) / 8] = v->word[i];
+            prog->quad_ops |= quad_aware(v->word[i]);
         }
     }
 out:
@@ -739,13 +749,6 @@ static USSEStatus exec_one(USSEState *st, const USSEProgram *prog, uint64_t w, u
     default:
         return USSE_ERR_UNSUPPORTED;  /* hw 16 and 17: no compiler for this family emits them */
     }
-}
-
-static bool quad_aware(uint64_t w)
-{
-    uint32_t op = HI(w, 27, 31);
-
-    return op == 0x04 || op == 0x1c;
 }
 
 /* moves an instance on after its instruction: to the branch target, the next phase at an end, or done */

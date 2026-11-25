@@ -281,6 +281,7 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet)
     SGXRenderJob job;
     SGXRenderStats stats;
     SGXFrame fb;
+    const char *why;
     int64_t start = g_get_monotonic_time();
 
     if (!s->render) {
@@ -306,8 +307,8 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet)
         return;
     }
     /* the tiles start as the target's previous contents, which partial draws rely on */
-    if (!sgx_pbe_surface_load(&mem, job.pbe[2], job.pbe[3], fb.width, fb.height, 0, fb.height, fb.pixels)) {
-        sgx_render_failed(s, "target surface is not mapped");
+    if (!sgx_pbe_surface_load(&mem, job.pbe, fb.width, fb.height, 0, fb.height, fb.pixels, &why)) {
+        sgx_render_failed(s, why);
     } else {
         bool ended = sgx_render_run(&job, &mem, &fb, &stats);
 
@@ -317,8 +318,8 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet)
             sgx_render_failed(s, stats.errors ? stats.last_error : "vdm stream not walked to its end");
         }
         if (fb.dirty_y1 > fb.dirty_y0 &&
-            !sgx_pbe_surface_store(&mem, job.pbe[2], job.pbe[3], fb.width, fb.height, fb.dirty_y0, fb.dirty_y1, fb.pixels)) {
-            sgx_render_failed(s, "target surface is not writable");
+            !sgx_pbe_surface_store(&mem, job.pbe, fb.width, fb.height, fb.dirty_y0, fb.dirty_y1, fb.pixels, &why)) {
+            sgx_render_failed(s, why);
         }
     }
     g_free(fb.pixels);

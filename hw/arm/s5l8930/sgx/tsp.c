@@ -331,7 +331,7 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double
 
         if (!e->sample) {
             for (uint32_t l = 0; l < USSE_QUAD; l++) {
-                if (!iterate(ds, e, v, flat, bary[l], lanes[l], &reg[l])) {
+                if (lanes[l] && !iterate(ds, e, v, flat, bary[l], lanes[l], &reg[l])) {
                     note_error(r, "pixel inputs overflow the primary attributes");
                     return false;
                 }
@@ -360,6 +360,9 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double
             }
         }
         for (uint32_t l = 0; l < USSE_QUAD; l++) {
+            if (!lanes[l]) {
+                continue;  /* a helper lane nobody reads; its coordinate still fed the gradients */
+            }
             USSESampleRequest req = { .dim = e->tex->layout == TEXLAYOUT_CUBE ? 3 : 2, .has_grad = true };
             uint32_t x0 = l & 2u, x1 = x0 | 1u, y0 = l & 1u, y1 = y0 | 2u, out[4], count = 0;
 

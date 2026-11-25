@@ -7,19 +7,6 @@
 #include <string.h>
 #include "tex.h"
 
-/* index of texel (x, y) in a twiddled texture: square tiles of min(w, h, 16) texels, morton order inside a
- * tile with y in the lowest bit, tiles row by row (TEX.md section 1) */
-size_t sgx_twiddle_index(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
-{
-    uint32_t t = w < h ? w : h, m = 0;
-
-    t = t > 16 ? 16 : t;
-    for (uint32_t b = 0; (1u << b) < t; b++) {
-        m |= (y >> b & 1) << (2 * b) | (x >> b & 1) << (2 * b + 1);
-    }
-    return m + (size_t)t * t * ((size_t)(y / t) * (w / t) + x / t);
-}
-
 /* the block order of pvrtc: morton over the smaller dimension's bits with y lowest, the larger dimension's
  * remaining bits on top */
 static uint32_t block_twiddle(uint32_t x, uint32_t y, uint32_t bw, uint32_t bh)

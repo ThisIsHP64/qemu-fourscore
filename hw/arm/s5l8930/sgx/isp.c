@@ -205,9 +205,16 @@ void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pix
             USSEState st[USSE_QUAD], *lanes[USSE_QUAD];
 
             if (shade) {
+                /* helper lanes only matter to a program that reads its neighbours */
+                bool helpers = ds->pix.code->quad_ops;
+
                 for (uint32_t l = 0; l < USSE_QUAD; l++) {
                     int x = qx + (int)(l & 1), y = qy + (int)(l >> 1);
 
+                    if (!live[l] && !helpers) {
+                        lanes[l] = NULL;
+                        continue;
+                    }
                     lanes[l] = &st[l];
                     usse_state_init(&st[l]);
                     st[l].env = &r->env;
@@ -221,7 +228,9 @@ void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pix
                     }
                 }
                 for (uint32_t l = 0; l < USSE_QUAD; l++) {
-                    memcpy(st[l].quad, lanes, sizeof(st[l].quad));
+                    if (lanes[l]) {
+                        memcpy(st[l].quad, lanes, sizeof(st[l].quad));
+                    }
                 }
                 if (!tsp_fill_quad(r, ds, &p, (const double (*)[3])bary, lanes)) {
                     fail_draw(r, ds);

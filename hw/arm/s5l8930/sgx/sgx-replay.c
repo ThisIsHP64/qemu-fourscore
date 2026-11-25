@@ -85,6 +85,7 @@ int main(int argc, char **argv)
     SGXMem mem;
     SGXFrame fb;
     SGXRenderStats stats;
+    const char *why;
     bool ended;
 
     if (argc != 3) {
@@ -125,8 +126,8 @@ int main(int argc, char **argv)
     fb.height = sgx_job_height(&job);
     fb.pixels = malloc((size_t)fb.width * fb.height * 4);
     /* the tiles start as the target's previous contents; magenta marks a target the capture does not map */
-    if (!sgx_pbe_surface_load(&mem, job.pbe[2], job.pbe[3], fb.width, fb.height, 0, fb.height, fb.pixels)) {
-        fprintf(stderr, "target %#x is not mapped, starting from magenta\n", job.pbe[3]);
+    if (!sgx_pbe_surface_load(&mem, job.pbe, fb.width, fb.height, 0, fb.height, fb.pixels, &why)) {
+        fprintf(stderr, "target %#x: %s, starting from magenta\n", job.pbe[3], why);
         for (size_t i = 0; i < (size_t)fb.width * fb.height; i++) {
             fb.pixels[i] = 0xffff00ff;
         }
@@ -138,12 +139,12 @@ int main(int argc, char **argv)
 
     /* write the dirty rows back tiled, then read the surface again: the ppm shows what the display pipe sees */
     if (fb.dirty_y1 > fb.dirty_y0 &&
-        !sgx_pbe_surface_store(&mem, job.pbe[2], job.pbe[3], fb.width, fb.height, fb.dirty_y0, fb.dirty_y1, fb.pixels)) {
-        fprintf(stderr, "target %#x is not writable\n", job.pbe[3]);
+        !sgx_pbe_surface_store(&mem, job.pbe, fb.width, fb.height, fb.dirty_y0, fb.dirty_y1, fb.pixels, &why)) {
+        fprintf(stderr, "target %#x: %s\n", job.pbe[3], why);
     } else {
         uint32_t *back = malloc((size_t)fb.width * fb.height * 4);
 
-        if (back && sgx_pbe_surface_load(&mem, job.pbe[2], job.pbe[3], fb.width, fb.height, 0, fb.height, back)) {
+        if (back && sgx_pbe_surface_load(&mem, job.pbe, fb.width, fb.height, 0, fb.height, back, NULL)) {
             if (memcmp(back, fb.pixels, (size_t)fb.width * fb.height * 4)) {
                 fprintf(stderr, "tiled readback differs from the frame\n");
             }

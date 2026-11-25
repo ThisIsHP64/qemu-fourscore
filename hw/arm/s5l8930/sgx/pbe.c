@@ -3,69 +3,224 @@
  */
 #include <string.h>
 #include "pbe.h"
+#include "twiddle.h"
 
-typedef bool (*RowFn)(const SGXMem *mem, uint32_t dva, uint32_t *pix, size_t bytes);
+#define SPAN_PIXELS 256u
 
-static bool row_load(const SGXMem *mem, uint32_t dva, uint32_t *pix, size_t bytes)
+uint32_t sgx_pbe_format_bytes(uint32_t format)
 {
-    return sgx_mem_read(mem, dva, pix, bytes);
-}
-
-static bool row_store(const SGXMem *mem, uint32_t dva, uint32_t *pix, size_t bytes)
-{
-    return sgx_mem_write(mem, dva, pix, bytes);
-}
-
-/* r and b trade places: the renderer's frame is bgra, a swapped surface holds rgba bytes */
-static uint32_t swap_rb(uint32_t v)
-{
-    return (v & 0xff00ff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
-}
-
-static bool row_load_swap(const SGXMem *mem, uint32_t dva, uint32_t *pix, size_t bytes)
-{
-    if (!sgx_mem_read(mem, dva, pix, bytes)) {
-        return false;
+    switch (format) {
+    case SGX_PBE_BGRA8888:
+    case SGX_PBE_RGBA8888:
+    case SGX_PBE_RAW32:
+        return 4;
+    case SGX_PBE_RGB565:
+    case SGX_PBE_ARGB1555:
+    case SGX_PBE_ARGB4444:
+        return 2;
+    default:
+        return 0;
     }
-    for (size_t i = 0; i < bytes / 4; i++) {
-        pix[i] = swap_rb(pix[i]);
-    }
-    return true;
 }
 
-static bool row_store_swap(const SGXMem *mem, uint32_t dva, uint32_t *pix, size_t bytes)
+const char *sgx_pbe_decode(const uint32_t words[4], SGXPbeTarget *t)
 {
-    uint32_t buf[64];
-
-    for (size_t done = 0; done < bytes; done += sizeof(buf)) {
-        size_t n = bytes - done < sizeof(buf) ? bytes - done : sizeof(buf);
-
-        for (size_t i = 0; i < n / 4; i++) {
-            buf[i] = swap_rb(pix[done / 4 + i]);
-        }
-        if (!sgx_mem_write(mem, dva + (uint32_t)done, buf, n)) {
-            return false;
-        }
+    memset(t, 0, sizeof(*t));
+    t->x0 = words[0] & 0xfff;
+    t->y0 = words[0] >> 12 & 0xfff;
+    t->x1 = words[1] & 0xfff;
+    t->y1 = words[1] >> 12 & 0xfff;
+    t->format = sgx_pbe_format(words[2]);
+    t->bpp = sgx_pbe_format_bytes(t->format);
+    t->pitch = sgx_pbe_pitch(words[2]);
+    t->addr = words[3] & ~3u;
+    if (!t->bpp) {
+        return "pbe pixel format the driver never packs";
     }
-    return true;
+    /* the driver moves the address back by the rotated clip alignment for rotations 1 to 3; no capture has
+     * one, and which way the rows turn is not known */
+    if (words[3] & 3) {
+        return "rotated pbe store";
+    }
+    if (sgx_pbe_is_twiddled(words[2])) {
+        t->layout = SGX_PBE_TWIDDLED;
+        t->tw_width = 16u << (words[0] >> 28);
+        t->tw_height = 16u << (words[0] >> 24 & 0xf);
+    } else {
+        t->layout = sgx_pbe_is_linear(words[2]) ? SGX_PBE_LINEAR : SGX_PBE_TILED;
+    }
+    return NULL;
 }
 
-static bool transfer(const SGXMem *mem, uint32_t target, uint32_t width, uint32_t height, uint32_t y0,
-                     uint32_t y1, uint32_t *pixels, RowFn fn)
+/* widens an n bit channel to 8 bits by repeating its top bits, as the texture unit does */
+static uint32_t widen(uint32_t v, int bits)
 {
-    uint32_t band = sgx_pbe_band_stride(width);
+    return bits == 1 ? (v ? 0xff : 0) : (v << (8 - bits)) | (v >> (2 * bits - 8));
+}
 
-    if (y1 > height) {
-        y1 = height;
+/* the pbe's rounding is not documented; round to nearest keeps a load followed by a store stable */
+static uint32_t narrow(uint32_t v, int bits)
+{
+    uint32_t max = (1u << bits) - 1;
+
+    return (v * max + 127) / 255;
+}
+
+uint32_t sgx_pbe_unpack(uint32_t format, uint32_t v)
+{
+    switch (format) {
+    case SGX_PBE_RGBA8888:
+        return (v & 0xff00ff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
+    case SGX_PBE_RGB565:
+        return 0xff000000u | widen(v >> 11 & 0x1f, 5) << 16 | widen(v >> 5 & 0x3f, 6) << 8 | widen(v & 0x1f, 5);
+    case SGX_PBE_ARGB1555:
+        return widen(v >> 15 & 1, 1) << 24 | widen(v >> 10 & 0x1f, 5) << 16 | widen(v >> 5 & 0x1f, 5) << 8 |
+               widen(v & 0x1f, 5);
+    case SGX_PBE_ARGB4444:
+        return widen(v >> 12 & 0xf, 4) << 24 | widen(v >> 8 & 0xf, 4) << 16 | widen(v >> 4 & 0xf, 4) << 8 |
+               widen(v & 0xf, 4);
+    default:
+        return v;
     }
+}
+
+uint32_t sgx_pbe_pack(uint32_t format, uint32_t c)
+{
+    uint32_t a = c >> 24, r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff;
+
+    switch (format) {
+    case SGX_PBE_RGBA8888:
+        return (c & 0xff00ff00u) | r | b << 16;
+    case SGX_PBE_RGB565:
+        return narrow(r, 5) << 11 | narrow(g, 6) << 5 | narrow(b, 5);
+    case SGX_PBE_ARGB1555:
+        return (a >= 0x80 ? 1u : 0u) << 15 | narrow(r, 5) << 10 | narrow(g, 5) << 5 | narrow(b, 5);
+    case SGX_PBE_ARGB4444:
+        return narrow(a, 4) << 12 | narrow(r, 4) << 8 | narrow(g, 4) << 4 | narrow(b, 4);
+    default:
+        return c;
+    }
+}
+
+static uint32_t get_pixel(const uint8_t *p, uint32_t bpp)
+{
+    if (bpp == 2) {
+        return (uint32_t)p[0] | (uint32_t)p[1] << 8;
+    }
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void put_pixel(uint8_t *p, uint32_t bpp, uint32_t v)
+{
+    p[0] = v;
+    p[1] = v >> 8;
+    if (bpp == 4) {
+        p[2] = v >> 16;
+        p[3] = v >> 24;
+    }
+}
+
+/* the address of pixel (x, y) of a tiled or linear target and how many pixels from it on are contiguous */
+static uint32_t span_at(const SGXPbeTarget *t, uint32_t x, uint32_t y, uint32_t *addr)
+{
+    if (t->layout == SGX_PBE_LINEAR) {
+        *addr = t->addr + (y * t->pitch + x) * t->bpp;
+        return SPAN_PIXELS;
+    }
+    uint32_t per_tile = SGX_TILE_ROW_BYTES / t->bpp;
+
+    *addr = t->addr + y / SGX_TILE_ROWS * (t->pitch * t->bpp * SGX_TILE_ROWS) + x / per_tile * SGX_TILE_BYTES +
+            y % SGX_TILE_ROWS * SGX_TILE_ROW_BYTES + x % per_tile * t->bpp;
+    return per_tile - x % per_tile;
+}
+
+/* the rows and columns of the frame a transfer covers: the requested rows inside the clip rectangle */
+static bool clip_range(const SGXPbeTarget *t, uint32_t width, uint32_t height, uint32_t *y0, uint32_t *y1,
+                       uint32_t *x0, uint32_t *x1)
+{
+    *x0 = t->x0;
+    *x1 = t->x1 + 1 < width ? t->x1 + 1 : width;
+    *y0 = *y0 > t->y0 ? *y0 : t->y0;
+    *y1 = *y1 < t->y1 + 1 ? *y1 : t->y1 + 1;
+    *y1 = *y1 < height ? *y1 : height;
+    return *x0 < *x1 && *y0 < *y1;
+}
+
+static bool linear_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t y0, uint32_t y1,
+                            uint32_t x0, uint32_t x1, uint32_t *pixels, bool store)
+{
+    uint8_t buf[SPAN_PIXELS * 4];
+
     for (uint32_t y = y0; y < y1; y++) {
-        uint32_t row = target + y / SGX_TILE_ROWS * band + y % SGX_TILE_ROWS * SGX_TILE_ROW_BYTES;
+        for (uint32_t x = x0; x < x1;) {
+            uint32_t addr, n = span_at(t, x, y, &addr);
+            uint32_t *row = pixels + (size_t)y * width + x;
 
-        for (uint32_t x = 0; x < width; x += SGX_TILE_ROW_BYTES / 4) {
-            uint32_t n = width - x < SGX_TILE_ROW_BYTES / 4 ? width - x : SGX_TILE_ROW_BYTES / 4;
+            n = n < x1 - x ? n : x1 - x;
+            n = n < SPAN_PIXELS ? n : SPAN_PIXELS;
+            if (store) {
+                if (t->format == SGX_PBE_BGRA8888 || t->format == SGX_PBE_RAW32) {
+                    if (!sgx_mem_write(mem, addr, row, (size_t)n * 4)) {
+                        return false;
+                    }
+                } else {
+                    for (uint32_t i = 0; i < n; i++) {
+                        put_pixel(buf + i * t->bpp, t->bpp, sgx_pbe_pack(t->format, row[i]));
+                    }
+                    if (!sgx_mem_write(mem, addr, buf, (size_t)n * t->bpp)) {
+                        return false;
+                    }
+                }
+            } else {
+                if (!sgx_mem_read(mem, addr, buf, (size_t)n * t->bpp)) {
+                    return false;
+                }
+                for (uint32_t i = 0; i < n; i++) {
+                    row[i] = sgx_pbe_unpack(t->format, get_pixel(buf + i * t->bpp, t->bpp));
+                }
+            }
+            x += n;
+        }
+    }
+    return true;
+}
 
-            if (!fn(mem, row + x / (SGX_TILE_ROW_BYTES / 4) * SGX_TILE_BYTES, pixels + (size_t)y * width + x,
-                    n * 4)) {
+/* twiddled targets move a square tile of the layout at a time; a store reads the tile first when the frame
+ * covers only part of it, so the rows outside the range keep their contents */
+static bool twiddled_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t y0,
+                              uint32_t y1, uint32_t x0, uint32_t x1, uint32_t *pixels, bool store)
+{
+    uint32_t tile = sgx_twiddle_tile(t->tw_width, t->tw_height);
+    uint8_t buf[16 * 16 * 4];
+
+    x1 = x1 < t->tw_width ? x1 : t->tw_width;
+    y1 = y1 < t->tw_height ? y1 : t->tw_height;
+    for (uint32_t ty = y0 / tile * tile; ty < y1; ty += tile) {
+        for (uint32_t tx = x0 / tile * tile; tx < x1; tx += tile) {
+            uint32_t addr = t->addr + (uint32_t)sgx_twiddle_index(tx, ty, t->tw_width, t->tw_height) * t->bpp;
+            size_t bytes = (size_t)tile * tile * t->bpp;
+            bool whole = tx >= x0 && ty >= y0 && tx + tile <= x1 && ty + tile <= y1;
+
+            if ((!store || !whole) && !sgx_mem_read(mem, addr, buf, bytes)) {
+                return false;
+            }
+            for (uint32_t y = ty; y < ty + tile; y++) {
+                for (uint32_t x = tx; x < tx + tile; x++) {
+                    uint8_t *p;
+
+                    if (x < x0 || x >= x1 || y < y0 || y >= y1) {
+                        continue;
+                    }
+                    p = buf + (sgx_twiddle_index(x, y, t->tw_width, t->tw_height) -
+                               sgx_twiddle_index(tx, ty, t->tw_width, t->tw_height)) * t->bpp;
+                    if (store) {
+                        put_pixel(p, t->bpp, sgx_pbe_pack(t->format, pixels[(size_t)y * width + x]));
+                    } else {
+                        pixels[(size_t)y * width + x] = sgx_pbe_unpack(t->format, get_pixel(p, t->bpp));
+                    }
+                }
+            }
+            if (store && !sgx_mem_write(mem, addr, buf, bytes)) {
                 return false;
             }
         }
@@ -73,51 +228,78 @@ static bool transfer(const SGXMem *mem, uint32_t target, uint32_t width, uint32_
     return true;
 }
 
+static bool target_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t height,
+                            uint32_t y0, uint32_t y1, uint32_t *pixels, bool store)
+{
+    uint32_t x0, x1;
+
+    if (!clip_range(t, width, height, &y0, &y1, &x0, &x1)) {
+        return true;
+    }
+    if (t->layout == SGX_PBE_TWIDDLED) {
+        return twiddled_transfer(mem, t, width, y0, y1, x0, x1, pixels, store);
+    }
+    return linear_transfer(mem, t, width, y0, y1, x0, x1, pixels, store);
+}
+
+bool sgx_pbe_target_load(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t height,
+                         uint32_t y0, uint32_t y1, uint32_t *pixels)
+{
+    return target_transfer(mem, t, width, height, y0, y1, pixels, false);
+}
+
+bool sgx_pbe_target_store(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t height,
+                          uint32_t y0, uint32_t y1, const uint32_t *pixels)
+{
+    return target_transfer(mem, t, width, height, y0, y1, (uint32_t *)pixels, true);
+}
+
+static SGXPbeTarget swap_chain(uint32_t target, uint32_t width, uint32_t height)
+{
+    return (SGXPbeTarget){ .addr = target, .x1 = width - 1, .y1 = height - 1, .format = SGX_PBE_BGRA8888,
+                           .layout = SGX_PBE_TILED, .pitch = sgx_pbe_band_stride(width) / SGX_TILE_ROWS / 4,
+                           .bpp = 4 };
+}
+
 bool sgx_pbe_load(const SGXMem *mem, uint32_t target, uint32_t width, uint32_t height, uint32_t y0,
                   uint32_t y1, uint32_t *pixels)
 {
-    return transfer(mem, target, width, height, y0, y1, pixels, row_load);
+    SGXPbeTarget t = swap_chain(target, width, height);
+
+    return sgx_pbe_target_load(mem, &t, width, height, y0, y1, pixels);
 }
 
 bool sgx_pbe_store(const SGXMem *mem, uint32_t target, uint32_t width, uint32_t height, uint32_t y0,
                    uint32_t y1, const uint32_t *pixels)
 {
-    return transfer(mem, target, width, height, y0, y1, (uint32_t *)pixels, row_store);
+    SGXPbeTarget t = swap_chain(target, width, height);
+
+    return sgx_pbe_target_store(mem, &t, width, height, y0, y1, pixels);
 }
 
-/* linear surfaces (word 2 bit 26) are plain rows at the stride the word names; everything else is tiled */
-static bool linear_transfer(const SGXMem *mem, uint32_t target, uint32_t pitch, uint32_t width,
-                            uint32_t height, uint32_t y0, uint32_t y1, uint32_t *pixels, RowFn fn)
+static bool surface_transfer(const SGXMem *mem, const uint32_t words[4], uint32_t width, uint32_t height,
+                             uint32_t y0, uint32_t y1, uint32_t *pixels, const char **why, bool store)
 {
-    if (y1 > height) {
-        y1 = height;
+    SGXPbeTarget t;
+    const char *err = sgx_pbe_decode(words, &t);
+
+    if (!err && !target_transfer(mem, &t, width, height, y0, y1, pixels, store)) {
+        err = store ? "target surface is not writable" : "target surface is not mapped";
     }
-    for (uint32_t y = y0; y < y1; y++) {
-        if (!fn(mem, target + y * pitch * 4, pixels + (size_t)y * width, width * 4)) {
-            return false;
-        }
+    if (why) {
+        *why = err;
     }
-    return true;
+    return !err;
 }
 
-bool sgx_pbe_surface_load(const SGXMem *mem, uint32_t word2, uint32_t target, uint32_t width,
-                          uint32_t height, uint32_t y0, uint32_t y1, uint32_t *pixels)
+bool sgx_pbe_surface_load(const SGXMem *mem, const uint32_t words[4], uint32_t width, uint32_t height,
+                          uint32_t y0, uint32_t y1, uint32_t *pixels, const char **why)
 {
-    RowFn fn = sgx_pbe_swaps_rb(word2) ? row_load_swap : row_load;
-
-    if (sgx_pbe_is_linear(word2)) {
-        return linear_transfer(mem, target, sgx_pbe_pitch(word2), width, height, y0, y1, pixels, fn);
-    }
-    return transfer(mem, target, width, height, y0, y1, pixels, fn);
+    return surface_transfer(mem, words, width, height, y0, y1, pixels, why, false);
 }
 
-bool sgx_pbe_surface_store(const SGXMem *mem, uint32_t word2, uint32_t target, uint32_t width,
-                           uint32_t height, uint32_t y0, uint32_t y1, const uint32_t *pixels)
+bool sgx_pbe_surface_store(const SGXMem *mem, const uint32_t words[4], uint32_t width, uint32_t height,
+                           uint32_t y0, uint32_t y1, const uint32_t *pixels, const char **why)
 {
-    RowFn fn = sgx_pbe_swaps_rb(word2) ? row_store_swap : row_store;
-
-    if (sgx_pbe_is_linear(word2)) {
-        return linear_transfer(mem, target, sgx_pbe_pitch(word2), width, height, y0, y1, (uint32_t *)pixels, fn);
-    }
-    return transfer(mem, target, width, height, y0, y1, (uint32_t *)pixels, fn);
+    return surface_transfer(mem, words, width, height, y0, y1, (uint32_t *)pixels, why, true);
 }

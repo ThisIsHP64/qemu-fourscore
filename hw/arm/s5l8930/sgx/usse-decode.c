@@ -1,6 +1,7 @@
 /*
  * usse operand decoding, register access, predicates and repeats, see usse-internal.h
  */
+#include <stddef.h>
 #include "usse-internal.h"
 
 /* the hardware constants c0 to c63 (ISA.md "Hardware constants", read back on an sgx545); 4 to 27 are
@@ -31,7 +32,7 @@ static uint32_t hw_constant(uint32_t n)
 
 void usse_state_init(USSEState *st)
 {
-    memset(st, 0, sizeof(*st));
+    memset(st, 0, offsetof(USSEState, scratch_addr));
     for (int i = 0; i < 4; i++) {
         st->moe_inc[i] = 1;
     }

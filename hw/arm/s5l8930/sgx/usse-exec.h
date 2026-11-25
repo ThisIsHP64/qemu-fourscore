@@ -37,6 +37,7 @@ typedef struct USSEProgram {
     uint32_t code_base;  /* the task's USE code base: origin of ba and phas.i targets */
     uint32_t entry;      /* index of the first instruction */
     uint32_t count;
+    bool quad_ops;       /* derivatives or smp: the quad's helper lanes must run for their neighbours */
     uint64_t insn[USSE_MAX_INSNS];
 } USSEProgram;
 
@@ -77,15 +78,9 @@ typedef struct USSEState {
     bool has_next_phase;
     bool killed;             /* a visibility test failed: the pixel writes nothing */
     uint32_t clip[8];        /* clip plane distances written by fdpc / fddpc (as f32 bits) */
-    /* local memory (ld / st mode l) of this instance, keyed by dword address */
-    uint32_t scratch_addr[USSE_SCRATCH];
-    uint32_t scratch_val[USSE_SCRATCH];
-    uint32_t scratch_count;
+    uint32_t scratch_count;  /* entries of scratch_addr / scratch_val in use */
     uint32_t emits;          /* emit instructions executed */
     uint32_t last_emit_target;
-    /* the first two source operands of every emit.t0, which is how an end of tile program hands its
-     * state words to the pixel back end; the log stops when it is full */
-    uint32_t emit_words[USSE_EMIT_LOG];
     uint32_t emit_word_count;
     uint32_t steps;
     uint32_t fault_pc;       /* instruction index of the last error */
@@ -97,6 +92,13 @@ typedef struct USSEState {
     bool helper;             /* runs only to give its neighbours derivatives: never stores */
     uint32_t pc;             /* index into the program of the next instruction */
     bool done;
+    /* the logs below are only read up to their counts, so usse_state_init leaves their contents alone */
+    /* local memory (ld / st mode l) of this instance, keyed by dword address */
+    uint32_t scratch_addr[USSE_SCRATCH];
+    uint32_t scratch_val[USSE_SCRATCH];
+    /* the first two source operands of every emit.t0, which is how an end of tile program hands its
+     * state words to the pixel back end; the log stops when it is full */
+    uint32_t emit_words[USSE_EMIT_LOG];
 } USSEState;
 
 void usse_state_init(USSEState *st);

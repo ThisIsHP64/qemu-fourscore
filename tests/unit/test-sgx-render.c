@@ -201,10 +201,532 @@ static void test_twiddle_index(void)
     }
 }
 
+/*
+ * synthetic jobs: the fixture's pixel program (the iterated colour to o0), state task and end of tile
+ * program, with ta state blocks, vertex data and index lists built per test. a pass through vertex
+ * program (mov o0, pa0 [rpt=8]; emit) takes clip space positions and a float colour straight from the
+ * vertex data, so the tests choose depth, winding and clipping freely. the colour block's four components
+ * land in the frame as c3 << 24 | c2 << 16 | c1 << 8 | c0, so the helpers take a bgra word
+ */
+#define SYN_HEAP 0x98100000u
+#define SYN_HEAP_BYTES 0x40000u
+#define SYN_VDM 0x90100000u
+#define SYN_VDM_BYTES 0x1000u
+#define SYN_CODE 0x94001000u
+#define SYN_CLEAR 0xff202020u
+
+enum { ISPA_NO_DEPTH_WRITE = 1u << 20, ISPA_NO_COLOUR = 1u << 21, ISPA_STENCIL = 1u << 8 };
+enum { Z_NEVER, Z_LESS, Z_EQUAL, Z_LEQUAL, Z_GREATER, Z_NOTEQUAL, Z_GEQUAL, Z_ALWAYS };
+
+static const uint32_t syn_code[] = { 0xa0000000, 0x28a17001, 0xa0200000, 0xfb275000 };
+
+typedef struct Synth {
+    uint8_t *surface, *heap, *vdm;
+    uint32_t heap_used, vdm_used;
+} Synth;
+
+static bool syn_read(void *opaque, uint32_t dva, void *buf, size_t len)
+{
+    Synth *s = opaque;
+
+    if (dva >= SYN_HEAP && dva - SYN_HEAP + len <= SYN_HEAP_BYTES) {
+        memcpy(buf, s->heap + (dva - SYN_HEAP), len);
+        return true;
+    }
+    if (dva >= SYN_VDM && dva - SYN_VDM + len <= SYN_VDM_BYTES) {
+        memcpy(buf, s->vdm + (dva - SYN_VDM), len);
+        return true;
+    }
+    if (dva >= SYN_CODE && dva - SYN_CODE + len <= sizeof(syn_code)) {
+        memcpy(buf, (const uint8_t *)syn_code + (dva - SYN_CODE), len);
+        return true;
+    }
+    Fake fake = { .surface = s->surface };
+
+    return fake_read(&fake, dva, buf, len);
+}
+
+static bool syn_write(void *opaque, uint32_t dva, const void *buf, size_t len)
+{
+    Synth *s = opaque;
+    Fake fake = { .surface = s->surface };
+
+    return fake_write(&fake, dva, buf, len);
+}
+
+static uint32_t syn_alloc(Synth *s, const void *data, uint32_t bytes)
+{
+    uint32_t at = SYN_HEAP + s->heap_used;
+
+    g_assert_cmpuint(s->heap_used + bytes, <=, SYN_HEAP_BYTES);
+    memcpy(s->heap + s->heap_used, data, bytes);
+    s->heap_used = (s->heap_used + bytes + 15) & ~15u;
+    return at;
+}
+
+static void syn_vdm(Synth *s, uint32_t word)
+{
+    g_assert_cmpuint(s->vdm_used + 4, <=, SYN_VDM_BYTES);
+    memcpy(s->vdm + s->vdm_used, &word, 4);
+    s->vdm_used += 4;
+}
+
+static uint32_t fbits(float f)
+{
+    uint32_t v;
+
+    memcpy(&v, &f, sizeof(v));
+    return v;
+}
+
+static Synth *syn_new(void)
+{
+    Synth *s = g_new0(Synth, 1);
+
+    s->surface = g_malloc(TARGET_BYTES);
+    s->heap = g_malloc0(SYN_HEAP_BYTES);
+    s->vdm = g_malloc0(SYN_VDM_BYTES);
+    /* the fixture's vertex constants state entry runs first, as in the capture */
+    syn_vdm(s, 0x49808c1e);
+    syn_vdm(s, 0);
+    return s;
+}
+
+static void syn_free(Synth *s)
+{
+    g_free(s->surface);
+    g_free(s->heap);
+    g_free(s->vdm);
+    g_free(s);
+}
+
+/* a ta state entry with both face groups set to the same isp words; ispb b8-15 is the line width in 1/16 */
+static void syn_state2(Synth *s, const uint32_t front[3], const uint32_t back[3], uint32_t mte)
+{
+    const uint32_t block[] = {
+        0xdfff, front[0], front[1], front[2], back[0], back[1], back[2],
+        0x0c00000a, 0x1e078002, 0x0c000006,   /* the fixture's pixel program */
+        0x80000027, 0x0000003b,               /* every tile of 640 x 960 */
+        0x43a00000, 0x43a00000, 0x43f00000, 0x43f00000, 0x3f000000, 0x3f000000,
+        0, 0x08001000, 0x3727c5ac, mte, 7, 1,
+    };
+    uint32_t at = syn_alloc(s, block, sizeof(block));
+    const uint32_t pds[] = { at, 0x00c00026, 0x00204402, 0, 0, 0, 0, 0, 0, 0x00c00026, 0x00204403, 0,
+                             0x07030223, 0x07040345, 0xaf000000 };
+
+    syn_vdm(s, 0x40000000u | syn_alloc(s, pds, sizeof(pds)) >> 4);
+    syn_vdm(s, 0);
+}
+
+static void syn_state(Synth *s, uint32_t ispa, uint32_t ispb, uint32_t ispc, uint32_t mte)
+{
+    const uint32_t isp[3] = { ispa, ispb, ispc };
+
+    syn_state2(s, isp, isp, mte);
+}
+
+typedef struct SynVertex {
+    float x, y, z, w;   /* clip space */
+    uint32_t bgra;
+} SynVertex;
+
+/* a vertex at pixel (px, py) of the 640 x 960 viewport and window depth z in 0..1 */
+static SynVertex syn_px(float px, float py, float z, uint32_t bgra)
+{
+    return (SynVertex){ px / 320.0f - 1.0f, py / 480.0f - 1.0f, z * 2.0f - 1.0f, 1.0f, bgra };
+}
+
+/* prim: 0 list, 1 lines, 2 points, 3 strip; fan adds vdm b28 to a list */
+static void syn_draw(Synth *s, uint32_t prim, bool fan, const SynVertex *v, uint32_t n)
+{
+    uint32_t *data = g_new(uint32_t, n * 8);
+    uint16_t *idx = g_new(uint16_t, n + 2);
+    uint32_t vb, ib, pds_at;
+
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t *w = data + i * 8;
+
+        w[0] = fbits(v[i].x);
+        w[1] = fbits(v[i].y);
+        w[2] = fbits(v[i].z);
+        w[3] = fbits(v[i].w);
+        for (int c = 0; c < 4; c++) {
+            w[4 + c] = fbits((float)(v[i].bgra >> (8 * c) & 0xff) / 255.0f);
+        }
+        idx[i] = (uint16_t)i;
+    }
+    vb = syn_alloc(s, data, n * 32);
+    ib = syn_alloc(s, idx, (n + 2) * 2);
+    /* the fixture's vertex pds with two 4 dword blocks at a 32 byte stride and the pass through task */
+    const uint32_t pds[] = { vb, 0x0003, vb + 16, 0x0403, (SYN_CODE - 0x94000000u) << 4 | 2, 0xb7, 0, 0, 0x20, 0, 0, 0,
+                             0x67800072, 0x2f032343, 0x2f072343, 0x030803e5, 0xaf000000 };
+
+    pds_at = syn_alloc(s, pds, sizeof(pds));
+    syn_vdm(s, 0x80000000u | (fan ? 1u << 28 : 0) | prim << 26 | 0x01c00000u | n);
+    syn_vdm(s, ib);
+    syn_vdm(s, 0xa0000000u);
+    syn_vdm(s, 0x003fffffu);
+    syn_vdm(s, 0x70000000u | pds_at >> 4);
+    syn_vdm(s, 0x05800703u);
+    g_free(data);
+    g_free(idx);
+}
+
+/* a pixel rectangle as two triangles wound clockwise in memory */
+static void syn_rect(Synth *s, float x0, float y0, float x1, float y1, float z, uint32_t bgra)
+{
+    const SynVertex v[6] = {
+        syn_px(x0, y0, z, bgra), syn_px(x1, y0, z, bgra), syn_px(x1, y1, z, bgra),
+        syn_px(x1, y1, z, bgra), syn_px(x0, y1, z, bgra), syn_px(x0, y0, z, bgra),
+    };
+
+    syn_draw(s, 0, false, v, 6);
+}
+
+/* runs the job and returns the frame (g_free it); every synthetic job must draw without errors */
+static uint32_t *syn_run(Synth *s, SGXRenderStats *stats)
+{
+    SGXMem mem = { .opaque = s, .read = syn_read, .write = syn_write };
+    SGXRenderJob job = { .vdm_start = SYN_VDM, .pbe = { 0, 0x003bf27f, 0x01ff8000, TARGET }, .threads = 2 };
+    SGXFrame fb = { .width = WIDTH, .height = HEIGHT };
+
+    syn_vdm(s, 0xc0000000u);
+    job.code_base[2] = 0x94000000;
+    fb.pixels = g_new(uint32_t, WIDTH * HEIGHT);
+    for (uint32_t i = 0; i < WIDTH * HEIGHT; i++) {
+        fb.pixels[i] = SYN_CLEAR;
+    }
+    g_assert_true(sgx_render_run(&job, &mem, &fb, stats));
+    if (stats->errors || stats->skipped_draws) {
+        g_test_message("render error: %s", stats->last_error);
+    }
+    g_assert_cmpuint(stats->errors, ==, 0);
+    g_assert_cmpuint(stats->skipped_draws, ==, 0);
+    return fb.pixels;
+}
+
+#define AT(f, x, y) ((f)[(y) * WIDTH + (x)])
+#define RED 0xffff0000u
+#define GREEN 0xff00ff00u
+#define BLUE 0xff0000ffu
+
+static bool z_passes(int func, float a, float b)
+{
+    switch (func) {
+    case Z_NEVER: return false;
+    case Z_LESS: return a < b;
+    case Z_EQUAL: return a == b;
+    case Z_LEQUAL: return a <= b;
+    case Z_GREATER: return a > b;
+    case Z_NOTEQUAL: return a != b;
+    case Z_GEQUAL: return a >= b;
+    default: return true;
+    }
+}
+
+/* every depth compare (ispa b22-24) against a first draw at depth 0.5, with the second draw nearer, equal
+ * and farther; outside the overlap the second draw meets the cleared depth 1.0 */
+static void test_synth_depth_compare(void)
+{
+    const float second[] = { 0.25f, 0.5f, 0.75f };
+
+    for (int func = Z_NEVER; func <= Z_ALWAYS; func++) {
+        for (size_t k = 0; k < G_N_ELEMENTS(second); k++) {
+            Synth *s = syn_new();
+            SGXRenderStats stats;
+            uint32_t *f;
+
+            syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+            syn_rect(s, 100, 100, 300, 300, 0.5f, RED);
+            syn_state(s, (uint32_t)func << 22, 0xf0, 0, 0);
+            syn_rect(s, 200, 200, 400, 400, second[k], GREEN);
+            f = syn_run(s, &stats);
+            g_assert_cmphex(AT(f, 150, 150), ==, RED);
+            g_assert_cmphex(AT(f, 250, 250), ==, z_passes(func, second[k], 0.5f) ? GREEN : RED);
+            g_assert_cmphex(AT(f, 350, 350), ==, z_passes(func, second[k], 1.0f) ? GREEN : SYN_CLEAR);
+            g_assert_cmphex(AT(f, 50, 50), ==, SYN_CLEAR);
+            g_free(f);
+            syn_free(s);
+        }
+    }
+}
+
+/* ispa b20 keeps the depth buffer as it was: a later farther draw still passes less */
+static void test_synth_depth_no_write(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+
+    syn_state(s, Z_LESS << 22 | ISPA_NO_DEPTH_WRITE, 0xf0, 0, 0);
+    syn_rect(s, 100, 100, 300, 300, 0.25f, RED);
+    syn_state(s, Z_LESS << 22, 0xf0, 0, 0);
+    syn_rect(s, 100, 100, 300, 300, 0.75f, GREEN);
+    syn_rect(s, 100, 100, 300, 300, 0.9f, BLUE);   /* farther than the green that did write */
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 200, 200), ==, GREEN);
+    g_free(f);
+    syn_free(s);
+}
+
+/* depth is interpolated across a triangle: a slanted rectangle crosses a flat one along x = 320 */
+static void test_synth_depth_interpolated(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+    const SynVertex slant[6] = {
+        syn_px(0, 100, 0.0f, GREEN), syn_px(640, 100, 1.0f, GREEN), syn_px(640, 200, 1.0f, GREEN),
+        syn_px(640, 200, 1.0f, GREEN), syn_px(0, 200, 0.0f, GREEN), syn_px(0, 100, 0.0f, GREEN),
+    };
+
+    syn_state(s, Z_LESS << 22, 0xf0, 0, 0);
+    syn_rect(s, 0, 100, 640, 200, 0.5f, RED);
+    syn_draw(s, 0, false, slant, 6);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 100, 150), ==, GREEN);
+    g_assert_cmphex(AT(f, 310, 150), ==, GREEN);
+    g_assert_cmphex(AT(f, 330, 150), ==, RED);
+    g_assert_cmphex(AT(f, 600, 150), ==, RED);
+    g_free(f);
+    syn_free(s);
+}
+
+/* a stencil mask: the first draw writes ref 5 with replace on depth pass and no colour, the second draws a
+ * full screen rectangle where the stencil equals 5, the third where it does not; ispc b0-7 write mask,
+ * b8-15 compare mask, b16-18 zpass, b19-21 zfail, b22-24 sfail, b25-27 compare */
+static void test_synth_stencil(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+
+    syn_state(s, Z_ALWAYS << 22 | ISPA_STENCIL | ISPA_NO_COLOUR | 5, 0, 7u << 25 | 2u << 16 | 0xff00 | 0xff, 0);
+    syn_rect(s, 100, 100, 300, 300, 0.5f, RED);
+    syn_state(s, Z_ALWAYS << 22 | ISPA_STENCIL | ISPA_NO_DEPTH_WRITE | 5, 0xf0, 2u << 25 | 0xff00, 0);
+    syn_rect(s, 0, 0, 640, 960, 0.5f, GREEN);
+    syn_state(s, Z_ALWAYS << 22 | ISPA_STENCIL | ISPA_NO_DEPTH_WRITE | 5, 0xf0, 5u << 25 | 0xff00, 0);
+    syn_rect(s, 0, 0, 640, 480, 0.5f, BLUE);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 200, 200), ==, GREEN);
+    g_assert_cmphex(AT(f, 50, 50), ==, BLUE);
+    g_assert_cmphex(AT(f, 400, 400), ==, BLUE);
+    g_assert_cmphex(AT(f, 400, 700), ==, SYN_CLEAR);
+    g_free(f);
+    syn_free(s);
+}
+
+/* stencil ops on depth fail and increment: a nearer rectangle first, then two passes over a larger one */
+static void test_synth_stencil_ops(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+
+    syn_state(s, Z_ALWAYS << 22 | ISPA_NO_COLOUR, 0, 0, 0);
+    syn_rect(s, 100, 100, 200, 200, 0.1f, RED);
+    /* incr (3) on depth pass, replace with 9 (2) on depth fail */
+    syn_state(s, Z_LESS << 22 | ISPA_STENCIL | ISPA_NO_COLOUR | ISPA_NO_DEPTH_WRITE | 9, 0,
+              7u << 25 | 2u << 19 | 3u << 16 | 0xff00 | 0xff, 0);
+    syn_rect(s, 50, 50, 250, 250, 0.5f, RED);
+    syn_rect(s, 50, 50, 250, 250, 0.5f, RED);
+    /* show the stencil values: 9 inside, 2 in the ring, 0 outside */
+    syn_state(s, Z_ALWAYS << 22 | ISPA_STENCIL | ISPA_NO_DEPTH_WRITE | 9, 0xf0, 2u << 25 | 0xff00, 0);
+    syn_rect(s, 0, 0, 640, 480, 0.0f, GREEN);
+    syn_state(s, Z_ALWAYS << 22 | ISPA_STENCIL | ISPA_NO_DEPTH_WRITE | 2, 0xf0, 2u << 25 | 0xff00, 0);
+    syn_rect(s, 0, 0, 640, 480, 0.0f, BLUE);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 150, 150), ==, GREEN);
+    g_assert_cmphex(AT(f, 60, 60), ==, BLUE);
+    g_assert_cmphex(AT(f, 300, 300), ==, SYN_CLEAR);
+    g_free(f);
+    syn_free(s);
+}
+
+/* two sided stencil: ispa b11 in both groups; the second group serves faces wound clockwise in memory */
+static void test_synth_stencil_two_sided(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+    const uint32_t front[3] = { Z_ALWAYS << 22 | ISPA_STENCIL | ISPA_NO_COLOUR | 1u << 11 | 1, 0,
+                                7u << 25 | 2u << 16 | 0xff00 | 0xff };
+    const uint32_t back[3] = { Z_ALWAYS << 22 | ISPA_STENCIL | ISPA_NO_COLOUR | 1u << 11 | 2, 0,
+                               7u << 25 | 2u << 16 | 0xff00 | 0xff };
+    /* counter clockwise in memory: the first group writes 1 */
+    const SynVertex ccw[3] = { syn_px(400, 100, 0.5f, RED), syn_px(600, 300, 0.5f, RED),
+                               syn_px(600, 100, 0.5f, RED) };
+
+    syn_state2(s, front, back, 0);
+    syn_rect(s, 100, 100, 300, 300, 0.5f, RED);   /* clockwise: the second group writes 2 */
+    syn_draw(s, 0, false, ccw, 3);
+    syn_state(s, Z_ALWAYS << 22 | ISPA_STENCIL | 2, 0xf0, 2u << 25 | 0xff00, 0);
+    syn_rect(s, 0, 0, 640, 480, 0.5f, GREEN);
+    syn_state(s, Z_ALWAYS << 22 | ISPA_STENCIL | 1, 0xf0, 2u << 25 | 0xff00, 0);
+    syn_rect(s, 0, 0, 640, 480, 0.5f, BLUE);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 200, 200), ==, GREEN);
+    g_assert_cmphex(AT(f, 580, 120), ==, BLUE);
+    g_assert_cmphex(AT(f, 50, 50), ==, SYN_CLEAR);
+    g_free(f);
+    syn_free(s);
+}
+
+/* mte b0-1: 1 culls faces wound clockwise in memory, 2 the others, 0 none */
+static void test_synth_cull(void)
+{
+    for (uint32_t cull = 0; cull < 3; cull++) {
+        Synth *s = syn_new();
+        SGXRenderStats stats;
+        uint32_t *f;
+        const SynVertex ccw[3] = { syn_px(400, 100, 0.5f, GREEN), syn_px(600, 300, 0.5f, GREEN),
+                                   syn_px(600, 100, 0.5f, GREEN) };
+
+        syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0x00088000u | cull);
+        syn_rect(s, 100, 100, 300, 300, 0.5f, RED);
+        syn_draw(s, 0, false, ccw, 3);
+        f = syn_run(s, &stats);
+        g_assert_cmphex(AT(f, 200, 200), ==, cull == 1 ? SYN_CLEAR : RED);
+        g_assert_cmphex(AT(f, 580, 120), ==, cull == 2 ? SYN_CLEAR : GREEN);
+        g_free(f);
+        syn_free(s);
+    }
+}
+
+/* ispb b4-7 colour write mask: r 8, g 4, b 2, a 1 */
+static void test_synth_colour_mask(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+
+    syn_state(s, Z_ALWAYS << 22, 0x80, 0, 0);
+    syn_rect(s, 100, 100, 300, 300, 0.5f, 0x80ffffffu);
+    syn_state(s, Z_ALWAYS << 22, 0x30, 0, 0);
+    syn_rect(s, 400, 100, 600, 300, 0.5f, 0x80ffffffu);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 200, 200), ==, 0xffff2020u);
+    g_assert_cmphex(AT(f, 500, 200), ==, 0x802020ffu);
+    g_free(f);
+    syn_free(s);
+}
+
+/* strips (vdm prim 3) and fans (list with b28) cover the same rectangle as the two triangles of a list */
+static void test_synth_strip_fan(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+    const SynVertex strip[4] = { syn_px(100, 100, 0.5f, RED), syn_px(300, 100, 0.5f, RED),
+                                 syn_px(100, 300, 0.5f, RED), syn_px(300, 300, 0.5f, RED) };
+    const SynVertex fan[5] = { syn_px(500, 200, 0.5f, GREEN), syn_px(400, 100, 0.5f, GREEN),
+                               syn_px(600, 100, 0.5f, GREEN), syn_px(600, 300, 0.5f, GREEN),
+                               syn_px(400, 300, 0.5f, GREEN) };
+
+    syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+    syn_draw(s, 3, false, strip, 4);
+    syn_draw(s, 0, true, fan, 5);
+    f = syn_run(s, &stats);
+    g_assert_cmpuint(stats.prims, ==, 5);
+    for (int y = 100; y < 300; y += 13) {
+        for (int x = 100; x < 300; x += 13) {
+            g_assert_cmphex(AT(f, x, y), ==, RED);
+        }
+    }
+    g_assert_cmphex(AT(f, 500, 120), ==, GREEN);   /* the three triangles of the fan */
+    g_assert_cmphex(AT(f, 590, 200), ==, GREEN);
+    g_assert_cmphex(AT(f, 500, 290), ==, GREEN);
+    g_assert_cmphex(AT(f, 410, 200), ==, SYN_CLEAR);  /* the fan stays open between its last and first edge */
+    g_assert_cmphex(AT(f, 99, 200), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 300, 200), ==, SYN_CLEAR);
+    g_free(f);
+    syn_free(s);
+}
+
+/* lines (vdm prim 1) are ispb b8-15 sixteenths wide; points (prim 2) without a size output are one pixel */
+static void test_synth_lines_points(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+    const SynVertex lines[4] = { syn_px(100, 500.5f, 0.5f, RED), syn_px(300, 500.5f, 0.5f, RED),
+                                 syn_px(400.5f, 400, 0.5f, GREEN), syn_px(400.5f, 600, 0.5f, GREEN) };
+    const SynVertex points[2] = { syn_px(50.5f, 50.5f, 0.5f, BLUE), syn_px(600.5f, 900.5f, 0.5f, BLUE) };
+
+    syn_state(s, Z_ALWAYS << 22, 0xf0 | 0x10u << 8, 0, 0);
+    syn_draw(s, 1, false, lines, 4);
+    syn_state(s, Z_ALWAYS << 22, 0xf0 | 0x40u << 8, 0, 0);
+    syn_draw(s, 1, false, (const SynVertex[2]){ syn_px(100, 700, 0.5f, GREEN), syn_px(300, 700, 0.5f, GREEN) }, 2);
+    syn_draw(s, 2, false, points, 2);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 200, 500), ==, RED);
+    g_assert_cmphex(AT(f, 200, 499), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 200, 501), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 400, 500), ==, GREEN);
+    g_assert_cmphex(AT(f, 399, 500), ==, SYN_CLEAR);
+    /* 4 pixels wide around y = 700 */
+    g_assert_cmphex(AT(f, 200, 698), ==, GREEN);
+    g_assert_cmphex(AT(f, 200, 701), ==, GREEN);
+    g_assert_cmphex(AT(f, 200, 696), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 200, 703), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 50, 50), ==, BLUE);
+    g_assert_cmphex(AT(f, 51, 50), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 50, 51), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 600, 900), ==, BLUE);
+    g_free(f);
+    syn_free(s);
+}
+
+/* a triangle crossing the near plane (z < -w) and one with a vertex behind the eye (w < 0) are clipped,
+ * not dropped and not drawn wrapped around */
+static void test_synth_clipping(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+    /* clip z runs from -0.5 at the left to -1.5 at the right, so the near plane cuts it at x = 320 */
+    const SynVertex near[3] = {
+        { -1.0f, -0.6f, -0.5f, 1.0f, RED }, { 1.0f, -0.6f, -1.5f, 1.0f, RED }, { 1.0f, -0.4f, -1.5f, 1.0f, RED },
+    };
+    const SynVertex near2[3] = {
+        { -1.0f, -0.6f, -0.5f, 1.0f, RED }, { 1.0f, -0.4f, -1.5f, 1.0f, RED }, { -1.0f, -0.4f, -0.5f, 1.0f, RED },
+    };
+    /* the third vertex sits behind the eye: only the part with w > 0 is drawn, towards the first two */
+    const SynVertex behind[3] = {
+        { -0.5f, 0.4f, 0.0f, 1.0f, GREEN }, { 0.5f, 0.4f, 0.0f, 1.0f, GREEN }, { 0.0f, 0.6f, 0.0f, -1.0f, GREEN },
+    };
+
+    syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+    syn_draw(s, 0, false, near, 3);
+    syn_draw(s, 0, false, near2, 3);
+    syn_draw(s, 0, false, behind, 3);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 100, 240), ==, RED);
+    g_assert_cmphex(AT(f, 310, 240), ==, RED);
+    g_assert_cmphex(AT(f, 330, 240), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 600, 240), ==, SYN_CLEAR);
+    /* window y of the first two vertices is 672; the w > 0 part lies between them and y = 960 */
+    g_assert_cmphex(AT(f, 320, 680), ==, GREEN);
+    g_assert_cmphex(AT(f, 320, 660), ==, SYN_CLEAR);
+    g_free(f);
+    syn_free(s);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/sgx/render/black-quad-split-constants", test_black_quad_with_split_constants);
     g_test_add_func("/sgx/render/twiddle-index", test_twiddle_index);
+    g_test_add_func("/sgx/render/synth/depth-compare", test_synth_depth_compare);
+    g_test_add_func("/sgx/render/synth/depth-no-write", test_synth_depth_no_write);
+    g_test_add_func("/sgx/render/synth/depth-interpolated", test_synth_depth_interpolated);
+    g_test_add_func("/sgx/render/synth/stencil", test_synth_stencil);
+    g_test_add_func("/sgx/render/synth/stencil-ops", test_synth_stencil_ops);
+    g_test_add_func("/sgx/render/synth/stencil-two-sided", test_synth_stencil_two_sided);
+    g_test_add_func("/sgx/render/synth/cull", test_synth_cull);
+    g_test_add_func("/sgx/render/synth/colour-mask", test_synth_colour_mask);
+    g_test_add_func("/sgx/render/synth/strip-fan", test_synth_strip_fan);
+    g_test_add_func("/sgx/render/synth/lines-points", test_synth_lines_points);
+    g_test_add_func("/sgx/render/synth/clipping", test_synth_clipping);
     return g_test_run();
 }

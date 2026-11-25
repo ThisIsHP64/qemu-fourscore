@@ -13,6 +13,7 @@
 
 #include <pthread.h>
 #include "sgx-mem.h"
+#include "twiddle.h"
 #include "usse-exec.h"
 
 #define TEX_MAX_LEVELS 13
@@ -61,9 +62,6 @@ const SGXTexture *sgx_tex_get(SGXTexCache *c, const uint32_t words[4], char *err
 
 /* samples like the hardware's texture unit; out gets the result registers, count how many */
 bool sgx_tex_sample(const SGXTexture *t, const USSESampleRequest *req, uint32_t out[4], uint32_t *count);
-
-/* index of texel (x, y) in a twiddled w x h texture, in texels from its base */
-size_t sgx_twiddle_index(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 
 /* decoders exposed for the unit tests: a pvrtc texture of w x h texels into bgra words */
 void sgx_tex_decode_pvrtc(const uint8_t *src, uint32_t w, uint32_t h, bool two_bpp, uint32_t *out);

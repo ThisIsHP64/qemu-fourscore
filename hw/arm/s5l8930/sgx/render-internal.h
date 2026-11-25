@@ -166,7 +166,7 @@ bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6]);
 void tsp_resolve(Renderer *r, DrawState *ds);
 void tsp_layout(const TaState *ta, OutputLayout *out);
 /* fills the pa registers of a quad's lanes; bary holds each lane's perspective weights of the prim's
- * vertices (already divided by w and normalised) */
+ * vertices (already divided by w and normalised); a null lane is skipped but still feeds the gradients */
 bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double bary[USSE_QUAD][3],
                    USSEState *lanes[USSE_QUAD]);
 bool tsp_sample(void *opaque, const USSESampleRequest *req, uint32_t out[4], uint32_t *count);
