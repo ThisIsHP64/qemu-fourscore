@@ -165,9 +165,38 @@ static void test_black_quad_with_split_constants(void)
     g_free(fake.surface);
 }
 
+/* twiddled textures: square tiles of min(w, h, 16), morton order with y in the lowest bit inside a tile */
+static void test_twiddle_index(void)
+{
+    /* 64 x 64: the 16 x 16 tiles show up, x4 is bit 8 and y4 bit 10 */
+    g_assert_cmpuint(sgx_twiddle_index(1, 0, 64, 64), ==, 2);
+    g_assert_cmpuint(sgx_twiddle_index(0, 1, 64, 64), ==, 1);
+    g_assert_cmpuint(sgx_twiddle_index(16, 0, 64, 64), ==, 256);
+    g_assert_cmpuint(sgx_twiddle_index(0, 16, 64, 64), ==, 1024);
+    /* 1024 x 2 (the settings pinstripe): a row of 2 x 2 tiles */
+    g_assert_cmpuint(sgx_twiddle_index(0, 1, 1024, 2), ==, 1);
+    g_assert_cmpuint(sgx_twiddle_index(1, 0, 1024, 2), ==, 2);
+    g_assert_cmpuint(sgx_twiddle_index(1, 1, 1024, 2), ==, 3);
+    g_assert_cmpuint(sgx_twiddle_index(2, 0, 1024, 2), ==, 4);
+    g_assert_cmpuint(sgx_twiddle_index(1023, 1, 1024, 2), ==, 2047);
+    /* every texel of a size lands on its own index */
+    uint8_t seen[32 * 8] = { 0 };
+
+    for (uint32_t y = 0; y < 8; y++) {
+        for (uint32_t x = 0; x < 32; x++) {
+            size_t i = sgx_twiddle_index(x, y, 32, 8);
+
+            g_assert_cmpuint(i, <, sizeof(seen));
+            g_assert_cmpuint(seen[i], ==, 0);
+            seen[i] = 1;
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/sgx/render/black-quad-split-constants", test_black_quad_with_split_constants);
+    g_test_add_func("/sgx/render/twiddle-index", test_twiddle_index);
     return g_test_run();
 }

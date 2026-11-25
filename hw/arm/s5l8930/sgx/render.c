@@ -25,6 +25,9 @@
 enum { PASS_OPAQUE = 0, PASS_TRANSLUCENT = 1, PASS_DISCARD = 2, PASS_VIEWPORT = 3, PASS_PUNCH = 4,
        PASS_DEPTH_ONLY = 5 };
 
+enum { LAYOUT_TWIDDLED = 0, LAYOUT_LINEAR = 3, LAYOUT_OFFSCREEN = 4 };
+enum { FORMAT_LA88 = 0x07, FORMAT_BGRA8888 = 0x0c, FORMAT_RGBA8888 = 0x0d };
+
 typedef struct Texture {
     uint32_t words[4];
     uint32_t width, height, pitch, format, layout, address;
@@ -234,10 +237,16 @@ static void handle_state_entry(Renderer *r, uint32_t word)
 static void texture_from_words(Texture *t, const uint32_t w[4])
 {
     memcpy(t->words, w, sizeof(t->words));
-    t->width = (w[1] >> 12 & 0xfff) + 1;
-    t->height = (w[1] & 0xfff) + 1;
     t->format = w[1] >> 24 & 0x1f;
     t->layout = w[1] >> 29;
+    if (t->layout == LAYOUT_TWIDDLED) {
+        /* the guest sizes its power of two textures by log2: the settings pinstripe is 0x0c0a0001, 1024 x 2 */
+        t->width = 1u << (w[1] >> 16 & 0xf);
+        t->height = 1u << (w[1] & 0xf);
+    } else {
+        t->width = (w[1] >> 12 & 0xfff) + 1;
+        t->height = (w[1] & 0xfff) + 1;
+    }
     t->address = w[2];
     t->pitch = (w[0] & 0xff) + ((w[0] >> 8 & 1) << 8) + ((w[0] >> 17 & 0xf) << 8) + 1;
     t->min_linear = w[0] >> 10 & 1;
@@ -286,21 +295,32 @@ static void resolve_pixel_program(Renderer *r, DrawState *ds)
     }
 }
 
+/* index of texel (x, y) in a twiddled texture: square tiles of min(w, h, 16) texels, morton order inside a
+ * tile with y in the lowest bit, tiles row by row */
+size_t sgx_twiddle_index(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    uint32_t t = w < h ? w : h, m = 0;
+
+    t = t > 16 ? 16 : t;
+    for (uint32_t b = 0; (1u << b) < t; b++) {
+        m |= (y >> b & 1) << (2 * b) | (x >> b & 1) << (2 * b + 1);
+    }
+    return m + (size_t)t * t * ((size_t)(y / t) * (w / t) + x / t);
+}
+
 static bool load_texture(Renderer *r, DrawState *ds)
 {
     const Texture *t = &ds->pix.tex;
     uint32_t *buf;
+    bool offscreen = t->format == FORMAT_RGBA8888 && t->layout == LAYOUT_OFFSCREEN;
+    bool twiddled = t->format == FORMAT_BGRA8888 && t->layout == LAYOUT_TWIDDLED;
+    bool la88 = t->format == FORMAT_LA88 && t->layout == LAYOUT_LINEAR;
+    bool bgra = t->format == FORMAT_BGRA8888 && t->layout == LAYOUT_LINEAR;
 
     if (!ds->pix.has_tex) {
         return true;
     }
-    /* layout 4 (format 0xd) is how the cpu samples the linear offscreen surface it had the gpu render:
-     * rows are width texels apart (its pitch field is not the layout 3 one), texels keep the byte order
-     * the pixel back end stored them in */
-    bool offscreen = t->format == 0x0d && t->layout == 4;
-    uint32_t pitch = offscreen ? t->width : t->pitch;
-
-    if (!offscreen && (t->format != 0x0c || t->layout != 3)) {
+    if (!offscreen && !twiddled && !la88 && !bgra) {
         note_error(r, "texture format %#x layout %u is not modelled", t->format, t->layout);
         return false;
     }
@@ -308,13 +328,51 @@ static bool load_texture(Renderer *r, DrawState *ds)
     if (!buf) {
         return false;
     }
-    for (uint32_t y = 0; y < t->height; y++) {
-        if (!sgx_mem_read(r->mem, t->address + y * pitch * 4, buf + (size_t)y * t->width, t->width * 4)) {
-            note_error(r, "texture row at %#x unmapped", t->address + y * pitch * 4);
+    if (twiddled) {
+        size_t bytes = (size_t)t->width * t->height * 4;
+        uint32_t *raw = malloc(bytes);
+
+        if (!raw || !sgx_mem_read(r->mem, t->address, raw, bytes)) {
+            note_error(r, "texture at %#x unmapped", t->address);
+            free(raw);
             free(buf);
             return false;
         }
+        for (uint32_t y = 0; y < t->height; y++) {
+            for (uint32_t x = 0; x < t->width; x++) {
+                buf[(size_t)y * t->width + x] = raw[sgx_twiddle_index(x, y, t->width, t->height)];
+            }
+        }
+        free(raw);
+        ds->tex_pixels = buf;
+        return true;
     }
+    /* the pitch field counts dwords: texels for the 32 bit formats, pairs of texels for the two channel one.
+     * layout 4 (format 0xd) is how the cpu samples the linear offscreen surface it had the gpu render: rows
+     * are width texels apart (its pitch field is not the layout 3 one), texels keep the byte order the pixel
+     * back end stored them in */
+    uint32_t pitch = offscreen ? t->width : t->pitch;
+    uint32_t row_bytes = la88 ? t->width * 2 : t->width * 4;
+    uint8_t *row = la88 ? malloc(row_bytes) : NULL;
+
+    for (uint32_t y = 0; y < t->height; y++) {
+        uint32_t addr = t->address + y * pitch * 4;
+        void *dst = la88 ? (void *)row : (void *)(buf + (size_t)y * t->width);
+
+        if (!dst || !sgx_mem_read(r->mem, addr, dst, row_bytes)) {
+            note_error(r, "texture row at %#x unmapped", addr);
+            free(row);
+            free(buf);
+            return false;
+        }
+        if (la88) {
+            /* channel 0 is luminance, channel 1 alpha; the shader reads them back out of the low two bytes */
+            for (uint32_t x = 0; x < t->width; x++) {
+                buf[(size_t)y * t->width + x] = row[2 * x] | (uint32_t)row[2 * x + 1] << 8;
+            }
+        }
+    }
+    free(row);
     ds->tex_pixels = buf;
     return true;
 }
@@ -552,8 +610,9 @@ static void handle_draw(Renderer *r, const uint32_t w[6])
         const Vertex *v0 = &cache[indices[0]], *v1 = &cache[indices[count > 2 ? 2 : 0]];
 
         fprintf(stderr, "sgx render: draw %u pds %#x count %u ispa %08x tex %ux%u v0 (%.1f %.1f %.2f w %.2f) "
-                "v2 (%.1f %.1f) var0 %.3f %.3f\n", draw_id, vpds, count, ds->ispa, ds->pix.tex.width, ds->pix.tex.height,
-                v0->x, v0->y, v0->z, v0->w, v1->x, v1->y, v0->var[0], v0->var[1]);
+                "v2 (%.1f %.1f) var0 %.3f %.3f var2 %.3f %.3f %.3f %.3f\n", draw_id, vpds, count, ds->ispa,
+                ds->pix.tex.width, ds->pix.tex.height, v0->x, v0->y, v0->z, v0->w, v1->x, v1->y, v0->var[0],
+                v0->var[1], v0->var[2], v0->var[3], v0->var[4], v0->var[5]);
     }
     if (prim_type == 0) {
         for (uint32_t i = 0; i + 2 < count; i += 3) {

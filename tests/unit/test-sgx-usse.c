@@ -146,6 +146,29 @@ static void test_fragment_modulate(void)
     g_assert_cmpuint((st.o[0] >> 16) & 0xff, ==, 0);
 }
 
+/*
+ * the text label shader of the home screen icons: two pck.u8.u8 build (l, l, l, a) out of a two channel texel
+ * (byte 0 luminance, byte 1 alpha), then the colour modulate and the blend
+ */
+static void test_label_two_channel(void)
+{
+    static const uint64_t code[] = {
+        W(0xa0000102, 0x40801018), W(0xa0004102, 0x40801024), W(0xa0002041, 0x88801502), W(0x90000000, 0x81848a1d),
+    };
+    USSEProgram prog = prog_of(code, 4);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[0] = 255 | 255 << 10 | 255 << 20;  /* white, opaque */
+    st.pa[1] = 255;
+    st.pa[2] = 0xcc80;                       /* luminance 0x80, alpha 0xcc */
+    st.o[0] = 0xff000000;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.r[0], ==, 0xcc808080);
+    /* source over: rgb = 0x80 + 0 * (1 - a), alpha = 0xcc + 0xff * (1 - 0xcc / 255) */
+    g_assert_cmphex(st.o[0], ==, 0xff808080);
+}
+
 /* program 0x94003b80 of a text label draw: mov o0, pa[idx1+0]; the index register is zero when a program starts */
 static void test_indexed_source(void)
 {
@@ -243,6 +266,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/fragment-copy", test_fragment_copy);
     g_test_add_func("/sgx/usse/fragment-blend", test_fragment_blend);
     g_test_add_func("/sgx/usse/fragment-modulate", test_fragment_modulate);
+    g_test_add_func("/sgx/usse/label-two-channel", test_label_two_channel);
     g_test_add_func("/sgx/usse/indexed-source", test_indexed_source);
     g_test_add_func("/sgx/usse/sopwm-mask", test_sopwm_mask);
     g_test_add_func("/sgx/usse/unsupported", test_unsupported_is_reported);

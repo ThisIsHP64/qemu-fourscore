@@ -47,4 +47,7 @@ static inline uint32_t sgx_job_height(const SGXRenderJob *job)
  * stream could not be walked to its end, stats say what was skipped */
 bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SGXRenderStats *stats);
 
+/* position of texel (x, y) in a twiddled w x h texture, in texels from its base */
+size_t sgx_twiddle_index(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+
 #endif

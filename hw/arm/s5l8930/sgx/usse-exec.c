@@ -535,6 +535,38 @@ static USSEStatus exec_move(USSEState *st, uint64_t w)
     return USSE_OK;
 }
 
+/*
+ * pck.u8.u8: byte shuffle. the enabled destination bytes, from low to high, take src1, src2, src1, src2
+ * (each its own byte lane) and the disabled bytes keep their old value; the text label shader builds
+ * luminance, luminance, luminance, alpha out of a two channel texel with two of these
+ */
+static USSEStatus exec_pck_u8(USSEState *st, uint64_t w)
+{
+    uint32_t dmask = HI(w, 2, 5), lane[2] = { LO(w, 16, 17), LO(w, 14, 15) };
+    Operand dst = decode_dst(w, true), src[2] = { decode_src(w, 1, true), decode_src(w, 2, true) };
+    uint32_t val[2], out;
+    uint32_t taken = 0;
+
+    if (H1(w, 21) || L1(w, 18) || LO(w, 19, 20) != 0 || dst.bank == BANK_BAD || src[0].bank == BANK_BAD ||
+        src[1].bank == BANK_BAD) {
+        return USSE_ERR_UNSUPPORTED;
+    }
+    if (!read_operand(st, src[0], 0, &val[0]) || !read_operand(st, src[1], 0, &val[1]) ||
+        !read_operand(st, dst, 0, &out)) {
+        return USSE_ERR_REGISTER;
+    }
+    for (uint32_t byte = 0; byte < 4; byte++) {
+        uint32_t which = taken & 1, v = val[which] >> (8 * lane[which]) & 0xff;
+
+        if (!(dmask >> byte & 1)) {
+            continue;
+        }
+        out = (out & ~(0xffu << (8 * byte))) | v << (8 * byte);
+        taken++;
+    }
+    return write_operand(st, dst, 0, out) ? USSE_OK : USSE_ERR_REGISTER;
+}
+
 static USSEStatus exec_pck(USSEState *st, uint64_t w)
 {
     uint32_t src_fmt = HI(w, 9, 11), dst_fmt = HI(w, 6, 8);
@@ -545,6 +577,9 @@ static USSEStatus exec_pck(USSEState *st, uint64_t w)
 
     if (!pred3_ok(st, HI(w, 24, 26))) {
         return USSE_OK;
+    }
+    if (src_fmt == 0 && dst_fmt == 0) {
+        return exec_pck_u8(st, w);
     }
     if (src_fmt != 0 || dst_fmt != 6 || HI(w, 2, 5) != 15 || LO(w, 19, 20) != 0) {
         return USSE_ERR_UNSUPPORTED;  /* only u8 to f32 is modelled */
