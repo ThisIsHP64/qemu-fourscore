@@ -63,6 +63,7 @@ static void s5l8930_init(Object *obj)
                             TYPE_S5L8930_DISPLAYPIPE);
     object_initialize_child(obj, "cdma", &s->cdma, TYPE_S5L8930_CDMA);
     object_initialize_child(obj, "fmi", &s->fmi, TYPE_S5L8930_FMI);
+    object_initialize_child(obj, "sgx", &s->sgx, TYPE_S5L8930_SGX);
     object_property_add_alias(obj, "nand-drive", OBJECT(&s->fmi), "drive");
     object_property_add_alias(obj, "preset-clocks", OBJECT(&s->pmgr), "preset-clocks");
     for (int i = 0; i < S5L8930_NUM_SPI; i++) {
@@ -170,6 +171,11 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
                        qdev_get_gpio_in(DEVICE(&s->cpu), ARM_CPU_IRQ));
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->vic), 1,
                        qdev_get_gpio_in(DEVICE(&s->cpu), ARM_CPU_FIQ));
+
+    if (!s5l8930_map(SYS_BUS_DEVICE(&s->sgx), S5L8930_SGX_BASE, errp)) {
+        return;
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->sgx), 0, s5l8930_irq(s, S5L8930_SGX_IRQ));
 
     for (int i = 0; i < S5L8930_NUM_SPI; i++) {
         if (!s5l8930_map(SYS_BUS_DEVICE(&s->spi[i]), S5L8930_SPI_BASE(i), errp)) {

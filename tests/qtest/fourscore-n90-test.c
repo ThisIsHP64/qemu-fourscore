@@ -13,6 +13,7 @@
 #include "qemu/timer.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define N90_ARGS            "-M fourscore-n90"
 #define SOC_PATH            "/machine/soc"
@@ -2676,6 +2677,220 @@ static void test_spi_duplex_longer_than_fifo(void)
     qtest_quit(qts);
 }
 
+/* ---------------------------------------------------------------- sgx */
+
+#define SGX_BASE            0x85100000ULL
+#define SGX_IRQ             47
+#define SGX_EVENT_HOST_ENABLE2 0x110
+#define SGX_EVENT_STATUS2   0x118
+#define SGX_EVENT_STATUS    0x12c
+#define SGX_EVENT_HOST_ENABLE 0x130
+#define SGX_EVENT_HOST_CLEAR 0x134
+#define SGX_USE_IDLE        0xaa4
+#define SGX_EVENT_KICKER    0xac4
+#define SGX_EVENT_KICK      0xac8
+#define SGX_DIR_LIST_BASE0  0xc84
+#define SGX_SW_EVENT        (1u << 14)
+#define SGX_MASTER          (1u << 31)
+
+/* page directory and one page table in dram, mapping device space 0x84800000 onto SGX_PHYS */
+#define SGX_PD              0x47f00000u
+#define SGX_PT              0x47f01000u
+#define SGX_DEV             0x84800000u
+#define SGX_PHYS            0x48000000u
+#define SGX_PAGES           64
+/* the kext's layout: root, host control, command ring (two pages), its indices, the kick page */
+#define SGX_ROOT            (SGX_DEV + 0x5000)
+#define SGX_HOSTCTL         (SGX_DEV + 0x6000)
+#define SGX_CMD_RING        (SGX_DEV + 0x7000)
+#define SGX_CMD_INDEX       (SGX_DEV + 0x9000)
+#define SGX_KICK_PAGE       (SGX_DEV + 0xa000)
+#define SGX_RENDER_JOB      (SGX_DEV + 0xb000)
+#define SGX_RENDER_INDEX    (SGX_DEV + 0xb100)
+#define SGX_XFER_JOB        (SGX_DEV + 0xb200)
+#define SGX_XFER_INDEX      (SGX_DEV + 0xb300)
+#define SGX_STAMP           (SGX_DEV + 0xc000)
+#define SGX_SLOT            (SGX_DEV + 0xd000)
+#define SGX_RENDER_RING     (SGX_DEV + 0x10000)
+#define SGX_XFER_RING       (SGX_DEV + 0x20000)
+
+static uint64_t sgx_pa(uint32_t dva)
+{
+    return SGX_PHYS + (dva - SGX_DEV);
+}
+
+static uint32_t sgx_mem_read(QTestState *qts, uint32_t dva)
+{
+    return qtest_readl(qts, sgx_pa(dva));
+}
+
+static void sgx_mem_write(QTestState *qts, uint32_t dva, uint32_t v)
+{
+    qtest_writel(qts, sgx_pa(dva), v);
+}
+
+/* builds the mmu tables and the shared blocks the way the kext leaves them before its first kick */
+static void sgx_setup(QTestState *qts)
+{
+    qtest_writel(qts, SGX_PD + (SGX_DEV >> 22) * 4, SGX_PT | 1);
+    for (unsigned n = 0; n < SGX_PAGES; n++) {
+        qtest_writel(qts, SGX_PT + (((SGX_DEV >> 12) + n) & 0x3ff) * 4,
+                     (SGX_PHYS + n * 0x1000) | 1);
+    }
+    sgx_mem_write(qts, SGX_ROOT + 0x00, SGX_ROOT);
+    sgx_mem_write(qts, SGX_ROOT + 0x04, SGX_HOSTCTL);
+    sgx_mem_write(qts, SGX_ROOT + 0x08, SGX_CMD_INDEX);
+    sgx_mem_write(qts, SGX_ROOT + 0x64, SGX_CMD_RING);
+    sgx_mem_write(qts, SGX_HOSTCTL + 0x24, 1);
+    sgx_mem_write(qts, SGX_RENDER_JOB + 0x0c, SGX_RENDER_RING);
+    sgx_mem_write(qts, SGX_RENDER_JOB + 0x10, SGX_RENDER_INDEX);
+    sgx_mem_write(qts, SGX_XFER_JOB + 0x0c, SGX_XFER_RING);
+    sgx_mem_write(qts, SGX_XFER_JOB + 0x10, SGX_XFER_INDEX);
+    sgx_mem_write(qts, SGX_STAMP, 0);
+    qtest_writel(qts, SGX_BASE + SGX_DIR_LIST_BASE0, SGX_PD);
+    qtest_writel(qts, SGX_BASE + SGX_EVENT_KICKER, SGX_KICK_PAGE);
+    qtest_writel(qts, SGX_BASE + SGX_EVENT_HOST_ENABLE, SGX_SW_EVENT);
+    qtest_writel(qts, SGX_BASE + SGX_EVENT_HOST_ENABLE2, 0x10);
+}
+
+/* queues one command ring entry as the kext's submit does, without kicking */
+static void sgx_queue(QTestState *qts, uint32_t handler, uint32_t arg2)
+{
+    uint32_t write = sgx_mem_read(qts, SGX_CMD_INDEX);
+    uint32_t entry = SGX_CMD_RING + write * 32;
+
+    sgx_mem_write(qts, entry, handler);
+    sgx_mem_write(qts, entry + 4, 0);
+    sgx_mem_write(qts, entry + 8, 0);
+    sgx_mem_write(qts, entry + 12, arg2);
+    sgx_mem_write(qts, SGX_CMD_INDEX, (write + 1) & 0xff);
+}
+
+/* reads one of the model's counters through qom */
+static uint32_t sgx_counter(QTestState *qts, const char *name)
+{
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': { 'path': %s, "
+                           "'property': %s } }", SOC_PATH "/sgx", name);
+    uint32_t v;
+
+    g_assert(qdict_haskey(rsp, "return"));
+    v = qdict_get_int(rsp, "return");
+    qobject_unref(rsp);
+    return v;
+}
+
+static void sgx_kick(QTestState *qts)
+{
+    qtest_writel(qts, SGX_BASE + SGX_EVENT_KICK, 1);
+}
+
+static void test_sgx_power_up(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* a kick with no address space must not fault or raise anything */
+    sgx_kick(qts);
+    g_assert_false(vic_line_raw(qts, SGX_IRQ));
+
+    sgx_setup(qts);
+    g_assert_false(vic_line_raw(qts, SGX_IRQ));
+    sgx_kick(qts);
+    /* the host polls for the running bit, then for hardware recovery to clear */
+    g_assert_cmphex(sgx_mem_read(qts, SGX_HOSTCTL) & 1, ==, 1);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_HOSTCTL + 0x24) & 1, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SGX_BASE + SGX_EVENT_STATUS), ==, SGX_MASTER | SGX_SW_EVENT);
+    g_assert_true(vic_line_raw(qts, SGX_IRQ));
+    g_assert_cmpuint(sgx_counter(qts, "root"), ==, SGX_ROOT);
+
+    qtest_writel(qts, SGX_BASE + SGX_EVENT_HOST_CLEAR, SGX_SW_EVENT);
+    g_assert_cmphex(qtest_readl(qts, SGX_BASE + SGX_EVENT_STATUS), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SGX_BASE + SGX_EVENT_STATUS2), ==, 0);
+    g_assert_false(vic_line_raw(qts, SGX_IRQ));
+
+    /* the event stays latched while masked and reaches the line once enabled */
+    qtest_writel(qts, SGX_BASE + SGX_EVENT_HOST_ENABLE, 0);
+    sgx_kick(qts);
+    g_assert_false(vic_line_raw(qts, SGX_IRQ));
+    qtest_writel(qts, SGX_BASE + SGX_EVENT_HOST_ENABLE, SGX_SW_EVENT);
+    g_assert_true(vic_line_raw(qts, SGX_IRQ));
+    qtest_quit(qts);
+}
+
+static void test_sgx_jobs_complete(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    sgx_setup(qts);
+    sgx_kick(qts);
+
+    /* two render packets: only the last carries the stamp record, as for a multi item command */
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x000, 0x2c0);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x090, 0);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x2c0, 0x2c0);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x2c0 + 0x90, 1);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x2c0 + 0x94, 7);
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x2c0 + 0x98, SGX_STAMP);
+    /* the second packet also points at a busy command slot, which the job releases */
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x2c0 + 0x100, SGX_SLOT);
+    sgx_mem_write(qts, SGX_SLOT + 0x94, SGX_SLOT + 0x19c);
+    sgx_mem_write(qts, SGX_SLOT + 0x19c, 1);
+    sgx_mem_write(qts, SGX_RENDER_INDEX, 0x580);
+    sgx_queue(qts, 0xf0, SGX_RENDER_JOB);
+    sgx_queue(qts, 0xf0, SGX_RENDER_JOB);
+    sgx_kick(qts);
+    /* a record holds the stamp before the job, so completion stores one more */
+    g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 8);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_RENDER_INDEX + 4), ==, 0x580);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_CMD_INDEX + 4), ==, 2);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_SLOT + 0x19c), ==, 0);
+    g_assert_cmpuint(sgx_counter(qts, "slots"), ==, 1);
+
+    /* a transfer packet keeps its size at +0x68 and its records at +0x70 */
+    sgx_mem_write(qts, SGX_XFER_RING + 0x68, 0x4c0);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x70, 1);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x74, 8);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x78, SGX_STAMP);
+    sgx_mem_write(qts, SGX_XFER_INDEX, 0x4c0);
+    sgx_queue(qts, 0xce, SGX_XFER_JOB);
+    sgx_kick(qts);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 9);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_XFER_INDEX + 4), ==, 0x4c0);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_CMD_INDEX + 4), ==, 3);
+    g_assert_cmpuint(sgx_counter(qts, "stamps"), ==, 2);
+
+    /* a corrupt packet size drops the rest of the ring instead of looping */
+    sgx_mem_write(qts, SGX_RENDER_RING + 0x580, 0);
+    sgx_mem_write(qts, SGX_RENDER_INDEX, 0x840);
+    sgx_queue(qts, 0xf0, SGX_RENDER_JOB);
+    sgx_kick(qts);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_RENDER_INDEX + 4), ==, 0x840);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 9);
+    qtest_quit(qts);
+}
+
+static void test_sgx_power_down(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    sgx_setup(qts);
+    sgx_kick(qts);
+    g_assert_cmphex(qtest_readl(qts, SGX_BASE + SGX_USE_IDLE), ==, 0);
+    sgx_queue(qts, 0x83, 1);
+    sgx_kick(qts);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_HOSTCTL + 4) & 8, ==, 8);
+    g_assert_cmphex(qtest_readl(qts, SGX_BASE + SGX_USE_IDLE), ==, 0xaaaaaaaa);
+    /* clocks report ungated and the bus idle, which the power down sequence polls */
+    g_assert_cmphex(qtest_readl(qts, SGX_BASE + 0x004), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, SGX_BASE + 0xca8), ==, 0);
+
+    /* power up again clears the running bit before its kick, and the microkernel sets it */
+    sgx_mem_write(qts, SGX_HOSTCTL, 0);
+    sgx_kick(qts);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_HOSTCTL) & 1, ==, 1);
+    g_assert_cmphex(qtest_readl(qts, SGX_BASE + SGX_USE_IDLE), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -2837,6 +3052,9 @@ int main(int argc, char **argv)
                    test_mt_reset_returns_to_rom);
     qtest_add_func("/fourscore-n90/spi/duplex-longer-than-fifo",
                    test_spi_duplex_longer_than_fifo);
+    qtest_add_func("/fourscore-n90/sgx/power-up", test_sgx_power_up);
+    qtest_add_func("/fourscore-n90/sgx/jobs-complete", test_sgx_jobs_complete);
+    qtest_add_func("/fourscore-n90/sgx/power-down", test_sgx_power_down);
 
     return g_test_run();
 }

@@ -21,6 +21,7 @@
 #include "hw/arm/s5l8930/cdma.h"
 #include "hw/arm/s5l8930/fmi.h"
 #include "hw/arm/s5l8930/uart.h"
+#include "hw/arm/s5l8930/sgx535.h"
 #include "qom/object.h"
 
 #define TYPE_S5L8930 "s5l8930"
@@ -88,6 +89,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930State, S5L8930)
 /* sdio host of the bcm4329 wi-fi chip, device tree /arm-io/sdio */
 #define S5L8930_SDIO_BASE       0x80000000
 #define S5L8930_SDIO_IRQ        38
+/* powervr sgx535, device tree /arm-io/sgx; it has its own mmu instead of a dart */
+#define S5L8930_SGX_BASE        0x85100000
+#define S5L8930_SGX_IRQ         47
 
 #define S5L8930_MAX_SHARED_IRQS 64
 
@@ -125,6 +129,7 @@ struct S5L8930State {
     S5L8930FMIState fmi;
     S5L8930SPIState spi[S5L8930_NUM_SPI];
     S5L8930I2SState i2s[S5L8930_NUM_I2S];
+    S5L8930SGXState sgx;
 
     /* provided by the board so ram size stays a machine property */
     MemoryRegion *dram;
