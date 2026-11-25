@@ -1,0 +1,431 @@
+/*
+ * vertex stage of the sgx535 software renderer: runs the vertex pds program and usse tasks per index,
+ * clips in homogeneous space, maps to the viewport and assembles every primitive type into triangles
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "pds-exec.h"
+#include "render-internal.h"
+
+#define MAX_POINT_SIZE 511.0f
+/* clip planes: w above the w clamp, near, far, then the user planes */
+enum { PLANE_W = 0, PLANE_NEAR = 1, PLANE_FAR = 2, PLANE_USER = 3, NPLANES = PLANE_USER + MAX_CLIP_PLANES };
+#define MAX_POLY (3 + NPLANES)
+
+/* the signed distance of v to a plane, inside when >= 0 */
+static float plane_dist(const Renderer *r, const Vertex *v, int plane)
+{
+    switch (plane) {
+    case PLANE_W:
+        /* the ta's w clamp word (1e-5 in every capture) keeps the divide finite */
+        return v->clip[3] - (r->ta.wclamp > 0.0f ? r->ta.wclamp : 1e-5f);
+    case PLANE_NEAR:
+        return v->clip[2] + v->clip[3];
+    case PLANE_FAR:
+        return v->clip[3] - v->clip[2];
+    default:
+        return v->dist[plane - PLANE_USER];
+    }
+}
+
+static uint32_t enabled_planes(const DrawState *ds)
+{
+    return 7u | ds->layout.clip_planes << PLANE_USER;
+}
+
+static void compute_outside(const Renderer *r, const DrawState *ds, Vertex *v)
+{
+    uint32_t planes = enabled_planes(ds);
+
+    v->outside = 0;
+    for (int p = 0; p < NPLANES; p++) {
+        if ((planes >> p & 1) && !(plane_dist(r, v, p) >= 0.0f)) {
+            v->outside |= 1u << p;
+        }
+    }
+}
+
+/* window position from the clip position; vertices outside the w plane are never drawn unclipped */
+static void project(const Renderer *r, Vertex *v)
+{
+    const float *vp = r->ta.viewport;
+    float w = v->clip[3];
+
+    if (w == 0.0f) {
+        w = 1e-30f;
+    }
+    v->w = w;
+    v->x = v->clip[0] / w * vp[1] + vp[0];
+    v->y = v->clip[1] / w * vp[3] + vp[2];
+    v->z = v->clip[2] / w * vp[5] + vp[4];
+}
+
+static uint32_t add_vertex(Renderer *r, const Vertex *v)
+{
+    if (r->nverts == r->cap_verts) {
+        uint32_t cap = r->cap_verts ? r->cap_verts * 2 : 1024;
+        Vertex *n = realloc(r->verts, (size_t)cap * sizeof(*n));
+
+        if (!n) {
+            return UINT32_MAX;
+        }
+        r->verts = n;
+        r->cap_verts = cap;
+    }
+    r->verts[r->nverts] = *v;
+    return r->nverts++;
+}
+
+static bool add_prim(Renderer *r, uint32_t a, uint32_t b, uint32_t c, uint32_t provoking, uint32_t draw,
+                     bool always_front)
+{
+    if (r->nprims == r->cap_prims) {
+        uint32_t cap = r->cap_prims ? r->cap_prims * 2 : 256;
+        Prim *n = realloc(r->prims, (size_t)cap * sizeof(*n));
+
+        if (!n) {
+            return false;
+        }
+        r->prims = n;
+        r->cap_prims = cap;
+    }
+    r->prims[r->nprims] = (Prim){ .v = { a, b, c }, .provoking = provoking, .draw = draw,
+                                  .always_front = always_front };
+    r->nprims++;
+    return true;
+}
+
+/* one vertex through the vertex pds program and its usse tasks */
+static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t index, Vertex *out)
+{
+    PDSResult res;
+    USSEState st;
+    uint32_t tasks[PDS_MAX_EVENTS], ntasks = 0;
+
+    if (!pds_run(r->mem, vpds, VDM_DATA_WORDS, index, 0, &res)) {
+        note_error(r, "vertex program %#x did not run", vpds);
+        return false;
+    }
+    usse_state_init(&st);
+    st.env = &r->env;
+    memcpy(st.sa, r->sa, sizeof(st.sa));
+    for (uint32_t i = 0; i < res.count; i++) {
+        const PDSEvent *e = &res.ev[i];
+
+        if (e->dest == PDS_DOUTD) {
+            uint32_t n = (e->w[1] & 0xff) + 1, reg = e->w[1] >> 8 & DOUTD_REG_MASK;
+            uint32_t addr = e->w[0] + (e->x2 ? e->w[2] : 0);
+
+            if (reg + n > USSE_REGS || !sgx_mem_read(r->mem, addr, &st.pa[reg], n * 4)) {
+                note_error(r, "vertex fetch at %#x failed", addr);
+                return false;
+            }
+        } else if (e->dest == PDS_DOUTU) {
+            tasks[ntasks++] = e->w[0];
+        }
+    }
+    for (uint32_t i = 0; i < ntasks; i++) {
+        const USSEProgram *code = load_program(r, tasks[i]);
+        USSEStatus s;
+
+        if (!code) {
+            note_error(r, "vertex code %#x unreadable", usse_task_address(r->job, tasks[i]));
+            return false;
+        }
+        s = usse_run(&st, code);
+        if (s != USSE_OK) {
+            note_error(r, "vertex usse %#x: %s (insn %u word %016llx)", usse_task_address(r->job, tasks[i]),
+                       usse_status_name(s), st.fault_pc, (unsigned long long)st.fault_word);
+            return false;
+        }
+    }
+    memset(out, 0, sizeof(*out));
+    for (int k = 0; k < 4; k++) {
+        out->clip[k] = as_float(st.o[k]);
+    }
+    for (int i = 0; i < MAX_VARYINGS; i++) {
+        out->var[i] = as_float(st.o[4 + i]);
+    }
+    for (int k = 0; k < MAX_CLIP_PLANES; k++) {
+        out->dist[k] = as_float(st.clip[k]);
+    }
+    out->psize = ds->layout.psize >= 0 ? as_float(st.o[ds->layout.psize]) : 1.0f;
+    compute_outside(r, ds, out);
+    project(r, out);
+    return true;
+}
+
+static void lerp_vertex(const Vertex *a, const Vertex *b, float t, Vertex *out)
+{
+    for (int k = 0; k < 4; k++) {
+        out->clip[k] = a->clip[k] + (b->clip[k] - a->clip[k]) * t;
+    }
+    for (int i = 0; i < MAX_VARYINGS; i++) {
+        out->var[i] = a->var[i] + (b->var[i] - a->var[i]) * t;
+    }
+    for (int k = 0; k < MAX_CLIP_PLANES; k++) {
+        out->dist[k] = a->dist[k] + (b->dist[k] - a->dist[k]) * t;
+    }
+    out->pc[0] = a->pc[0] + (b->pc[0] - a->pc[0]) * t;
+    out->pc[1] = a->pc[1] + (b->pc[1] - a->pc[1]) * t;
+    out->psize = a->psize + (b->psize - a->psize) * t;
+}
+
+/* sutherland hodgman against every plane some vertex is outside of; the polygon's vertices are pool
+ * indices, new ones are appended to the pool */
+static uint32_t clip_polygon(Renderer *r, uint32_t planes, uint32_t *poly, uint32_t n)
+{
+    uint32_t tmp[MAX_POLY];
+
+    for (int p = 0; p < NPLANES && n; p++) {
+        uint32_t m = 0;
+
+        if (!(planes >> p & 1)) {
+            continue;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t ia = poly[i], ib = poly[(i + 1) % n];
+            float da = plane_dist(r, &r->verts[ia], p), db = plane_dist(r, &r->verts[ib], p);
+
+            if (da >= 0.0f) {
+                tmp[m++] = ia;
+            }
+            if ((da >= 0.0f) != (db >= 0.0f) && m < MAX_POLY) {
+                Vertex v;
+                uint32_t idx;
+
+                lerp_vertex(&r->verts[ia], &r->verts[ib], da / (da - db), &v);
+                project(r, &v);
+                idx = add_vertex(r, &v);
+                if (idx == UINT32_MAX) {
+                    return 0;
+                }
+                tmp[m++] = idx;
+            }
+            if (m >= MAX_POLY) {
+                break;
+            }
+        }
+        memcpy(poly, tmp, m * sizeof(*poly));
+        n = m;
+    }
+    return n;
+}
+
+static bool emit_triangle(Renderer *r, uint32_t draw, uint32_t a, uint32_t b, uint32_t c)
+{
+    uint32_t oa = r->verts[a].outside, ob = r->verts[b].outside, oc = r->verts[c].outside;
+    uint32_t poly[MAX_POLY] = { a, b, c }, n;
+
+    if (oa & ob & oc) {
+        return true;  /* wholly outside one plane */
+    }
+    if (!(oa | ob | oc)) {
+        return add_prim(r, a, b, c, c, draw, false);
+    }
+    n = clip_polygon(r, oa | ob | oc, poly, 3);
+    for (uint32_t i = 1; i + 1 < n; i++) {
+        /* the last vertex of the original triangle keeps providing flat inputs */
+        if (!add_prim(r, poly[0], poly[i], poly[i + 1], c, draw, false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* a vertex copy moved in window space, for the corners of lines and points */
+static uint32_t corner(Renderer *r, uint32_t src, float x, float y, float pcx, float pcy)
+{
+    Vertex v = r->verts[src];
+
+    v.x = x;
+    v.y = y;
+    v.pc[0] = pcx;
+    v.pc[1] = pcy;
+    v.outside = 0;
+    return add_vertex(r, &v);
+}
+
+static bool emit_quad(Renderer *r, uint32_t draw, const uint32_t c[4], uint32_t provoking)
+{
+    for (int i = 0; i < 4; i++) {
+        if (c[i] == UINT32_MAX) {
+            return false;
+        }
+    }
+    return add_prim(r, c[0], c[1], c[3], provoking, draw, true) &&
+           add_prim(r, c[0], c[3], c[2], provoking, draw, true);
+}
+
+/* a line as the rectangle of its width around the segment, offset along the minor axis (gl's non
+ * antialiased wide line); the hardware's diamond exit rule for width 1 is approximated by it */
+static bool emit_line(Renderer *r, const DrawState *ds, uint32_t draw, uint32_t a, uint32_t b)
+{
+    uint32_t poly[MAX_POLY] = { a, b }, n = 2, planes = r->verts[a].outside | r->verts[b].outside;
+    float width = (float)(ds->isp[0][1] >> 8 & 0xff) / 16.0f;
+
+    if (r->verts[a].outside & r->verts[b].outside) {
+        return true;
+    }
+    if (planes) {
+        /* a segment is a two vertex polygon whose closing edge clips the same points */
+        n = clip_polygon(r, planes, poly, 2);
+        if (n < 2) {
+            return true;
+        }
+    }
+    width = width < 1.0f ? 1.0f : width;
+    const Vertex *va = &r->verts[poly[0]], *vb = &r->verts[poly[1]];
+    float dx = vb->x - va->x, dy = vb->y - va->y, ox = 0.0f, oy = 0.0f;
+    float ax = va->x, ay = va->y, bx = vb->x, by = vb->y;
+    uint32_t ia = poly[0], ib = poly[1], c[4];
+
+    if (fabsf(dx) >= fabsf(dy)) {
+        oy = width / 2.0f;
+    } else {
+        ox = width / 2.0f;
+    }
+    c[0] = corner(r, ia, ax - ox, ay - oy, 0, 0);
+    c[1] = corner(r, ia, ax + ox, ay + oy, 0, 0);
+    c[2] = corner(r, ib, bx - ox, by - oy, 0, 0);
+    c[3] = corner(r, ib, bx + ox, by + oy, 0, 0);
+    return emit_quad(r, draw, c, b);
+}
+
+/* a point as the square [c - size/2, c + size/2), its sprite coordinate running 0 to 1 from the top left */
+static bool emit_point(Renderer *r, uint32_t draw, uint32_t v)
+{
+    const Vertex *p = &r->verts[v];
+    float size = p->psize, h, x, y;
+    uint32_t c[4];
+
+    if (p->outside) {
+        return true;
+    }
+    size = !(size >= 1.0f) ? 1.0f : (size > MAX_POINT_SIZE ? MAX_POINT_SIZE : size);
+    h = size / 2.0f;
+    x = p->x;
+    y = p->y;
+    c[0] = corner(r, v, x - h, y - h, 0, 0);
+    c[1] = corner(r, v, x + h, y - h, 1, 0);
+    c[2] = corner(r, v, x - h, y + h, 0, 1);
+    c[3] = corner(r, v, x + h, y + h, 1, 1);
+    return emit_quad(r, draw, c, v);
+}
+
+static bool read_indices(Renderer *r, const uint32_t w[6], uint32_t count, uint32_t *indices)
+{
+    uint32_t isize = w[2] >> 24 & 1 ? 4 : 2;
+    uint8_t *raw = malloc((size_t)count * isize);
+
+    if (!raw || !sgx_mem_read(r->mem, w[1] & ~3u, raw, (size_t)count * isize)) {
+        note_error(r, "index buffer at %#x unreadable", w[1] & ~3u);
+        free(raw);
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (isize == 2) {
+            uint16_t v;
+
+            memcpy(&v, raw + 2 * i, 2);
+            indices[i] = v;
+        } else {
+            memcpy(&indices[i], raw + 4 * i, 4);
+        }
+        if (indices[i] >= MAX_INDEX) {
+            note_error(r, "index %u out of range", indices[i]);
+            free(raw);
+            return false;
+        }
+    }
+    free(raw);
+    return true;
+}
+
+bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6])
+{
+    const DrawState *ds = &r->draws[draw_id];
+    uint32_t prim = w[0] >> 26 & 3, count = w[0] & 0x3fffff, vpds = (w[4] & 0x0fffffffu) << 4;
+    bool fan = prim == PRIM_LIST && (w[0] >> 28 & 1);
+    uint32_t min_count = prim == PRIM_POINTS ? 1 : (prim == PRIM_LINES ? 2 : 3);
+    uint32_t *indices, *slots;
+    bool ok = true;
+
+    if (count < min_count) {
+        return true;  /* nothing to draw */
+    }
+    if (count > MAX_INDEX * 4) {
+        note_error(r, "draw of %u indices is too large", count);
+        return false;
+    }
+    indices = malloc((size_t)count * sizeof(*indices));
+    slots = malloc((size_t)count * sizeof(*slots));
+    if (!indices || !slots || !read_indices(r, w, count, indices)) {
+        free(indices);
+        free(slots);
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t idx = indices[i];
+
+        if (r->vcache_stamp[idx] != draw_id + 1) {
+            Vertex v;
+            uint32_t slot;
+
+            if (!run_vertex(r, ds, vpds, idx, &v) || (slot = add_vertex(r, &v)) == UINT32_MAX) {
+                free(indices);
+                free(slots);
+                return false;
+            }
+            r->vcache_slot[idx] = slot;
+            r->vcache_stamp[idx] = draw_id + 1;
+        }
+        slots[i] = r->vcache_slot[idx];
+    }
+    if (getenv("SGX_RENDER_VERBOSE")) {
+        /* a one line summary per draw: enough to see where a draw lands */
+        const Vertex *v0 = &r->verts[slots[0]], *v1 = &r->verts[slots[count > 2 ? 2 : 0]];
+
+        fprintf(stderr, "sgx render: draw %u pds %#x prim %u count %u ispa %08x outsel %08x tsp %08x v0 (%.1f %.1f "
+                "%.2f w %.2f) v2 (%.1f %.1f) var0 %.3f %.3f %.3f %.3f\n", draw_id, vpds, prim, count, ds->isp[0][0],
+                r->ta.output_select, r->ta.tsp[0], v0->x, v0->y, v0->z, v0->w, v1->x, v1->y, v0->var[0], v0->var[1],
+                v0->var[2], v0->var[3]);
+    }
+    switch (prim) {
+    case PRIM_LIST:
+        if (fan) {
+            for (uint32_t i = 1; ok && i + 1 < count; i++) {
+                ok = emit_triangle(r, draw_id, slots[0], slots[i], slots[i + 1]);
+            }
+        } else {
+            for (uint32_t i = 0; ok && i + 2 < count; i += 3) {
+                ok = emit_triangle(r, draw_id, slots[i], slots[i + 1], slots[i + 2]);
+            }
+        }
+        break;
+    case PRIM_STRIP:
+        /* odd triangles swap their first two vertices so every triangle keeps the strip's winding */
+        for (uint32_t i = 0; ok && i + 2 < count; i++) {
+            ok = i & 1 ? emit_triangle(r, draw_id, slots[i + 1], slots[i], slots[i + 2])
+                       : emit_triangle(r, draw_id, slots[i], slots[i + 1], slots[i + 2]);
+        }
+        break;
+    case PRIM_LINES:
+        for (uint32_t i = 0; ok && i + 1 < count; i += 2) {
+            ok = emit_line(r, ds, draw_id, slots[i], slots[i + 1]);
+        }
+        break;
+    case PRIM_POINTS:
+        for (uint32_t i = 0; ok && i < count; i++) {
+            ok = emit_point(r, draw_id, slots[i]);
+        }
+        break;
+    }
+    if (!ok) {
+        note_error(r, "out of memory assembling draw %u", draw_id);
+    }
+    free(indices);
+    free(slots);
+    return ok;
+}

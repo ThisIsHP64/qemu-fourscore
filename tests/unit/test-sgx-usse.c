@@ -203,17 +203,299 @@ static void test_sopwm_mask(void)
     g_assert_cmphex(st.o[0], ==, 0xff0000ff);
 }
 
+
+/* nop [end], appended after forms that have no end bit of their own */
+#define NOP_END W(0x00000000, 0xf8040140)
+
+/* movc.ltz.u8 r3, r0, r1, r2: per signed byte (hwt_p2: 0x00ff8001 takes bytes 1 and 2 from s1) */
+static void test_movc_u8(void)
+{
+    static const uint64_t code[] = { W(0x00600082, 0x28640100) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[0] = 0x00ff8001;
+    st.r[1] = 0x11111111;
+    st.r[2] = 0x22222222;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.r[3], ==, 0x22111122);
+}
+
+/* the transition renders' pck.c10.c10 i0, pa0, pa1 [dmask=15]: channels alternate src1, src2 */
+static void test_pck_c10(void)
+{
+    static const uint64_t code[] = { W(0xa0040001, 0x40881fff), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[0] = 0x0ff | 0x80 << 10 | 0x10 << 20;
+    st.pa[1] = 0x040;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.r[124] & 0x3fffffff, ==, 0x0ff | 0x040 << 10 | 0x0ff << 20);
+}
+
+/* pck.f16.f32 r1, r0, #0 [dmask=3] truncates (hwt_p4: 1 + 3 * 2^-12 gives 1.0) */
+static void test_pck_f16_truncates(void)
+{
+    static const uint64_t code[] = { W(0x20200000, 0x40011d4c), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[0] = f2u(1.0f + 3.0f / 4096.0f);
+    st.r[1] = 0xdead0000;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.r[1], ==, 0xdead3c00);
+}
+
+/* frcp r4, r0 and fsin r4, r0 (quarter turns) */
+static void test_scalar(void)
+{
+    static const uint64_t rcp[] = { W(0x00800000, 0x08240000) };
+    static const uint64_t sin[] = { W(0x00800000, 0x08250200) };
+    USSEProgram prog = prog_of(rcp, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[0] = f2u(4.0f);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmpfloat(u2f(st.r[4]), ==, 0.25f);
+    prog = prog_of(sin, 1);
+    st.r[0] = f2u(1.0f);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmpfloat(fabsf(u2f(st.r[4]) - 1.0f), <, 1e-6f);
+}
+
+/* fminmax r4, r0, r1, r2 = min(max(s0, s1), s2) (hwt_p4) */
+static void test_fminmax(void)
+{
+    static const uint64_t code[] = { W(0x00800082, 0x18040200) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[0] = f2u(3.0f);
+    st.r[1] = f2u(1.0f);
+    st.r[2] = f2u(2.0f);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmpfloat(u2f(st.r[4]), ==, 2.0f);
+}
+
+/* test.fsub.lt p0, r0, r1 then (p0) mov r2, r3 [end] */
+static void test_test_predicate(void)
+{
+    static const uint64_t code[] = { W(0x00038001, 0x48081781), W(0x20400180, 0x29250000) };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[0] = f2u(1.0f);
+    st.r[1] = f2u(2.0f);
+    st.r[2] = 7;
+    st.r[3] = 9;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_true(st.p[0]);
+    g_assert_cmpuint(st.r[2], ==, 9);
+    st.r[0] = f2u(2.0f);
+    st.r[2] = 7;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_false(st.p[0]);
+    g_assert_cmpuint(st.r[2], ==, 7);
+}
+
+/* a do while loop: fmad r0, r0, c52, c52; test.fsub.lt p0, r0, r1; (p0) br #-2; mov r2, r0 [end] */
+static void test_branch_loop(void)
+{
+    static const uint64_t code[] = {
+        W(0x50001a34, 0x00030000),
+        W(0x00038001, 0x48081781),
+        W(0x0003fffe, 0xf9000040),
+        W(0x20400000, 0x28250000),
+    };
+    USSEProgram prog = prog_of(code, 4);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[1] = f2u(3.0f);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmpfloat(u2f(st.r[2]), ==, 3.0f);
+}
+
+/* phas.i #2 then nop [end]: the next phase runs from instruction 2 */
+static void test_phases(void)
+{
+    static const uint64_t code[] = { W(0x00000002, 0xfa440000), NOP_END, W(0x60001a00, 0x28270000) };
+    USSEProgram prog = prog_of(code, 3);
+    USSEState st;
+
+    usse_state_init(&st);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmpfloat(u2f(st.r[0]), ==, 1.0f);
+}
+
+/* the driver's discard atst8 pa0, p0.nw, pa0, sa3, sa4 [end] kills unless p1 holds */
+static void test_atst8_kill(void)
+{
+    static const uint64_t code[] = { W(0xf0000184, 0xf9340406) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.sa[4] = 0x8000ee00;  /* alpha function always */
+    st.p[1] = true;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_false(st.killed);
+    st.p[1] = false;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_true(st.killed);
+}
+
+/* and r1, r0, #0xff00 [rot=16] = r0 & 0xff000000 (hwt_p7) */
+static void test_bitwise_rotated_immediate(void)
+{
+    static const uint64_t code[] = { W(0x203f8000, 0x50250430) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[0] = 0xffffffff;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.r[1], ==, 0xff000000);
+}
+
+/* fmad16 r3, r0, r0, r1 rounds to nearest (hwt_p7: (1 + 23 * 2^-10)^2 = 0x3c2f) */
+static void test_fmad16_rounds(void)
+{
+    static const uint64_t code[] = { W(0x00600001, 0x30000000), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[0] = 0x3c173c17;
+    st.r[1] = 0;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.r[3], ==, 0x3c2f3c2f);
+}
+
+/* ima32 r2, r0, r1, #0: the low word of the product (hwt_int) */
+static void test_ima32(void)
+{
+    static const uint64_t code[] = { W(0x20400080, 0xd0050000) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[0] = 0x12345678;
+    st.r[1] = 0x09abcdef;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.r[2], ==, 0xe242d208);
+}
+
+static bool word_read(void *opaque, uint32_t dva, void *buf, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        ((uint8_t *)buf)[i] = (uint8_t)(dva + i);
+    }
+    (void)opaque;
+    return true;
+}
+
+/* ld.a.d r1, r0, #2 reads the dword at base + 4 * 3 (ISA.md "Address") */
+static void test_load(void)
+{
+    static const uint64_t code[] = { W(0xa0200100, 0xe8030000), NOP_END };
+    SGXMem mem = { .read = word_read };
+    USSEEnv env = { .mem = &mem };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.env = &env;
+    st.r[0] = 0x100;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.r[1], ==, 0x0f0e0d0c);
+}
+
+static USSESampleRequest last_req;
+
+static bool fake_sample(void *opaque, const USSESampleRequest *req, uint32_t out[4], uint32_t *count)
+{
+    last_req = *req;
+    out[0] = f2u(req->coord[0] + req->coord[1]);
+    *count = 1;
+    (void)opaque;
+    return true;
+}
+
+/* smp.2d r4, r0, sa0 then nop [end]: one instance samples level 0, a quad gets its gradients */
+static void test_sample_gradients(void)
+{
+    static const uint64_t code[] = { W(0xe0800000, 0xe0011400), NOP_END };
+    USSEEnv env = { .sample = fake_sample };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState lanes[USSE_QUAD], *ptr[USSE_QUAD];
+    uint32_t fault;
+
+    for (uint32_t l = 0; l < USSE_QUAD; l++) {
+        usse_state_init(&lanes[l]);
+        ptr[l] = &lanes[l];
+    }
+    lanes[0].env = &env;
+    lanes[0].r[0] = f2u(0.5f);
+    lanes[0].r[1] = f2u(0.25f);
+    g_assert_cmpint(usse_run(&lanes[0], &prog), ==, USSE_OK);
+    g_assert_false(last_req.has_grad);
+    g_assert_cmpfloat(u2f(lanes[0].r[4]), ==, 0.75f);
+    for (uint32_t l = 0; l < USSE_QUAD; l++) {
+        lanes[l].env = &env;
+        lanes[l].lane = l;
+        memcpy(lanes[l].quad, ptr, sizeof(ptr));
+        lanes[l].r[0] = f2u(0.25f * (float)(l & 1));
+        lanes[l].r[1] = f2u(0.5f * (float)(l >> 1));
+    }
+    g_assert_cmpint(usse_run_quad(ptr, &prog, &fault), ==, USSE_OK);
+    g_assert_true(last_req.has_grad);
+    g_assert_cmpfloat(last_req.grad[0], ==, 0.25f);
+    g_assert_cmpfloat(last_req.grad[4], ==, 0.5f);
+    g_assert_cmpfloat(last_req.grad[1], ==, 0.0f);
+}
+
+/* fdsx r0, pa0, pa0 over a quad whose pa0 grows by 2 per column */
+static void test_derivative(void)
+{
+    static const uint64_t code[] = { W(0xa0000000, 0x20040000) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState lanes[USSE_QUAD], *ptr[USSE_QUAD];
+    uint32_t fault;
+
+    for (uint32_t l = 0; l < USSE_QUAD; l++) {
+        usse_state_init(&lanes[l]);
+        ptr[l] = &lanes[l];
+    }
+    for (uint32_t l = 0; l < USSE_QUAD; l++) {
+        lanes[l].lane = l;
+        memcpy(lanes[l].quad, ptr, sizeof(ptr));
+        lanes[l].pa[0] = f2u(2.0f * (float)(l & 1) + 10.0f * (float)(l >> 1));
+    }
+    g_assert_cmpint(usse_run_quad(ptr, &prog, &fault), ==, USSE_OK);
+    for (uint32_t l = 0; l < USSE_QUAD; l++) {
+        g_assert_cmpfloat(u2f(lanes[l].r[0]), ==, 2.0f);
+    }
+}
+
 static void test_unsupported_is_reported(void)
 {
-    /* a movc word is not modelled: the run must fail cleanly and name the word */
-    static const uint64_t code[] = { W(0x00000000, 0x28851101), W(0x90000000, 0x81848a1d) };
+    /* hw 16 (bilin and its kin) is never emitted for this family: the run must fail cleanly and name the word */
+    static const uint64_t code[] = { W(0x00000000, 0xb0000000), W(0x90000000, 0x81848a1d) };
     USSEProgram prog = prog_of(code, 2);
     USSEState st;
 
     usse_state_init(&st);
     g_assert_cmpint(usse_run(&st, &prog), ==, USSE_ERR_UNSUPPORTED);
     g_assert_cmpuint(st.fault_pc, ==, 0);
-    g_assert_cmphex(st.fault_word, ==, W(0x00000000, 0x28851101));
+    g_assert_cmphex(st.fault_word, ==, W(0x00000000, 0xb0000000));
 }
 
 static bool mem_read(void *opaque, uint32_t dva, void *buf, size_t len)
@@ -233,9 +515,9 @@ static void test_program_load_stops_at_end(void)
     SGXMem mem = { .opaque = (void *)code, .read = mem_read };
     USSEProgram prog;
 
-    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000), ==, USSE_OK);
+    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000), ==, USSE_OK);
     g_assert_cmpuint(prog.count, ==, 1);
-    g_assert_cmpint(usse_program_load(&prog, &mem, 0x2000), ==, USSE_ERR_FETCH);
+    g_assert_cmpint(usse_program_load(&prog, &mem, 0x2000, 0x2000), ==, USSE_ERR_FETCH);
 }
 
 /* end of tile program 0x94000560 (render 99): limm loads, then emit.t0 sends the pixel back end state words */
@@ -269,6 +551,21 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/label-two-channel", test_label_two_channel);
     g_test_add_func("/sgx/usse/indexed-source", test_indexed_source);
     g_test_add_func("/sgx/usse/sopwm-mask", test_sopwm_mask);
+    g_test_add_func("/sgx/usse/movc-u8", test_movc_u8);
+    g_test_add_func("/sgx/usse/pck-c10", test_pck_c10);
+    g_test_add_func("/sgx/usse/pck-f16-truncates", test_pck_f16_truncates);
+    g_test_add_func("/sgx/usse/scalar", test_scalar);
+    g_test_add_func("/sgx/usse/fminmax", test_fminmax);
+    g_test_add_func("/sgx/usse/test-predicate", test_test_predicate);
+    g_test_add_func("/sgx/usse/branch-loop", test_branch_loop);
+    g_test_add_func("/sgx/usse/phases", test_phases);
+    g_test_add_func("/sgx/usse/atst8-kill", test_atst8_kill);
+    g_test_add_func("/sgx/usse/bitwise-rotated-immediate", test_bitwise_rotated_immediate);
+    g_test_add_func("/sgx/usse/fmad16-rounds", test_fmad16_rounds);
+    g_test_add_func("/sgx/usse/ima32", test_ima32);
+    g_test_add_func("/sgx/usse/load", test_load);
+    g_test_add_func("/sgx/usse/sample-gradients", test_sample_gradients);
+    g_test_add_func("/sgx/usse/derivative", test_derivative);
     g_test_add_func("/sgx/usse/unsupported", test_unsupported_is_reported);
     g_test_add_func("/sgx/usse/program-load", test_program_load_stops_at_end);
     g_test_add_func("/sgx/usse/end-of-tile-emit-log", test_end_of_tile_emit_log);

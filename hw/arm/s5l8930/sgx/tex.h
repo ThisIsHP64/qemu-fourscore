@@ -1,0 +1,72 @@
+/*
+ * texture unit of the sgx535 software renderer: decodes the textures a render samples (formats, layouts,
+ * mip chains, cube faces) and samples them with the filter and wrap modes of their control words.
+ *
+ * the control words are the 535's own (docs/sgx535.md "Phase 7"): T0 wrap, filter and mip fields (the stride
+ * of a linear texture), T1 format, layout and size, T2 the base address, T3 the sample's half.
+ * results are what the 535 returns into the pa or temporary registers: one register of bytes for the 8 bit
+ * per channel formats (B, G, R, A from byte 0, whatever order memory holds), the raw bits for the f16 and
+ * f32 formats, the raw two channel and one channel values for formats 0x07 and 0x00
+ */
+#ifndef HW_ARM_S5L8930_SGX_TEX_H
+#define HW_ARM_S5L8930_SGX_TEX_H
+
+#include <pthread.h>
+#include "sgx-mem.h"
+#include "usse-exec.h"
+
+#define TEX_MAX_LEVELS 13
+#define TEX_MAX_FACES 6
+
+enum {
+    TEXFMT_8 = 0x00, TEXFMT_ARGB4444 = 0x02, TEXFMT_ARGB1555 = 0x04, TEXFMT_RGB565 = 0x05, TEXFMT_88 = 0x07,
+    TEXFMT_F16 = 0x0b, TEXFMT_BGRA8888 = 0x0c, TEXFMT_RGBA8888 = 0x0d, TEXFMT_F16X2 = 0x11, TEXFMT_F32 = 0x12,
+    TEXFMT_DXT1 = 0x14, TEXFMT_DXT3 = 0x15, TEXFMT_DXT5 = 0x16, TEXFMT_PVRTC2 = 0x17, TEXFMT_PVRTC4 = 0x18,
+    TEXFMT_PVRTCII2 = 0x19, TEXFMT_PVRTCII4 = 0x1a, TEXFMT_ETC1 = 0x1b, TEXFMT_YUY2 = 0x1c, TEXFMT_UYVY = 0x1d,
+};
+
+enum { TEXLAYOUT_TWIDDLED = 0, TEXLAYOUT_1 = 1, TEXLAYOUT_CUBE = 2, TEXLAYOUT_LINEAR = 3, TEXLAYOUT_SURFACE = 4 };
+
+typedef struct SGXTexture {
+    uint32_t words[4];
+    uint32_t format, layout, address;
+    uint32_t width, height;      /* level 0 */
+    uint32_t pitch;              /* texels per row of a linear or surface texture */
+    uint32_t levels, faces;
+    bool filterable;             /* bytes that filter per channel; false for the raw float formats */
+    bool min_linear, mag_linear, mip_linear, mipmapped;
+    uint32_t wrap_s, wrap_t, wrap_r;  /* 0 repeat, 1 mirrored repeat, 2 clamp to edge, 3 mirror once */
+    float lod_bias;
+    uint32_t *data[TEX_MAX_FACES][TEX_MAX_LEVELS];  /* decoded texels, one word each */
+} SGXTexture;
+
+#define TEX_CACHE_MAX 1024
+
+/* the decoded textures of one render keyed by their control words. lookups take no lock: entries are only
+ * appended and the count is published after the entry, so the pixel threads can decode a texture that only
+ * a dependent sample names (an smp reads its words from registers) */
+typedef struct SGXTexCache {
+    SGXTexture *tex[TEX_CACHE_MAX];
+    uint32_t count;
+    pthread_mutex_t lock;
+    const SGXMem *mem;
+} SGXTexCache;
+
+void sgx_tex_cache_init(SGXTexCache *c, const SGXMem *mem);
+void sgx_tex_cache_free(SGXTexCache *c);
+
+/* the decoded texture of four control words, decoding it on first use; null when it cannot be decoded,
+ * with the reason in err */
+const SGXTexture *sgx_tex_get(SGXTexCache *c, const uint32_t words[4], char *err, size_t errlen);
+
+/* samples like the hardware's texture unit; out gets the result registers, count how many */
+bool sgx_tex_sample(const SGXTexture *t, const USSESampleRequest *req, uint32_t out[4], uint32_t *count);
+
+/* index of texel (x, y) in a twiddled w x h texture, in texels from its base */
+size_t sgx_twiddle_index(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+
+/* decoders exposed for the unit tests: a pvrtc texture of w x h texels into bgra words */
+void sgx_tex_decode_pvrtc(const uint8_t *src, uint32_t w, uint32_t h, bool two_bpp, uint32_t *out);
+void sgx_tex_decode_etc1_block(const uint8_t block[8], uint32_t out[16]);
+
+#endif

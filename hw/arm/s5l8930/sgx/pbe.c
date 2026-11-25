@@ -16,6 +16,40 @@ static bool row_store(const SGXMem *mem, uint32_t dva, uint32_t *pix, size_t byt
     return sgx_mem_write(mem, dva, pix, bytes);
 }
 
+/* r and b trade places: the renderer's frame is bgra, a swapped surface holds rgba bytes */
+static uint32_t swap_rb(uint32_t v)
+{
+    return (v & 0xff00ff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
+}
+
+static bool row_load_swap(const SGXMem *mem, uint32_t dva, uint32_t *pix, size_t bytes)
+{
+    if (!sgx_mem_read(mem, dva, pix, bytes)) {
+        return false;
+    }
+    for (size_t i = 0; i < bytes / 4; i++) {
+        pix[i] = swap_rb(pix[i]);
+    }
+    return true;
+}
+
+static bool row_store_swap(const SGXMem *mem, uint32_t dva, uint32_t *pix, size_t bytes)
+{
+    uint32_t buf[64];
+
+    for (size_t done = 0; done < bytes; done += sizeof(buf)) {
+        size_t n = bytes - done < sizeof(buf) ? bytes - done : sizeof(buf);
+
+        for (size_t i = 0; i < n / 4; i++) {
+            buf[i] = swap_rb(pix[done / 4 + i]);
+        }
+        if (!sgx_mem_write(mem, dva + (uint32_t)done, buf, n)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool transfer(const SGXMem *mem, uint32_t target, uint32_t width, uint32_t height, uint32_t y0,
                      uint32_t y1, uint32_t *pixels, RowFn fn)
 {
@@ -69,18 +103,21 @@ static bool linear_transfer(const SGXMem *mem, uint32_t target, uint32_t pitch, 
 bool sgx_pbe_surface_load(const SGXMem *mem, uint32_t word2, uint32_t target, uint32_t width,
                           uint32_t height, uint32_t y0, uint32_t y1, uint32_t *pixels)
 {
+    RowFn fn = sgx_pbe_swaps_rb(word2) ? row_load_swap : row_load;
+
     if (sgx_pbe_is_linear(word2)) {
-        return linear_transfer(mem, target, sgx_pbe_pitch(word2), width, height, y0, y1, pixels, row_load);
+        return linear_transfer(mem, target, sgx_pbe_pitch(word2), width, height, y0, y1, pixels, fn);
     }
-    return sgx_pbe_load(mem, target, width, height, y0, y1, pixels);
+    return transfer(mem, target, width, height, y0, y1, pixels, fn);
 }
 
 bool sgx_pbe_surface_store(const SGXMem *mem, uint32_t word2, uint32_t target, uint32_t width,
                            uint32_t height, uint32_t y0, uint32_t y1, const uint32_t *pixels)
 {
+    RowFn fn = sgx_pbe_swaps_rb(word2) ? row_store_swap : row_store;
+
     if (sgx_pbe_is_linear(word2)) {
-        return linear_transfer(mem, target, sgx_pbe_pitch(word2), width, height, y0, y1,
-                               (uint32_t *)pixels, row_store);
+        return linear_transfer(mem, target, sgx_pbe_pitch(word2), width, height, y0, y1, (uint32_t *)pixels, fn);
     }
-    return sgx_pbe_store(mem, target, width, height, y0, y1, pixels);
+    return transfer(mem, target, width, height, y0, y1, (uint32_t *)pixels, fn);
 }

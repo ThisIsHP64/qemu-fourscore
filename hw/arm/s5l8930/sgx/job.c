@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 #include "job.h"
 #include "pds-exec.h"
@@ -7,21 +8,23 @@
 #define MAX_PIXEL_ROWS 16
 
 /* runs one end of tile candidate and returns how many pbe words it emitted (0 on any failure) */
-static uint32_t end_of_tile_words(const SGXMem *mem, uint32_t code_va, uint32_t words[USSE_EMIT_LOG])
+static uint32_t end_of_tile_words(const SGXMem *mem, uint32_t code_base, uint32_t code_va,
+                                  uint32_t words[USSE_EMIT_LOG])
 {
-    USSEProgram prog;
+    USSEProgram *prog = malloc(sizeof(*prog));
     USSEState st;
-    uint32_t n;
+    uint32_t n = 0;
 
-    if (usse_program_load(&prog, mem, code_va) != USSE_OK) {
+    if (!prog || usse_program_load(prog, mem, code_base, code_va) != USSE_OK) {
+        free(prog);
         return 0;
     }
     usse_state_init(&st);
-    if (usse_run(&st, &prog) != USSE_OK) {
-        return 0;
+    if (usse_run(&st, prog) == USSE_OK) {
+        n = st.emit_word_count;
+        memcpy(words, st.emit_words, n * sizeof(words[0]));
     }
-    n = st.emit_word_count;
-    memcpy(words, st.emit_words, n * sizeof(words[0]));
+    free(prog);
     return n;
 }
 
@@ -49,8 +52,9 @@ bool sgx_job_from_packet(const SGXMem *mem, uint32_t packet, const uint32_t code
     for (uint32_t i = 0; i < pds.count; i++) {
         uint32_t n;
 
-        n = end_of_tile_words(mem, job->code_base[pds.ev[i].w[0] & 0xf] + (pds.ev[i].w[0] >> 4 & 0x1fff),
-                              words);
+        uint32_t base = job->code_base[pds.ev[i].w[0] & 0xf];
+
+        n = end_of_tile_words(mem, base, base + (pds.ev[i].w[0] >> 4 & 0x1fff), words);
         if (n > best) {
             best = n;
             memcpy(pbe, words, n * sizeof(pbe[0]));

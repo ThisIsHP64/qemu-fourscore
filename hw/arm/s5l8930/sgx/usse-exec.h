@@ -1,11 +1,11 @@
 /*
  * usse shader interpreter for the sgx535
  *
- * runs one shader instance at a time on the register files of the usse. the
- * encoding follows reference/powervr_sgx-docs/ISA.md and tools/fourscore_tools/usse.py.
- * only the instruction forms the guest's programs use are implemented; every
- * other form ends the run with USSE_ERR_UNSUPPORTED and the word that caused
- * it, so a render fails cleanly instead of drawing garbage.
+ * runs shader instances on the register files of the usse: one instance for vertex and state tasks, a 2x2
+ * quad in lock step for pixel tasks (derivatives and implicit texture lod need the neighbours). the encoding
+ * follows reference/powervr_sgx/docs/ISA.md (an sgx545 description) where the 535's own captures and driver
+ * agree, and the captures where they differ (efo bus order, see usse-int.c). a form nothing describes ends the
+ * run with USSE_ERR_UNSUPPORTED and the word that caused it, so a draw fails cleanly instead of drawing garbage.
  */
 #ifndef HW_ARM_S5L8930_SGX_USSE_EXEC_H
 #define HW_ARM_S5L8930_SGX_USSE_EXEC_H
@@ -15,6 +15,8 @@
 #define USSE_REGS 128
 #define USSE_MAX_INSNS 4096
 #define USSE_EMIT_LOG 16
+#define USSE_QUAD 4
+#define USSE_SCRATCH 64
 
 typedef enum USSEStatus {
     USSE_OK = 0,
@@ -22,12 +24,40 @@ typedef enum USSEStatus {
     USSE_ERR_UNSUPPORTED,  /* an instruction form the interpreter does not model */
     USSE_ERR_REGISTER,     /* an operand names a register outside its file */
     USSE_ERR_LIMIT,        /* the program ran past the step limit */
+    USSE_ERR_SAMPLE,       /* a texture sample the texture unit could not serve */
 } USSEStatus;
 
+/*
+ * the code a task can reach: a window of instructions starting at base_va. branch targets, called
+ * functions and later phases are found by following the control flow from the entry when the program is
+ * loaded, so the run itself never touches guest memory for code (pixel threads share one program)
+ */
 typedef struct USSEProgram {
-    uint64_t insn[USSE_MAX_INSNS];
+    uint32_t base_va;    /* device address of insn[0] */
+    uint32_t code_base;  /* the task's USE code base: origin of ba and phas.i targets */
+    uint32_t entry;      /* index of the first instruction */
     uint32_t count;
+    uint64_t insn[USSE_MAX_INSNS];
 } USSEProgram;
+
+/* what an smp asks of the texture unit */
+typedef struct USSESampleRequest {
+    uint32_t state[4];  /* the texture control words, as a doutt would send them */
+    uint32_t dim;       /* 1, 2 or 3 (3 is a cube map direction) */
+    float coord[3];
+    int lod_mode;       /* 0 from the gradients, 1 bias, 2 replace, 3 explicit gradients */
+    float lod;          /* bias or level for modes 1 and 2 */
+    float grad[6];      /* d/dx of s, t, r then d/dy of s, t, r */
+    bool has_grad;      /* false when no neighbour could give gradients (a single instance): level 0 */
+    bool raw;           /* .rdata: the texel as stored, no filtering */
+} USSESampleRequest;
+
+typedef struct USSEEnv {
+    void *opaque;
+    /* samples one texel; writes up to four result registers and their count */
+    bool (*sample)(void *opaque, const USSESampleRequest *req, uint32_t out[4], uint32_t *count);
+    const SGXMem *mem;  /* ld and st, null when the task has no memory access */
+} USSEEnv;
 
 typedef struct USSEState {
     uint32_t r[USSE_REGS];   /* temporaries; r124 to r127 are the internal registers i0 to i3 */
@@ -37,7 +67,20 @@ typedef struct USSEState {
     bool p[4];               /* predicates */
     uint32_t idx[2];         /* index registers idx1 and idx2, zero at the start of a program */
     int32_t moe_inc[4];      /* repeat increments of dst, src0, src1, src2 (smlsi) */
-    bool moe_swizzle[4];     /* an smlsi installed a swizzle for the operand (not modelled) */
+    bool moe_swizzle[4];     /* the operand steps through moe_swz instead of by its increment */
+    uint8_t moe_swz[4];      /* four 2 bit offsets per operand, iteration n uses bits 2n-2n+1 */
+    uint32_t moe_base[4];    /* smbo base offsets */
+    bool fc_c10;             /* setfc: the fixed point classes read bit 6 as a c10 flag (on at start) */
+    bool fc_efo_f16;         /* setfc: efo reads bit 6 as an f16 flag (off at start) */
+    uint32_t link;           /* return address of br [link], an instruction index */
+    uint32_t next_phase;     /* index of the next phase's first instruction, 0 for none */
+    bool has_next_phase;
+    bool killed;             /* a visibility test failed: the pixel writes nothing */
+    uint32_t clip[8];        /* clip plane distances written by fdpc / fddpc (as f32 bits) */
+    /* local memory (ld / st mode l) of this instance, keyed by dword address */
+    uint32_t scratch_addr[USSE_SCRATCH];
+    uint32_t scratch_val[USSE_SCRATCH];
+    uint32_t scratch_count;
     uint32_t emits;          /* emit instructions executed */
     uint32_t last_emit_target;
     /* the first two source operands of every emit.t0, which is how an end of tile program hands its
@@ -47,18 +90,34 @@ typedef struct USSEState {
     uint32_t steps;
     uint32_t fault_pc;       /* instruction index of the last error */
     uint64_t fault_word;
+    /* run context, set by the caller or the quad runner */
+    const USSEEnv *env;
+    struct USSEState *quad[USSE_QUAD];  /* the quad this instance belongs to, null entries outside one */
+    uint32_t lane;           /* 0 top left, 1 top right, 2 bottom left, 3 bottom right */
+    bool helper;             /* runs only to give its neighbours derivatives: never stores */
+    uint32_t pc;             /* index into the program of the next instruction */
+    bool done;
 } USSEState;
 
 void usse_state_init(USSEState *st);
 
-/* reads the code at code_va up to and including its first end instruction */
-USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code_va);
+/* loads the code a task starting at entry_va can reach (code_base is the task's USE code base) */
+USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code_base, uint32_t entry_va);
 
 /* true when the instruction word carries an end flag */
 bool usse_insn_is_end(uint64_t word);
 
+/* runs one instance from the program's entry */
 USSEStatus usse_run(USSEState *st, const USSEProgram *prog);
 
+/* runs a 2x2 quad in lock step; lanes may be helpers. stops at the first lane error and reports it in that
+ * lane's fault fields; the returned index is the failing lane (or 0) */
+USSEStatus usse_run_quad(USSEState *lanes[USSE_QUAD], const USSEProgram *prog, uint32_t *fault_lane);
+
 const char *usse_status_name(USSEStatus status);
+
+/* f16 helpers shared with the texture unit */
+float usse_f16_to_f32(uint16_t h);
+uint16_t usse_f32_to_f16(float f, bool round_nearest);
 
 #endif

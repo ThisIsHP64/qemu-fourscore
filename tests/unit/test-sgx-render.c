@@ -8,6 +8,7 @@
 #include "qemu/osdep.h"
 #include "../../hw/arm/s5l8930/sgx/pbe.h"
 #include "../../hw/arm/s5l8930/sgx/render.h"
+#include "../../hw/arm/s5l8930/sgx/tex.h"
 
 #define TARGET 0xe0000000u
 #define TARGET_BYTES (60u * 0x10000u)
@@ -76,6 +77,12 @@ static const uint32_t region13[] = {
     0x00010000, 0x00030002, 0x00050004,
 };
 
+/* the pixel secondary program's task, which the capture did not record: coreanimation's is a nop [end]
+ * (docs/sgx535.md), the same word as region10 */
+static const uint32_t region14[] = {
+    0x00000000, 0xf8040140,
+};
+
 static const Region regions[] = {
     { 0x8c000060, region0, ARRAY_SIZE(region0) },
     { 0x90000000, region1, ARRAY_SIZE(region1) },
@@ -91,6 +98,7 @@ static const Region regions[] = {
     { 0x94000610, region11, ARRAY_SIZE(region11) },
     { 0x9808c140, region12, ARRAY_SIZE(region12) },
     { 0x9809e000, region13, ARRAY_SIZE(region13) },
+    { 0x94000620, region14, ARRAY_SIZE(region14) },
 };
 
 typedef struct Fake {

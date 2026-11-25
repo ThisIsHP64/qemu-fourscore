@@ -49,6 +49,16 @@ static inline bool sgx_pbe_is_linear(uint32_t word2)
     return word2 & 0x04000000u;
 }
 
+/*
+ * bit 28 stores rgba bytes instead of bgra. every offscreen target of the captures sets it (0x153f8000) and
+ * the swap chain does not (0x01ff8000), and every format 0x0d (rgba) texture the guest samples is one of
+ * those targets: the texture unit swaps 0x0d back, so a surface rendered and then sampled keeps its colours
+ */
+static inline bool sgx_pbe_swaps_rb(uint32_t word2)
+{
+    return word2 & 0x10000000u;
+}
+
 static inline uint32_t sgx_pbe_pitch(uint32_t word2)
 {
     return ((word2 >> 16 & 0x3ffu) + 1) * 2;

@@ -77,7 +77,8 @@ static void test_roundtrip_rows(void)
     g_free(back);
 }
 
-/* word 2 0x153f8000 names a linear surface of pitch 640; the bytes behind it must stay untouched */
+/* word 2 0x153f8000 names a linear surface of pitch 640 that holds rgba bytes (b28); the bytes behind it
+ * must stay untouched */
 static void test_linear_surface(void)
 {
     const uint32_t word2 = 0x153f8000u, lw = 640, lh = 4;
@@ -89,11 +90,17 @@ static void test_linear_surface(void)
     g_assert_true(sgx_pbe_is_linear(word2));
     g_assert_false(sgx_pbe_is_linear(0x01ff8000u));
     g_assert_cmpuint(sgx_pbe_pitch(word2), ==, 640);
+    g_assert_true(sgx_pbe_swaps_rb(word2));
+    g_assert_false(sgx_pbe_swaps_rb(0x01ff8000u));
     for (uint32_t i = 0; i < lw * lh; i++) {
-        frame[i] = 0xff000000 | i;
+        frame[i] = 0x80000000 | i * 0x10307u;
     }
     g_assert_true(sgx_pbe_surface_store(&mem, word2, BASE, lw, lh, 0, lh, frame));
-    g_assert_cmpint(memcmp(surface, frame, lw * lh * 4), ==, 0);
+    for (uint32_t i = 0; i < lw * lh; i++) {
+        uint32_t v = frame[i], rgba = (v & 0xff00ff00u) | (v >> 16 & 0xff) | (v & 0xff) << 16;
+
+        g_assert_cmphex(((uint32_t *)surface)[i], ==, rgba);
+    }
     g_assert_cmpuint(((uint32_t *)surface)[lw * lh], ==, 0);
     g_assert_true(sgx_pbe_surface_load(&mem, word2, BASE, lw, lh, 0, lh, back));
     g_assert_cmpint(memcmp(back, frame, lw * lh * 4), ==, 0);

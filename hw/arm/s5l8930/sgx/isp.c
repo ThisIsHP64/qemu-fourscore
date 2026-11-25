@@ -1,0 +1,261 @@
+/*
+ * isp stage of the sgx535 software renderer: rasterises a triangle in 2x2 quads, runs the visibility,
+ * stencil and depth tests, the fragment program and the colour write
+ *
+ * the isp words follow STATE.md section 3 (sgx545): ispa b0-7 stencil reference, b8 stencil on, b11 two
+ * sided, b20 no depth write, b21 no colour write, b22-24 depth compare, b25-27 pass type; ispb b4-7 colour
+ * mask (r 8, g 4, b 2, a 1); ispc b0-7 write mask, b8-15 compare mask, b16-18 zpass, b19-21 zfail, b22-24
+ * sfail, b25-27 compare. the 535 captures agree on every field they use (ispa 01d00300, 03d00300, 07e00100,
+ * ispb 000000f0, ispc 0e000000, the pass 3 set and reset values); the stencil and depth fields beyond always
+ * and keep are the 545's
+ */
+#include <math.h>
+#include "render-internal.h"
+
+enum { CMP_NEVER, CMP_LESS, CMP_EQUAL, CMP_LEQUAL, CMP_GREATER, CMP_NOTEQUAL, CMP_GEQUAL, CMP_ALWAYS };
+
+static bool compare(uint32_t func, double a, double b)
+{
+    switch (func) {
+    case CMP_NEVER:
+        return false;
+    case CMP_LESS:
+        return a < b;
+    case CMP_EQUAL:
+        return a == b;
+    case CMP_LEQUAL:
+        return a <= b;
+    case CMP_GREATER:
+        return a > b;
+    case CMP_NOTEQUAL:
+        return a != b;
+    case CMP_GEQUAL:
+        return a >= b;
+    default:
+        return true;
+    }
+}
+
+static void stencil_op(uint8_t *s, uint32_t op, uint32_t ref, uint32_t write_mask)
+{
+    uint32_t v = *s;
+
+    switch (op) {
+    case 1:
+        v = 0;
+        break;
+    case 2:
+        v = ref;
+        break;
+    case 3:
+        v = v < 255 ? v + 1 : 255;
+        break;
+    case 4:
+        v = v > 0 ? v - 1 : 0;
+        break;
+    case 5:
+        v = ~v;
+        break;
+    case 6:
+        v = v + 1;
+        break;
+    case 7:
+        v = v - 1;
+        break;
+    default:
+        return;
+    }
+    *s = (uint8_t)((*s & ~write_mask) | (v & write_mask));
+}
+
+/* the bgra bytes ispb's colour mask lets through */
+static uint32_t colour_mask(uint32_t ispa, uint32_t ispb)
+{
+    uint32_t m = ispb >> 4 & 0xf;
+
+    if (!m && !(ispa >> 21 & 1)) {
+        m = 0xf;  /* a mask of 0 always comes with ispa b21; without it the state never set ispb */
+    }
+    return (m & 2 ? 0xffu : 0) | (m & 4 ? 0xff00u : 0) | (m & 8 ? 0xff0000u : 0) | (m & 1 ? 0xff000000u : 0);
+}
+
+static void fail_draw(Renderer *r, DrawState *ds)
+{
+    if (!__atomic_exchange_n(&ds->pix.failed, true, __ATOMIC_RELAXED)) {
+        __atomic_fetch_add(&r->stats->skipped_draws, 1, __ATOMIC_RELAXED);
+    }
+}
+
+void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pixels)
+{
+    DrawState *ds = &r->draws[prim->draw];
+    Prim p = *prim;
+    const Vertex *v0 = &r->verts[p.v[0]], *v1 = &r->verts[p.v[1]], *v2 = &r->verts[p.v[2]];
+    double area = ((double)v1->x - v0->x) * ((double)v2->y - v0->y) -
+                  ((double)v2->x - v0->x) * ((double)v1->y - v0->y);
+    uint32_t width = r->fb->width;
+    int x0, x1, y0, y1, group = 0;
+
+    if (area == 0.0) {
+        return;
+    }
+    /* a positive area is clockwise as the target sits in memory (y down) */
+    if (!p.always_front) {
+        if ((ds->cull == 1 && area > 0.0) || (ds->cull == 2 && area < 0.0)) {
+            return;
+        }
+        /* the first group holds the faces wound counter clockwise in memory */
+        group = ds->two_sided && area > 0.0 ? 1 : 0;
+    }
+    if (area < 0.0) {
+        uint32_t t = p.v[1];
+
+        p.v[1] = p.v[2];
+        p.v[2] = t;
+        v1 = &r->verts[p.v[1]];
+        v2 = &r->verts[p.v[2]];
+        area = -area;
+    }
+    x0 = (int)floorf(fminf(v0->x, fminf(v1->x, v2->x)));
+    x1 = (int)ceilf(fmaxf(v0->x, fmaxf(v1->x, v2->x)));
+    y0 = (int)floorf(fminf(v0->y, fminf(v1->y, v2->y)));
+    y1 = (int)ceilf(fmaxf(v0->y, fmaxf(v1->y, v2->y)));
+    x0 = x0 > ds->clip[0] ? x0 : ds->clip[0];
+    y0 = y0 > ds->clip[1] ? y0 : ds->clip[1];
+    x1 = x1 < ds->clip[2] ? x1 : ds->clip[2];
+    y1 = y1 < ds->clip[3] ? y1 : ds->clip[3];
+    y0 = y0 > row0 ? y0 : row0;
+    y1 = y1 < row1 ? y1 : row1;
+    if (y0 >= y1 || x0 >= x1) {
+        return;
+    }
+
+    /* edge function e_i(x, y) >= 0 inside; top-left edges include their boundary */
+    const Vertex *vs[3] = { v0, v1, v2 };
+    double ea[3], eb[3], ec[3];
+    bool top_left[3];
+    uint32_t ispa = ds->isp[group][0], ispb = ds->isp[group][1], ispc = ds->isp[group][2];
+    bool stencil_on = ispa >> 8 & 1, depth_write = !(ispa >> 20 & 1);
+    uint32_t depth_func = ispa >> 22 & 7, ref = ispa & 0xff;
+    uint32_t s_wmask = ispc & 0xff, s_cmask = ispc >> 8 & 0xff, s_func = ispc >> 25 & 7;
+    bool can_kill = ds->pass == PASS_DISCARD || ds->pass == PASS_PUNCH || ds->pass == PASS_DEPTH_ONLY;
+    bool colour = ds->pass != PASS_DEPTH_ONLY && !(ispa >> 21 & 1);
+    uint32_t wmask = colour_mask(ispa, ispb);
+    bool shade = ds->pass != PASS_VIEWPORT && (colour || can_kill);
+
+    for (int i = 0; i < 3; i++) {
+        const Vertex *a = vs[(i + 1) % 3], *b = vs[(i + 2) % 3];
+
+        ea[i] = (double)a->y - b->y;
+        eb[i] = (double)b->x - a->x;
+        ec[i] = (double)a->x * b->y - (double)a->y * b->x;
+        top_left[i] = ea[i] > 0.0 || (ea[i] == 0.0 && eb[i] > 0.0);
+    }
+    for (int qy = y0 & ~1; qy < y1; qy += 2) {
+        for (int qx = x0 & ~1; qx < x1; qx += 2) {
+            double bary[USSE_QUAD][3];
+            bool live[USSE_QUAD] = { false };
+            float z[USSE_QUAD];
+            uint32_t nlive = 0;
+
+            for (uint32_t l = 0; l < USSE_QUAD; l++) {
+                int x = qx + (int)(l & 1), y = qy + (int)(l >> 1);
+                double px = x + 0.5, py = y + 0.5, e[3];
+                bool inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+
+                for (int i = 0; i < 3; i++) {
+                    e[i] = ea[i] * px + eb[i] * py + ec[i];
+                    if (e[i] < 0.0 || (e[i] == 0.0 && !top_left[i])) {
+                        inside = false;
+                    }
+                    bary[l][i] = e[i] / area;
+                }
+                if (!inside) {
+                    continue;
+                }
+                size_t pix = (size_t)y * width + (size_t)x;
+
+                if (ds->pass == PASS_VIEWPORT) {
+                    /* ispc b25-27: 1 sets the visible bit under the object, 0 resets it */
+                    r->mask[pix] = (ispc >> 25 & 7) == 1;
+                    continue;
+                }
+                if (!r->mask[pix]) {
+                    continue;
+                }
+                double zz = bary[l][0] * v0->z + bary[l][1] * v1->z + bary[l][2] * v2->z;
+
+                z[l] = (float)(zz < 0.0 ? 0.0 : (zz > 1.0 ? 1.0 : zz));
+                if (stencil_on && !compare(s_func, ref & s_cmask, r->stencil[pix] & s_cmask)) {
+                    stencil_op(&r->stencil[pix], ispc >> 22 & 7, ref, s_wmask);
+                    continue;
+                }
+                if (!compare(depth_func, z[l], r->depth[pix])) {
+                    if (stencil_on) {
+                        stencil_op(&r->stencil[pix], ispc >> 19 & 7, ref, s_wmask);
+                    }
+                    continue;
+                }
+                live[l] = true;
+                nlive++;
+            }
+            if (!nlive) {
+                continue;
+            }
+            USSEState st[USSE_QUAD], *lanes[USSE_QUAD];
+
+            if (shade) {
+                for (uint32_t l = 0; l < USSE_QUAD; l++) {
+                    int x = qx + (int)(l & 1), y = qy + (int)(l >> 1);
+
+                    lanes[l] = &st[l];
+                    usse_state_init(&st[l]);
+                    st[l].env = &r->env;
+                    st[l].lane = l;
+                    st[l].helper = !live[l];
+                    if (ds->pix.has_sa) {
+                        memcpy(st[l].sa, ds->pix.sa, sizeof(st[l].sa));
+                    }
+                    if (x < (int)width && y < (int)r->fb->height) {
+                        st[l].o[0] = r->fb->pixels[(size_t)y * width + (size_t)x];
+                    }
+                }
+                for (uint32_t l = 0; l < USSE_QUAD; l++) {
+                    memcpy(st[l].quad, lanes, sizeof(st[l].quad));
+                }
+                if (!tsp_fill_quad(r, ds, &p, (const double (*)[3])bary, lanes)) {
+                    fail_draw(r, ds);
+                    return;
+                }
+                uint32_t fault_lane;
+                USSEStatus s = usse_run_quad(lanes, ds->pix.code, &fault_lane);
+
+                if (s != USSE_OK) {
+                    note_error(r, "fragment usse: %s (insn %u word %016llx)", usse_status_name(s),
+                               st[fault_lane].fault_pc, (unsigned long long)st[fault_lane].fault_word);
+                    fail_draw(r, ds);
+                    return;
+                }
+            }
+            for (uint32_t l = 0; l < USSE_QUAD; l++) {
+                size_t pix = (size_t)(qy + (int)(l >> 1)) * width + (size_t)(qx + (int)(l & 1));
+
+                if (!live[l] || (shade && can_kill && st[l].killed)) {
+                    continue;
+                }
+                if (stencil_on) {
+                    stencil_op(&r->stencil[pix], ispc >> 16 & 7, ref, s_wmask);
+                }
+                if (depth_write) {
+                    r->depth[pix] = z[l];
+                }
+                if (colour) {
+                    uint32_t *dst = &r->fb->pixels[pix];
+
+                    *dst = (*dst & ~wmask) | (st[l].o[0] & wmask);
+                    (*pixels)++;
+                }
+            }
+        }
+    }
+}

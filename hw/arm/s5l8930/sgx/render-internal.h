@@ -1,0 +1,177 @@
+/*
+ * state shared by the stages of the sgx535 software renderer
+ *
+ * vdm.c walks the control stream and keeps the ta state, vertex.c runs the vertex programs, clips and
+ * assembles primitives, tsp.c resolves pixel programs and iterates their inputs, isp.c rasterises with the
+ * depth, stencil and visibility tests and runs the fragment programs, render.c drives the stages and the
+ * pixel stage threads
+ */
+#ifndef HW_ARM_S5L8930_SGX_RENDER_INTERNAL_H
+#define HW_ARM_S5L8930_SGX_RENDER_INTERNAL_H
+
+#include <stdint.h>
+#include <string.h>
+#include "pbe.h"
+#include "render.h"
+#include "tex.h"
+#include "usse-exec.h"
+
+#define VDM_DATA_WORDS 12
+/* the destination register of a doutd control word; bits 21 to 24 are flags (a 16 dword constants block sets all four) */
+#define DOUTD_REG_MASK 0x1fffu
+#define MAX_OUTPUTS 64                    /* vertex output dwords, position included */
+#define MAX_VARYINGS (MAX_OUTPUTS - 4)
+#define MAX_SETS 8                        /* iterated output sets of the tsp */
+#define MAX_CLIP_PLANES 6
+#define MAX_TSP_ENTRIES 16
+#define MAX_INDEX 65536                   /* the vertex cache covers 16 bit indices */
+#define TILE 16
+
+enum { PASS_OPAQUE = 0, PASS_TRANSLUCENT = 1, PASS_DISCARD = 2, PASS_VIEWPORT = 3, PASS_PUNCH = 4,
+       PASS_DEPTH_ONLY = 5 };
+
+/* vdm primitive types (draw word 0 b26-27) */
+enum { PRIM_LIST = 0, PRIM_LINES = 1, PRIM_POINTS = 2, PRIM_STRIP = 3 };
+
+typedef struct TaState {
+    uint32_t isp[2][3];      /* ispa, ispb, ispc of the first face group and the second (two sided) */
+    uint32_t pds[3];
+    uint32_t region[2];
+    float viewport[6];
+    uint32_t output_select;  /* b24-31 output dwords, b11 a colour after the position */
+    float wclamp;
+    uint32_t mte;            /* b0-1 cull */
+    uint32_t tsp[2];         /* 3 bits of component count per output set, reduced precision mask */
+} TaState;
+
+/* where the outputs of one vertex sit, from the ta's output select and tsp words */
+typedef struct OutputLayout {
+    uint32_t count;          /* output dwords, position included */
+    int colour0;             /* first output of the colour block (iterate source 0xa), -1 for none */
+    uint32_t set_off[MAX_SETS], set_size[MAX_SETS], nsets;
+    int psize;               /* the point size output, -1 for none */
+    uint32_t clip_planes;    /* enabled user clip planes, bit per plane */
+} OutputLayout;
+
+typedef struct Vertex {
+    float clip[4];           /* clip space position */
+    float x, y, z, w;        /* window position, depth and clip w */
+    float var[MAX_VARYINGS]; /* o4 onwards */
+    float dist[MAX_CLIP_PLANES];
+    float pc[2];             /* point sprite coordinate */
+    float psize;
+    uint32_t outside;        /* a bit per clip plane the vertex is outside of */
+} Vertex;
+
+/* every primitive reaches the rasteriser as a triangle: lines and points are expanded to quads */
+typedef struct Prim {
+    uint32_t v[3];           /* indices into the vertex pool */
+    uint32_t provoking;      /* the vertex flat inputs come from */
+    uint32_t draw;
+    bool always_front;       /* an expanded line or point: no culling, front face stencil */
+} Prim;
+
+enum { ITER_F32 = 0, ITER_F16 = 1, ITER_C10 = 2 };
+
+/* one input of a pixel program: an iterated output set or a texture sample, in pa order */
+typedef struct TspEntry {
+    bool sample;
+    uint32_t src;            /* iterate: output set 0-7, 0xa the colour block */
+    uint32_t comps;
+    uint32_t fmt;            /* ITER_x */
+    bool flat, sprite;
+    uint32_t coord_set;      /* sample: the output set of the coordinate */
+    bool projected;
+    uint32_t tex_words[4];
+    const SGXTexture *tex;
+} TspEntry;
+
+typedef struct PixelProgram {
+    bool valid, failed;
+    const USSEProgram *code;
+    TspEntry ent[MAX_TSP_ENTRIES];
+    uint32_t nent;
+    uint32_t sa[USSE_REGS];  /* the secondary program's result */
+    bool has_sa;
+    bool stores;             /* the fragment code writes memory: the pixel stage runs on one thread */
+} PixelProgram;
+
+/* a draw's pixel state shared by its primitives */
+typedef struct DrawState {
+    uint32_t isp[2][3];
+    bool two_sided;
+    int pass;
+    uint32_t cull;
+    int clip[4];             /* x0, y0, x1, y1 in pixels, half open */
+    OutputLayout layout;
+    PixelProgram pix;
+} DrawState;
+
+/* programs loaded once per render, keyed by their entry */
+typedef struct ProgramCache {
+    struct { uint32_t va, code_base; USSEProgram *prog; } *ent;
+    uint32_t count, cap;
+} ProgramCache;
+
+typedef struct Renderer {
+    const SGXRenderJob *job;
+    const SGXMem *mem;
+    SGXFrame *fb;
+    SGXRenderStats *stats;
+    TaState ta;
+    uint32_t sa[USSE_REGS];  /* vertex constants from state entries */
+    DrawState *draws;
+    uint32_t ndraws, cap_draws;
+    Vertex *verts;
+    uint32_t nverts, cap_verts;
+    Prim *prims;
+    uint32_t nprims, cap_prims;
+    uint32_t *vcache_slot, *vcache_stamp;  /* index to vertex pool slot, valid when stamp is draw + 1 */
+    ProgramCache programs;
+    SGXTexCache tex;
+    USSEEnv env;
+    /* the isp's per pixel state for the pixel stage */
+    uint8_t *mask;           /* visible bit, set and reset by pass type 3 objects */
+    float *depth;
+    uint8_t *stencil;
+} Renderer;
+
+void note_error(Renderer *r, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+static inline float as_float(uint32_t v)
+{
+    float f;
+
+    memcpy(&f, &v, sizeof(f));
+    return f;
+}
+
+static inline uint32_t float_bits(float f)
+{
+    uint32_t v;
+
+    memcpy(&v, &f, sizeof(v));
+    return v;
+}
+
+/* vdm.c */
+uint32_t usse_task_address(const SGXRenderJob *job, uint32_t w0);
+const USSEProgram *load_program(Renderer *r, uint32_t w0);
+bool vdm_walk(Renderer *r);
+
+/* vertex.c */
+bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6]);
+
+/* tsp.c */
+void tsp_resolve(Renderer *r, DrawState *ds);
+void tsp_layout(const TaState *ta, OutputLayout *out);
+/* fills the pa registers of a quad's lanes; bary holds each lane's perspective weights of the prim's
+ * vertices (already divided by w and normalised) */
+bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double bary[USSE_QUAD][3],
+                   USSEState *lanes[USSE_QUAD]);
+bool tsp_sample(void *opaque, const USSESampleRequest *req, uint32_t out[4], uint32_t *count);
+
+/* isp.c */
+void isp_raster(Renderer *r, const Prim *p, int row0, int row1, uint32_t *pixels);
+
+#endif

@@ -1,0 +1,398 @@
+/*
+ * tsp stage of the sgx535 software renderer: resolves a draw's pixel programs (primary and secondary) and
+ * fills each fragment's primary attributes the way the 535's douti / doutt words ask
+ *
+ * douti (one word on the 535, `_sgxSetupIteratorsAndTextureLookups` in the guest's gl driver, docs/sgx535.md
+ * phase 7): b0-3 the output set a texture sample takes its coordinate from (0xf none), b8 2d sample, b9
+ * projected sample, b11 last sample; b12-15 the iterated source (output sets 0-7, 0xa the colour block,
+ * 0xf none), b16 point sprite coordinate, b22-23 components - 1, b24 iterate, b25 last iterate, b26 smooth
+ * (clear is flat), b28 c10 result, b29 f16 result. one word iterates first and samples second, and the
+ * results fill pa from pa0 in program order. the n'th sample takes the n'th doutt's texture words
+ */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "pds-exec.h"
+#include "render-internal.h"
+
+#define DOUTI_NONE 0xfu
+#define SRC_COLOUR0 0xau
+
+/*
+ * the output layout: the position, the colour block when output select b11 is set (the clear objects'
+ * `08001800` with iterate source 0xa), then the output sets in order with the component counts of tsp word 0,
+ * 3 bits each. captures show 1 for 2 components and 7 for 4 (`00000039`: a texture coordinate then a colour);
+ * 0 for 1 and 3 for 3 components follow the same pattern but are not captured. output select b8 (a point
+ * size as the last output) and b0-5 (user clip planes) are the sgx545's bits, not seen on the 535
+ */
+void tsp_layout(const TaState *ta, OutputLayout *o)
+{
+    uint32_t sel = ta->output_select, off = 4, end;
+
+    memset(o, 0, sizeof(*o));
+    o->count = sel >> 24;
+    o->count = o->count < 4 ? 4 : (o->count > MAX_OUTPUTS ? MAX_OUTPUTS : o->count);
+    o->colour0 = -1;
+    o->psize = -1;
+    o->clip_planes = sel & 0x3f;
+    if (sel >> 11 & 1) {
+        o->colour0 = 4;
+        off = 8;
+    }
+    if (sel >> 8 & 1) {
+        o->psize = (int)o->count - 1;
+    }
+    end = o->psize >= 0 ? (uint32_t)o->psize : o->count;
+    for (uint32_t k = 0; k < MAX_SETS && off < end; k++) {
+        uint32_t code = ta->tsp[0] >> (3 * k) & 7;
+        uint32_t size = code == 0 ? 1 : (code == 1 ? 2 : (code == 3 ? 3 : 4));
+
+        o->set_off[k] = off;
+        o->set_size[k] = size;
+        o->nsets = k + 1;
+        off += size;
+    }
+}
+
+static bool program_stores(const USSEProgram *prog)
+{
+    for (uint32_t i = 0; i < prog->count; i++) {
+        if ((prog->insn[i] >> 59) == 0x1e) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* the pixel secondary program: its dmas and its usse task leave the constants every fragment of the draw
+ * sees in sa */
+static bool run_secondary(Renderer *r, PixelProgram *p)
+{
+    uint32_t word = r->ta.pds[0];
+    uint32_t addr = SGX_PIXEL_PDS_BASE + ((word & 0x03ffffffu) << 4), rows = word >> 26;
+    PDSResult res;
+    USSEState st;
+
+    if (!word) {
+        return true;
+    }
+    if (!pds_run(r->mem, addr, rows * 4, 0, 0, &res)) {
+        note_error(r, "pixel secondary program %#x did not run", addr);
+        return false;
+    }
+    usse_state_init(&st);
+    st.env = &r->env;
+    for (uint32_t i = 0; i < res.count; i++) {
+        const PDSEvent *e = &res.ev[i];
+
+        if (e->dest == PDS_DOUTD) {
+            uint32_t n = (e->w[1] & 0xff) + 1, reg = e->w[1] >> 8 & DOUTD_REG_MASK;
+            uint32_t src = e->w[0] + (e->x2 ? e->w[2] : 0);
+
+            if (reg + n > USSE_REGS || !sgx_mem_read(r->mem, src, &st.sa[reg], n * 4)) {
+                note_error(r, "pixel secondary dma at %#x failed", src);
+                return false;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < res.count; i++) {
+        const USSEProgram *code;
+        USSEStatus s;
+
+        if (res.ev[i].dest != PDS_DOUTU) {
+            continue;
+        }
+        code = load_program(r, res.ev[i].w[0]);
+        if (!code) {
+            note_error(r, "pixel secondary code %#x unreadable", usse_task_address(r->job, res.ev[i].w[0]));
+            return false;
+        }
+        s = usse_run(&st, code);
+        if (s != USSE_OK) {
+            note_error(r, "pixel secondary usse: %s (insn %u word %016llx)", usse_status_name(s), st.fault_pc,
+                       (unsigned long long)st.fault_word);
+            return false;
+        }
+    }
+    memcpy(p->sa, st.sa, sizeof(p->sa));
+    p->has_sa = true;
+    return true;
+}
+
+static bool add_entry(Renderer *r, PixelProgram *p, const TspEntry *e)
+{
+    if (p->nent == MAX_TSP_ENTRIES) {
+        note_error(r, "pixel program has more than %u inputs", MAX_TSP_ENTRIES);
+        return false;
+    }
+    p->ent[p->nent++] = *e;
+    return true;
+}
+
+static bool decode_douti(Renderer *r, const DrawState *ds, PixelProgram *p, uint32_t w)
+{
+    uint32_t src = w >> 12 & 0xf, coord = w & 0xf;
+
+    if (src != DOUTI_NONE) {
+        TspEntry e = { .src = src, .comps = (w >> 22 & 3) + 1, .flat = !(w >> 26 & 1), .sprite = w >> 16 & 1 };
+
+        e.fmt = w >> 28 & 1 ? ITER_C10 : (w >> 29 & 1 ? ITER_F16 : ITER_F32);
+        if (src == SRC_COLOUR0 ? ds->layout.colour0 < 0 : src >= ds->layout.nsets && !e.sprite) {
+            note_error(r, "douti %08x iterates source %#x the outputs do not hold (output select %08x tsp %08x)",
+                       w, src, r->ta.output_select, r->ta.tsp[0]);
+            return false;
+        }
+        if (src > 7 && src != SRC_COLOUR0) {
+            note_error(r, "douti %08x iterate source %#x is not modelled", w, src);
+            return false;
+        }
+        if (!add_entry(r, p, &e)) {
+            return false;
+        }
+    }
+    if (coord != DOUTI_NONE) {
+        TspEntry e = { .sample = true, .coord_set = coord, .projected = w >> 9 & 1 };
+
+        if (coord >= ds->layout.nsets) {
+            note_error(r, "douti %08x samples with set %u the outputs do not hold", w, coord);
+            return false;
+        }
+        if (!add_entry(r, p, &e)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void tsp_resolve(Renderer *r, DrawState *ds)
+{
+    PDSResult res;
+    uint32_t word = r->ta.pds[2];
+    uint32_t addr = SGX_PIXEL_PDS_BASE + ((word & 0x03ffffffu) << 4), rows = word >> 26;
+    PixelProgram *p = &ds->pix;
+    uint32_t textures[PDS_MAX_EVENTS][4], ntex = 0, used = 0;
+
+    memset(p, 0, sizeof(*p));
+    if (!word || !pds_run(r->mem, addr, rows * 4, 0, 0, &res)) {
+        note_error(r, "pixel program %#x did not run", addr);
+        p->failed = true;
+        return;
+    }
+    p->valid = true;
+    for (uint32_t i = 0; i < res.count; i++) {
+        switch (res.ev[i].dest) {
+        case PDS_DOUTU:
+            p->code = load_program(r, res.ev[i].w[0]);
+            break;
+        case PDS_DOUTT:
+            memcpy(textures[ntex++], res.ev[i].w, sizeof(textures[0]));
+            break;
+        case PDS_DOUTI:
+            if (!decode_douti(r, ds, p, res.ev[i].w[0])) {
+                p->failed = true;
+                return;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    if (!p->code) {
+        note_error(r, "pixel program %#x starts no usse task", addr);
+        p->failed = true;
+        return;
+    }
+    for (uint32_t i = 0; i < p->nent; i++) {
+        TspEntry *e = &p->ent[i];
+        char err[96];
+
+        if (!e->sample) {
+            continue;
+        }
+        if (used == ntex) {
+            note_error(r, "pixel program %#x samples more textures than it sends", addr);
+            p->failed = true;
+            return;
+        }
+        memcpy(e->tex_words, textures[used++], sizeof(e->tex_words));
+        e->tex = sgx_tex_get(&r->tex, e->tex_words, err, sizeof(err));
+        if (!e->tex) {
+            note_error(r, "texture %08x %08x %08x: %s", e->tex_words[0], e->tex_words[1], e->tex_words[2], err);
+            p->failed = true;
+            return;
+        }
+    }
+    p->stores = program_stores(p->code);
+    if (!run_secondary(r, p)) {
+        p->failed = true;
+    }
+}
+
+/* component k of an entry's source at vertex v */
+static double source(const DrawState *ds, const TspEntry *e, const Vertex *v, uint32_t k)
+{
+    uint32_t off, size;
+
+    if (e->sprite && k < 2) {
+        return v->pc[k];
+    }
+    if (e->src == SRC_COLOUR0) {
+        off = (uint32_t)ds->layout.colour0;
+        size = 4;
+    } else {
+        off = ds->layout.set_off[e->src];
+        size = ds->layout.set_size[e->src];
+    }
+    if (k >= size || off + k - 4 >= MAX_VARYINGS) {
+        return k == 3 ? 1.0 : 0.0;
+    }
+    return v->var[off + k - 4];
+}
+
+/* the perspective correct value at screen weights l, or the provoking vertex's for a flat input */
+static double interp(const DrawState *ds, const TspEntry *e, const Vertex *const v[3], const Vertex *flat,
+                     const double l[3], uint32_t k)
+{
+    double iw, sum;
+
+    if (e->flat) {
+        return source(ds, e, flat, k);
+    }
+    iw = l[0] / v[0]->w + l[1] / v[1]->w + l[2] / v[2]->w;
+    if (iw == 0.0) {
+        return 0.0;
+    }
+    sum = l[0] * source(ds, e, v[0], k) / v[0]->w + l[1] * source(ds, e, v[1], k) / v[1]->w +
+          l[2] * source(ds, e, v[2], k) / v[2]->w;
+    return sum / iw;
+}
+
+static uint32_t c10(double v)
+{
+    double val = v * 255.0 + 0.5;
+
+    /* 255 is 1.0; the iterator saturates at the top of the 10 bit range's positive half */
+    return val < 0.0 ? 0 : (val > 510.0 ? 510 : (uint32_t)val);
+}
+
+static bool put(USSEState *st, uint32_t *reg, uint32_t value)
+{
+    if (*reg >= USSE_REGS) {
+        return false;
+    }
+    st->pa[(*reg)++] = value;
+    return true;
+}
+
+static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const v[3], const Vertex *flat,
+                    const double l[3], USSEState *st, uint32_t *reg)
+{
+    double val[4] = { 0 };
+
+    for (uint32_t k = 0; k < e->comps; k++) {
+        val[k] = interp(ds, e, v, flat, l, k);
+    }
+    switch (e->fmt) {
+    case ITER_C10:
+        if (!put(st, reg, c10(val[0]) | (e->comps > 1 ? c10(val[1]) << 10 : 0) |
+                          (e->comps > 2 ? c10(val[2]) << 20 : 0))) {
+            return false;
+        }
+        return e->comps < 4 || put(st, reg, c10(val[3]));
+    case ITER_F16:
+        for (uint32_t k = 0; k < e->comps; k += 2) {
+            uint32_t lo = usse_f32_to_f16((float)val[k], true);
+            uint32_t hi = k + 1 < e->comps ? usse_f32_to_f16((float)val[k + 1], true) : 0;
+
+            if (!put(st, reg, lo | hi << 16)) {
+                return false;
+            }
+        }
+        return true;
+    default:
+        for (uint32_t k = 0; k < e->comps; k++) {
+            if (!put(st, reg, float_bits((float)val[k]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double bary[USSE_QUAD][3],
+                   USSEState *lanes[USSE_QUAD])
+{
+    const Vertex *v[3] = { &r->verts[p->v[0]], &r->verts[p->v[1]], &r->verts[p->v[2]] };
+    const Vertex *flat = &r->verts[p->provoking];
+    uint32_t reg[USSE_QUAD] = { 0 };
+
+    for (uint32_t i = 0; i < ds->pix.nent; i++) {
+        const TspEntry *e = &ds->pix.ent[i];
+
+        if (!e->sample) {
+            for (uint32_t l = 0; l < USSE_QUAD; l++) {
+                if (!iterate(ds, e, v, flat, bary[l], lanes[l], &reg[l])) {
+                    note_error(r, "pixel inputs overflow the primary attributes");
+                    return false;
+                }
+            }
+            continue;
+        }
+        /* the coordinate of every lane first: the level of detail comes from the quad's differences */
+        TspEntry ce = { .src = e->coord_set, .comps = ds->layout.set_size[e->coord_set] };
+        float coord[USSE_QUAD][3] = { { 0 } };
+
+        for (uint32_t l = 0; l < USSE_QUAD; l++) {
+            double c[4] = { 0, 0, 0, 1 };
+
+            for (uint32_t k = 0; k < ce.comps; k++) {
+                c[k] = interp(ds, &ce, v, flat, bary[l], k);
+            }
+            if (e->projected && ce.comps > 1) {
+                double q = c[ce.comps - 1];
+
+                for (uint32_t k = 0; k + 1 < ce.comps; k++) {
+                    c[k] = q != 0.0 ? c[k] / q : 0.0;
+                }
+            }
+            for (uint32_t k = 0; k < 3; k++) {
+                coord[l][k] = (float)c[k];
+            }
+        }
+        for (uint32_t l = 0; l < USSE_QUAD; l++) {
+            USSESampleRequest req = { .dim = e->tex->layout == TEXLAYOUT_CUBE ? 3 : 2, .has_grad = true };
+            uint32_t x0 = l & 2u, x1 = x0 | 1u, y0 = l & 1u, y1 = y0 | 2u, out[4], count = 0;
+
+            memcpy(req.state, e->tex_words, sizeof(req.state));
+            memcpy(req.coord, coord[l], sizeof(req.coord));
+            for (uint32_t k = 0; k < 3; k++) {
+                req.grad[k] = coord[x1][k] - coord[x0][k];
+                req.grad[3 + k] = coord[y1][k] - coord[y0][k];
+            }
+            if (!sgx_tex_sample(e->tex, &req, out, &count)) {
+                note_error(r, "texture sample failed");
+                return false;
+            }
+            for (uint32_t k = 0; k < count; k++) {
+                if (!put(lanes[l], &reg[l], out[k])) {
+                    note_error(r, "pixel inputs overflow the primary attributes");
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool tsp_sample(void *opaque, const USSESampleRequest *req, uint32_t out[4], uint32_t *count)
+{
+    Renderer *r = opaque;
+    char err[96];
+    const SGXTexture *t = sgx_tex_get(&r->tex, req->state, err, sizeof(err));
+
+    if (!t) {
+        note_error(r, "smp texture %08x %08x %08x: %s", req->state[0], req->state[1], req->state[2], err);
+        return false;
+    }
+    return sgx_tex_sample(t, req, out, count);
+}

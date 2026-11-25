@@ -1,6 +1,6 @@
 /*
  * offline replay of a captured sgx535 render: sgx-replay JOB OUT.ppm
- * the job file comes from fourscore-tools sgx-export
+ * the job file comes from fourscore-tools sgx-export; OUT "-" writes the ppm to stdout
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -152,7 +152,7 @@ int main(int argc, char **argv)
         }
     }
 
-    f = fopen(argv[2], "wb");
+    f = strcmp(argv[2], "-") ? fopen(argv[2], "wb") : stdout;
     if (!f) {
         perror(argv[2]);
         return 1;
@@ -163,6 +163,9 @@ int main(int argc, char **argv)
 
         fwrite(rgb, 1, 3, f);
     }
-    fclose(f);
+    if (fclose(f) != 0) {
+        perror(argv[2]);
+        return 1;
+    }
     return 0;
 }
