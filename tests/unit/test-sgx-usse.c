@@ -123,8 +123,8 @@ static void test_fragment_blend(void)
     st.o[0] = 0xff404040;
     g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
     g_assert_cmphex(st.o[0] & 0xff000000, ==, 0xff000000);
-    g_assert_cmphex((st.o[0] >> 16) & 0xff, ==, 0x40 + (0x40 * 127 + 127) / 255);
-    g_assert_cmphex(st.o[0] & 0xff, ==, 0x00 + (0x40 * 127 + 127) / 255);
+    g_assert_cmphex((st.o[0] >> 16) & 0xff, ==, 0x40 + (0x40 * 127) / 255);
+    g_assert_cmphex(st.o[0] & 0xff, ==, 0x00 + (0x40 * 127) / 255);
 }
 
 /* sop3 pa0, pa2, pa64, pa65 then the blend: modulate the texel (pa2, u8) by the iterated colour (pa0, pa1 as c10) */
@@ -141,8 +141,8 @@ static void test_fragment_modulate(void)
     st.o[0] = 0xff000000;
     g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
     g_assert_cmphex(st.o[0] & 0xff000000, ==, 0xff000000);
-    g_assert_cmpuint((st.o[0] >> 0) & 0xff, ==, (255 * 128 + 127) / 255);  /* channel 0 */
-    g_assert_cmpuint((st.o[0] >> 8) & 0xff, ==, (128 * 128 + 127) / 255);  /* channel 1 */
+    g_assert_cmpuint((st.o[0] >> 0) & 0xff, ==, (255 * 128) / 255);  /* channel 0 */
+    g_assert_cmpuint((st.o[0] >> 8) & 0xff, ==, (128 * 128) / 255);  /* channel 1 */
     g_assert_cmpuint((st.o[0] >> 16) & 0xff, ==, 0);
 }
 

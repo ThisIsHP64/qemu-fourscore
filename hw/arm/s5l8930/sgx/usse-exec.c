@@ -693,9 +693,11 @@ static USSEStatus exec_efo(USSEState *st, uint64_t w)
 
 /* sop2 on u8x4 operands: rgb in bytes 0 to 2, alpha in byte 3 */
 
+/* truncating a * b / 255: it matches the cpu compositor's output of the lock screen best (97 to 99 percent of
+ * pixels exact, the rest one level off) and the reference's 0x80 * 0x40 = 0x20; the hardware rule is not settled */
 static uint32_t mul255(uint32_t a, uint32_t b)
 {
-    return (a * b + 127) / 255;
+    return a * b / 255;
 }
 
 static uint32_t sop_combine(uint32_t op, uint32_t a, uint32_t b)
