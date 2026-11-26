@@ -46,3 +46,24 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: files(
   'sgx/usse-int.c',
   'sgx/usse-flow.c',
 ))
+
+# gpu pixel stage of the sgx535 renderer: built when vulkan and shaderc are both found, else the renderer
+# stays on the cpu. tests/unit uses sgx_vulkan too
+sgx_vulkan = declare_dependency()
+sgx_vulkan_found = false
+sgx_vulkan_libs = [dependency('vulkan', required: false), dependency('shaderc', required: false)]
+if sgx_vulkan_libs[0].found() and sgx_vulkan_libs[1].found()
+  sgx_vulkan_found = true
+  sgx_vulkan = declare_dependency(dependencies: sgx_vulkan_libs, compile_args: ['-DCONFIG_SGX_VULKAN'])
+  # the gpu usse interpreter's glsl, embedded as c strings (hw/arm/s5l8930/sgx-glsl.h)
+  sgx_glsl_h = custom_target('sgx-glsl.h',
+    input: files('sgx/vk/glsl/usse-core.glsl', 'sgx/vk/glsl/usse-alu.glsl', 'sgx/vk/glsl/usse-int.glsl',
+                 'sgx/vk/glsl/usse-flow.glsl'),
+    output: 'sgx-glsl.h',
+    command: [python, files('sgx/vk/glsl-embed.py'), '@OUTPUT@', '@INPUT@'])
+  arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
+    'sgx/vk/vk-context.c',
+    'sgx/vk/vk-pixel.c',
+    'sgx/vk/usse-shader.c',
+  ), sgx_glsl_h, sgx_vulkan])
+endif

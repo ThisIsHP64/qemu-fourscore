@@ -1,0 +1,467 @@
+/*
+ * glsl sources of the gpu usse interpreter, see usse-shader.h
+ */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "usse-shader.h"
+#include "../usse-internal.h"
+#include "hw/arm/s5l8930/sgx-glsl.h"
+
+#define HI_BITS(w, a, b) ((uint32_t)((w) >> (32 + (a))) & ((1u << ((b) - (a) + 1)) - 1))
+#define LO_BITS(w, a, b) ((uint32_t)((w) >> (a)) & ((1u << ((b) - (a) + 1)) - 1))
+
+/* raises top to cover an operand's registers over span repeats; an indexed operand makes the files dynamic */
+static void cover(Operand op, uint32_t span, uint32_t *top, bool *dynamic)
+{
+    if (op.bank > BANK_SA) {
+        return;
+    }
+    if (op.idx) {
+        *dynamic = true;
+        return;
+    }
+    if (op.num < INTERNAL_BASE && op.num + span > *top) {
+        *top = op.num + span;
+    }
+}
+
+/*
+ * an operand as its class reads its number: bit 6 is the c10 flag of the fixed point classes (fc_c10 is on
+ * from the start, and a program that turns it off with setfc is dynamic anyway) and the f16 flag of the
+ * float classes with the format bit, whose register numbers then count halves
+ */
+static Operand formatted(uint32_t op, uint64_t w, Operand o)
+{
+    switch (op) {
+    case 0x10:
+    case 0x11:
+    case 0x12:
+    case 0x13:
+    case 0x18:
+    case 0x19:
+        return usse_format_c10_always(o);
+    case 0x00:
+    case 0x02:
+    case 0x03:
+    case 0x04:
+    case 0x1b:
+        if (H1(w, 22)) {
+            o = usse_format_f16(o);
+            if (o.f16) {
+                o.num >>= 1;
+            }
+        }
+        return o;
+    case 0x09:
+    case 0x0f:
+        if (H1(w, 18)) {
+            if ((LO_BITS(w, 14, 19) >> 4 & 3) == 0) {
+                o = usse_format_f16(o);
+                if (o.f16) {
+                    o.num >>= 1;
+                }
+                return o;
+            }
+            return usse_format_c10_always(o);
+        }
+        return o;
+    default:
+        return o;
+    }
+}
+
+void sgx_usse_program_variant(const USSEProgram *prog, bool quad, SGXUsseVariant *v)
+{
+    uint32_t top = 0;
+    bool dynamic = false, memory = false;
+
+    /*
+     * the operands as the c decoder reads them, each over the most iterations its repeat field allows. the
+     * classes decode their fields alike enough for an upper bound; one that still reaches further reports
+     * USSE_ERR_VARIANT at run time
+     */
+    for (uint32_t i = 0; i < prog->count; i++) {
+        uint64_t w = prog->insn[i];
+        uint32_t op = HI_BITS(w, 27, 31), span = H1(w, 21) ? HI_BITS(w, 12, 15) + 1 : 4;
+
+        if (op == 0x1f) {
+            uint32_t group = HI_BITS(w, 20, 22);
+
+            /* moe setup (smlsi, smbo, imo) makes register numbers run time values */
+            dynamic |= group == 1;
+            if ((group & 3) == 2 && HI_BITS(w, 24, 26) == 4) {
+                cover(usse_decode_dst(w, true), 1, &top, &dynamic);  /* limm */
+            } else if ((group & 3) == 3 || ((group & 3) == 2 && HI_BITS(w, 24, 26) == 3)) {
+                cover(usse_decode_dst(w, false), 1, &top, &dynamic);  /* atst8, emit */
+                cover(usse_decode_src0(w, 19), 1, &top, &dynamic);
+                cover(usse_decode_src(w, 1, true), 1, &top, &dynamic);
+                cover(usse_decode_src(w, 2, true), 1, &top, &dynamic);
+            }
+            continue;
+        }
+        if (op == 0x1c || op == 0x1d || op == 0x1e) {
+            /* smp, ld, st: up to 16 results or data registers, the coordinate or base in the src0 field with
+             * its own bank bits (any of the four files) */
+            Operand base = { .bank = BANK_SA, .num = LO_BITS(w, 14, 20) };
+
+            cover((Operand){ .bank = BANK_R, .num = LO_BITS(w, 21, 27) }, 16, &top, &dynamic);
+            cover(base, 4, &top, &dynamic);
+            cover(usse_decode_src(w, 1, true), 4, &top, &dynamic);
+            cover(usse_decode_src(w, 2, true), 16, &top, &dynamic);
+            memory |= op != 0x1c;
+            continue;
+        }
+        cover(formatted(op, w, usse_decode_dst(w, true)), span, &top, &dynamic);
+        cover(formatted(op, w, usse_decode_src0(w, -1)), span, &top, &dynamic);
+        cover(formatted(op, w, usse_decode_src0(w, 6)), span, &top, &dynamic);
+        cover(formatted(op, w, usse_decode_src0(w, 15)), span, &top, &dynamic);
+        cover(formatted(op, w, usse_decode_src(w, 1, true)), span, &top, &dynamic);
+        cover(formatted(op, w, usse_decode_src(w, 2, true)), span, &top, &dynamic);
+    }
+    v->file = dynamic ? 128 : ((top + 15) & ~15u);
+    v->file = v->file < 16 ? 16 : v->file;
+    v->file = v->file > 128 ? 128 : v->file;
+    v->scratch = memory ? USSE_SCRATCH : 0;
+    v->quad = quad;
+    v->interpreter = false;
+}
+
+/* the executor call of one instruction word; w is its glsl constant, next the variable a branch sets */
+static const char *class_call(uint32_t op, char *buf, size_t len, const char *w)
+{
+    switch (op) {
+    case 0x00:
+    case 0x02:
+    case 0x03:
+        snprintf(buf, len, "usse_exec_float(%s, %uu);", w, op);
+        break;
+    case 0x01: snprintf(buf, len, "usse_exec_scalar(%s);", w); break;
+    case 0x05: snprintf(buf, len, "usse_exec_move(%s);", w); break;
+    case 0x06: snprintf(buf, len, "usse_exec_fmad16(%s);", w); break;
+    case 0x07: snprintf(buf, len, "usse_exec_efo(%s);", w); break;
+    case 0x08: snprintf(buf, len, "usse_exec_pck(%s);", w); break;
+    case 0x09: snprintf(buf, len, "usse_exec_test(%s, false);", w); break;
+    case 0x0f: snprintf(buf, len, "usse_exec_test(%s, true);", w); break;
+    case 0x0a:
+    case 0x0b:
+    case 0x0c:
+    case 0x0d:
+    case 0x0e:
+        snprintf(buf, len, "usse_exec_bitwise(%s, %uu);", w, op);
+        break;
+    case 0x10: snprintf(buf, len, "usse_exec_sop2(%s);", w); break;
+    case 0x11: snprintf(buf, len, "usse_exec_sop3(%s);", w); break;
+    case 0x12: snprintf(buf, len, "usse_exec_sopwm(%s);", w); break;
+    case 0x13:
+    case 0x19:
+        snprintf(buf, len, "usse_exec_ima8(%s);", w);
+        break;
+    case 0x14: snprintf(buf, len, "usse_exec_ima16(%s);", w); break;
+    case 0x15: snprintf(buf, len, "usse_exec_imae(%s);", w); break;
+    case 0x18: snprintf(buf, len, "usse_exec_dot(%s);", w); break;
+    case 0x1a: snprintf(buf, len, "usse_exec_ima32(%s);", w); break;
+    case 0x1b: snprintf(buf, len, "usse_exec_fdual(%s);", w); break;
+    case 0x1d: snprintf(buf, len, "usse_exec_ld(%s);", w); break;
+    case 0x1e: snprintf(buf, len, "usse_exec_st(%s);", w); break;
+    case 0x1f: snprintf(buf, len, "usse_exec_special(%s, next);", w); break;
+    default: snprintf(buf, len, "usse_fail(USSE_ERR_UNSUPPORTED);"); break;
+    }
+    return buf;
+}
+
+/* true when the program runs from its entry to its end and then its second phase in address order:
+ * no branch, call, return or phas.i changes where it goes */
+static bool straight_line(const USSEProgram *prog)
+{
+    for (uint32_t i = 0; i < prog->count; i++) {
+        uint64_t w = prog->insn[i];
+        uint32_t group = HI_BITS(w, 20, 22);
+
+        if (HI_BITS(w, 27, 31) != 0x1f) {
+            continue;
+        }
+        if (group == 0) {
+            uint32_t flow = HI_BITS(w, 6, 8);
+
+            if (!(flow == 5 || (flow == 0 && H1(w, 19)))) {
+                return false;
+            }
+        } else if (group == 4 && HI_BITS(w, 24, 26) == 2 && H1(w, 18) && LO_BITS(w, 0, 17)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* appends to a growing source buffer */
+static bool append(char **src, size_t *cap, size_t *at, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+
+static bool append(char **src, size_t *cap, size_t *at, const char *fmt, ...)
+{
+    for (;;) {
+        va_list ap;
+        int n;
+
+        va_start(ap, fmt);
+        n = vsnprintf(*src + *at, *cap - *at, fmt, ap);
+        va_end(ap);
+        if (n < 0) {
+            return false;
+        }
+        if ((size_t)n < *cap - *at) {
+            *at += (size_t)n;
+            return true;
+        }
+        char *more = realloc(*src, *cap * 2 + (size_t)n);
+
+        if (!more) {
+            return false;
+        }
+        *src = more;
+        *cap = *cap * 2 + (size_t)n;
+    }
+}
+
+/*
+ * a branch free program as straight code: each instruction runs on the lanes still going, in the order the
+ * c run loop takes them, and derivatives and samples on every lane. no pc and no loop, so there is nothing
+ * for the quad to agree on between instructions
+ */
+static char *straight_source(const USSEProgram *prog)
+{
+    size_t cap = 4096, at = 0;
+    char *src = malloc(cap);
+    char w[48], call[128];
+    uint32_t pc = prog->entry, steps = 0;
+    bool phase_pending = prog->phase1 != UINT32_MAX, ok;
+
+    if (!src) {
+        return NULL;
+    }
+    ok = append(&src, &cap, &at,
+                "void usse_run_program()\n"
+                "{\n"
+                "    usse_prog_count = %uu;\n"
+                "    usse_prog_entry = %uu;\n"
+                "    usse_prog_phase1 = %uu;\n"
+                "    usse_prog_code_base = %uu;\n"
+                "    usse_prog_base_va = %uu;\n"
+                "    usse_run_begin();\n",
+                prog->count, prog->entry, prog->phase1, prog->code_base, prog->base_va);
+    while (ok && steps++ <= 2 * prog->count) {
+        uint64_t word;
+        uint32_t op;
+
+        if (pc >= prog->count) {
+            ok = append(&src, &cap, &at, "    if (!usse_done && usse_status == USSE_OK) {\n"
+                                         "        usse_fail(USSE_ERR_FETCH);\n"
+                                         "    }\n");
+            break;
+        }
+        word = prog->insn[pc];
+        op = HI_BITS(word, 27, 31);
+        snprintf(w, sizeof(w), "uvec2(0x%08xu, 0x%08xu)", (uint32_t)word, (uint32_t)(word >> 32));
+        if (op == 0x04 || op == 0x1c) {
+            ok = append(&src, &cap, &at,
+                        "    {\n"
+                        "        bool act = !usse_done && usse_status == USSE_OK;\n"
+                        "\n"
+                        "        usse_exec_%s(%s, act);\n"
+                        "        if (act && usse_status == USSE_OK) {\n"
+                        "            usse_advance(%s, USSE_NONE);\n"
+                        "        }\n"
+                        "    }\n",
+                        op == 0x04 ? "deriv" : "smp", w, w);
+        } else {
+            ok = append(&src, &cap, &at,
+                        "    if (!usse_done && usse_status == USSE_OK) {\n"
+                        "        uint next = USSE_NONE;\n"
+                        "\n"
+                        "        %s\n"
+                        "        if (usse_status == USSE_OK) {\n"
+                        "            usse_advance(%s, next);\n"
+                        "        }\n"
+                        "    }\n",
+                        class_call(op, call, sizeof(call), w), w);
+        }
+        if (!usse_insn_is_end(word)) {
+            pc++;
+        } else if (phase_pending) {
+            pc = prog->phase1;
+            phase_pending = false;
+        } else {
+            break;
+        }
+    }
+    if (!ok || !append(&src, &cap, &at, "}\n")) {
+        free(src);
+        return NULL;
+    }
+    return src;
+}
+
+char *sgx_usse_program_source(const USSEProgram *prog)
+{
+    if (straight_line(prog)) {
+        return straight_source(prog);
+    }
+    size_t cap = 1024 + (size_t)prog->count * 256, at = 0;
+    char *src = malloc(cap);
+    char w[48], call[128];
+
+    if (!src) {
+        return NULL;
+    }
+    at += (size_t)snprintf(src + at, cap - at,
+                           "void usse_run_program()\n"
+                           "{\n"
+                           "    uint steps = 0u;\n"
+                           "\n"
+                           "    usse_prog_count = %uu;\n"
+                           "    usse_prog_entry = %uu;\n"
+                           "    usse_prog_phase1 = %uu;\n"
+                           "    usse_prog_code_base = %uu;\n"
+                           "    usse_prog_base_va = %uu;\n"
+                           "    usse_run_begin();\n"
+                           "    for (;;) {\n"
+                           "        bool stop;\n"
+                           "        uint qpc = usse_next_pc(stop);\n"
+                           "        bool act;\n"
+                           "\n"
+                           "        if (stop) {\n"
+                           "            return;\n"
+                           "        }\n"
+                           "        act = !usse_done && usse_pc == qpc;\n"
+                           "        if (++steps > STEP_LIMIT) {\n"
+                           "            if (act) {\n"
+                           "                usse_fail(USSE_ERR_LIMIT);\n"
+                           "            }\n"
+                           "            return;\n"
+                           "        }\n"
+                           "        switch (qpc) {\n",
+                           prog->count, prog->entry, prog->phase1, prog->code_base, prog->base_va);
+    for (uint32_t i = 0; i < prog->count; i++) {
+        uint64_t word = prog->insn[i];
+        uint32_t op = HI_BITS(word, 27, 31);
+
+        snprintf(w, sizeof(w), "uvec2(0x%08xu, 0x%08xu)", (uint32_t)word, (uint32_t)(word >> 32));
+        if (op == 0x04 || op == 0x1c) {
+            /* derivatives and samples run on every lane of the quad, which hand their registers over */
+            at += (size_t)snprintf(src + at, cap - at,
+                                   "        case %uu:\n"
+                                   "            usse_exec_%s(%s, act);\n"
+                                   "            if (act && usse_status == USSE_OK) {\n"
+                                   "                usse_advance(%s, USSE_NONE);\n"
+                                   "            }\n"
+                                   "            break;\n",
+                                   i, op == 0x04 ? "deriv" : "smp", w, w);
+        } else {
+            at += (size_t)snprintf(src + at, cap - at,
+                                   "        case %uu:\n"
+                                   "            if (act) {\n"
+                                   "                uint next = USSE_NONE;\n"
+                                   "\n"
+                                   "                %s\n"
+                                   "                if (usse_status == USSE_OK) {\n"
+                                   "                    usse_advance(%s, next);\n"
+                                   "                }\n"
+                                   "            }\n"
+                                   "            break;\n",
+                                   i, class_call(op, call, sizeof(call), w), w);
+        }
+        if (cap - at < 512) {
+            char *more = realloc(src, cap * 2);
+
+            if (!more) {
+                free(src);
+                return NULL;
+            }
+            src = more;
+            cap *= 2;
+        }
+    }
+    snprintf(src + at, cap - at,
+             "        default:\n"
+             "            if (act) {\n"
+             "                usse_fail(USSE_ERR_FETCH);\n"
+             "            }\n"
+             "            return;\n"
+             "        }\n"
+             "    }\n"
+             "}\n");
+    return src;
+}
+
+/*
+ * c10 channel values over 255 as the host's float division rounds them, for -512 to 511 at index + 512: a
+ * table keeps the gpu's inexact division out of the c10 reads (usse-core.glsl usse_c10_unit)
+ */
+static char *c10_table(void)
+{
+    size_t cap = 1024 * 14 + 128, at = 0;
+    char *t = malloc(cap);
+
+    if (!t) {
+        return NULL;
+    }
+    at += (size_t)snprintf(t + at, cap - at, "const uint usse_c10_over_255[1024] = uint[1024](");
+    for (int i = 0; i < 1024; i++) {
+        float f = (float)(i - 512) / 255.0f;
+        uint32_t u;
+
+        memcpy(&u, &f, sizeof(u));
+        at += (size_t)snprintf(t + at, cap - at, "%s0x%08xu", i ? "," : "", u);
+    }
+    snprintf(t + at, cap - at, ");\n");
+    return t;
+}
+
+char *sgx_usse_shader_source(const SGXUsseVariant *v, const char *prefix, const char *suffix)
+{
+    const char *parts[] = { sgx_glsl_usse_core, sgx_glsl_usse_alu, sgx_glsl_usse_int, sgx_glsl_usse_flow };
+    char head[512];
+    size_t len, at;
+    char *src, *table = c10_table();
+    int n;
+
+    if (!table) {
+        return NULL;
+    }
+
+    n = snprintf(head, sizeof(head),
+                 "#version 450\n"
+                 "#extension GL_KHR_shader_subgroup_basic : require\n"
+                 "#extension GL_KHR_shader_subgroup_quad : require\n"
+                 "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
+                 "#define USSE_FILE %u\n"
+                 "#define USSE_SCRATCH_N %u\n"
+                 "%s%s",
+                 v->file < 1 ? 1 : (v->file > 128 ? 128 : v->file), v->scratch, v->quad ? "#define USSE_QUAD_MODE 1\n" : "",
+                 v->interpreter ? "" : "#define USSE_NO_INTERPRETER 1\n");
+    if (n < 0 || (size_t)n >= sizeof(head)) {
+        free(table);
+        return NULL;
+    }
+    len = (size_t)n + strlen(table) + strlen(prefix) + strlen(suffix) + 3;
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+        len += strlen(parts[i]) + 1;
+    }
+    src = malloc(len);
+    if (!src) {
+        free(table);
+        return NULL;
+    }
+    at = 0;
+    memcpy(src + at, head, (size_t)n);
+    at += (size_t)n;
+    at += (size_t)sprintf(src + at, "%s", table);
+    at += (size_t)sprintf(src + at, "%s\n", prefix);
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+        at += (size_t)sprintf(src + at, "%s\n", parts[i]);
+    }
+    sprintf(src + at, "%s\n", suffix);
+    free(table);
+    return src;
+}

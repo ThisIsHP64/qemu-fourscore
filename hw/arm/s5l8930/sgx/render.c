@@ -7,10 +7,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "render-internal.h"
+#ifdef CONFIG_SGX_VULKAN
+#include "vk/vk-pixel.h"
+#endif
 
 static pthread_mutex_t error_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
 
 void note_error(Renderer *r, const char *fmt, ...)
 {
@@ -139,6 +151,18 @@ static void run_pixel_stage(Renderer *r)
     for (uint32_t t = 0; t < threads; t++) {
         r->stats->pixels += workers[t].pixels;
     }
+#ifdef CONFIG_SGX_VULKAN
+    if (r->job->gpu) {
+        /* phase 7a: the frame only travels through the gpu, which must hand it back unchanged */
+        uint64_t start = now_us();
+        char err[128];
+
+        if (!sgx_vk_pixel_roundtrip(r->job->gpu, fb->pixels, fb->width, y0, y1, err, sizeof(err))) {
+            note_error(r, "gpu: %s", err);
+        }
+        r->stats->gpu_us += now_us() - start;
+    }
+#endif
 }
 
 static uint32_t zls_padded_pixels(uint32_t width, uint32_t height)
@@ -244,6 +268,7 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
 {
     Renderer *r = calloc(1, sizeof(*r));
     size_t npix = (size_t)fb->width * fb->height;
+    uint64_t t0, t1, t2, t3;
     bool ended;
 
     memset(stats, 0, sizeof(*stats));
@@ -273,11 +298,18 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
     for (size_t i = 0; i < npix; i++) {
         r->depth[i] = job->zls.bg_depth;
     }
+    t0 = now_us();
     zls_load(r);
+    t1 = now_us();
     ended = job->kind == SGX_JOB_TRANSFER ? xfer_objects(r) : vdm_walk(r);
     stats->prims = r->nprims;
+    t2 = now_us();
     run_pixel_stage(r);
+    t3 = now_us();
     zls_store(r);
+    stats->io_us += t1 - t0 + now_us() - t3;
+    stats->front_us += t2 - t1;
+    stats->pixel_us += t3 - t2;
     free_renderer(r);
     free(r);
     return ended;
@@ -312,6 +344,7 @@ bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats 
     const char *err = NULL;
     bool ok = false;
     SGXBifMem bif;
+    uint64_t io = 0, start;
 
     /* every gpu access goes through the bif, which tiles the swap chain's range */
     mem = sgx_bif_mem_init(&bif, mem, job->bif);
@@ -324,9 +357,11 @@ bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats 
         goto out;
     }
     /* the tiles start as the target's previous contents, which partial draws rely on */
+    start = now_us();
     if (!sgx_pbe_surface_load(mem, job->pbe, tw, th, 0, th, target, &err)) {
         goto out;
     }
+    io = now_us() - start;
     if (down > 1) {
         for (uint32_t y = 0; y < fb.height; y++) {
             for (uint32_t x = 0; x < fb.width; x++) {
@@ -342,8 +377,11 @@ bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats 
         if (down > 1) {
             downscale_rows(&fb, target, tw, y0, y1 < th ? y1 : th);
         }
+        start = now_us();
         ok = sgx_pbe_surface_store(mem, job->pbe, tw, th, y0, y1 < th ? y1 : th, target, &err);
+        io += now_us() - start;
     }
+    stats->io_us += io;
 out:
     if (target != fb.pixels) {
         free(target);

@@ -138,6 +138,17 @@ if have_block
   tests += {'test-crypto-pbkdf': [io]}
 endif
 
+if is_variable('sgx_vulkan_found') and sgx_vulkan_found
+  tests += {
+    'test-sgx-vk': ['../../hw/arm/s5l8930/sgx/vk/vk-context.c', '../../hw/arm/s5l8930/sgx/vk/vk-pixel.c',
+                    sgx_vulkan],
+    'test-sgx-usse-glsl': ['../../hw/arm/s5l8930/sgx/vk/vk-context.c', '../../hw/arm/s5l8930/sgx/vk/usse-shader.c',
+                           '../../hw/arm/s5l8930/sgx/usse-decode.c', '../../hw/arm/s5l8930/sgx/usse-alu.c',
+                           '../../hw/arm/s5l8930/sgx/usse-int.c', '../../hw/arm/s5l8930/sgx/usse-flow.c',
+                           sgx_glsl_h, sgx_vulkan],
+  }
+endif
+
 if have_system
   tests += {
     'ptimer-test': ['ptimer-test-stubs.c', meson.project_source_root() / 'hw/core/ptimer.c'],
@@ -197,6 +208,8 @@ slow_tests = {
   'test-crypto-tlscredsx509': 90,
   'test-crypto-tlssession': 90,
   'test-replication': 60,
+  # the gpu usse interpreter's differential fuzz: about 90 s on the software vulkan device
+  'test-sgx-usse-glsl': 300,
 }
 
 foreach test_name, extra: tests

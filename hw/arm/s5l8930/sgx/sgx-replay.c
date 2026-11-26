@@ -1,12 +1,22 @@
 /*
- * offline replay of a captured sgx535 render: sgx-replay JOB OUT.ppm
- * the job file comes from fourscore-tools sgx-export; OUT "-" writes the ppm to stdout
+ * offline replay of captured sgx535 renders
+ *
+ *   sgx-replay [--time] [--gpu[=DEVICE]] JOB OUT.ppm
+ *       renders one job, writes the target as a ppm (OUT "-" is stdout) and a summary line to stderr
+ *   sgx-replay --compare [--time] [--gpu=DEVICE] JOB...
+ *       renders every job on the cpu and on the gpu from the same pages and counts the pixels that differ
+ *
+ * job files come from fourscore-tools sgx-export. --gpu needs a build with CONFIG_SGX_VULKAN; DEVICE is
+ * "auto" (default), "cpu" (lavapipe) or part of a device name
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "pbe.h"
 #include "render.h"
+#ifdef CONFIG_SGX_VULKAN
+#include "vk/vk-pixel.h"
+#endif
 
 #define PAGE 0x1000u
 #define MAGIC 0x4a584753u
@@ -14,8 +24,24 @@
 typedef struct Pages {
     uint32_t count;
     uint32_t *dva;
-    uint8_t *data;  /* count * PAGE */
+    uint8_t *data;      /* count * PAGE, what the render reads and writes */
+    uint8_t *pristine;  /* the captured contents, so one job can be rendered twice */
 } Pages;
+
+typedef struct Job {
+    const char *path;
+    Pages pages;
+    SGXRenderJob job;
+    SGXMem mem;
+    uint32_t kind;
+} Job;
+
+typedef struct Run {
+    SGXRenderStats stats;
+    bool ended, stored;
+    const char *why;
+    uint32_t *back;  /* the target read back through the bif, width * height */
+} Run;
 
 static const uint8_t *find_page(const Pages *p, uint32_t dva)
 {
@@ -76,121 +102,306 @@ static bool replay_write(void *opaque, uint32_t dva, const void *buf, size_t len
     return true;
 }
 
-int main(int argc, char **argv)
+static void free_job(Job *j)
 {
-    FILE *f;
-    uint32_t head[3], n, cmd = 0, kind = SGX_JOB_RENDER, word_a = 0, bif[SGX_BIF_TILES];
-    SGXRenderJob job;
-    Pages pages = { 0 };
-    SGXMem mem;
-    SGXRenderStats stats;
-    const char *why;
-    bool ended, stored;
-    uint32_t *back;
-    uint32_t width, height;
-    SGXBifMem bif_mem;
+    free(j->pages.dva);
+    free(j->pages.data);
+    free(j->pages.pristine);
+    memset(j, 0, sizeof(*j));
+}
 
-    if (argc != 3) {
-        fprintf(stderr, "usage: %s JOB OUT.ppm\n", argv[0]);
-        return 2;
-    }
-    f = fopen(argv[1], "rb");
+/* reads a job file; keep_pristine keeps a second copy of the pages for a second render */
+static bool load_job(const char *path, Job *j, bool keep_pristine)
+{
+    FILE *f = fopen(path, "rb");
+    uint32_t head[3], n, cmd = 0, word_a = 0, bif[SGX_BIF_TILES];
+    SGXRenderJob *job = &j->job;
+
+    memset(j, 0, sizeof(*j));
+    j->path = path;
+    j->kind = SGX_JOB_RENDER;
     if (!f) {
-        perror(argv[1]);
-        return 1;
+        perror(path);
+        return false;
     }
-    memset(&job, 0, sizeof(job));
     /* version 1: vdm start; 2 adds the 3d command block; 3 starts with the kind and, for a transfer, gives the
      * packet in place of the vdm start (the replay then decodes the transfer itself), and ends the header with
      * the ten bif tiling registers. older files get the ranges iOS 5 programs */
-    job.bif[1] = SGX_BIF_IOS5_TILE1;
-    job.bif[2] = SGX_BIF_IOS5_TILE2;
+    job->bif[1] = SGX_BIF_IOS5_TILE1;
+    job->bif[2] = SGX_BIF_IOS5_TILE2;
     if (fread(head, 4, 2, f) != 2 || head[0] != MAGIC || head[1] < 1 || head[1] > 3 ||
-        (head[1] >= 3 && fread(&kind, 4, 1, f) != 1) || fread(&word_a, 4, 1, f) != 1 ||
-        (head[1] >= 2 && fread(&cmd, 4, 1, f) != 1) || fread(job.pbe, 4, 4, f) != 4 ||
-        fread(job.code_base, 4, SGX_CODE_BASES, f) != SGX_CODE_BASES ||
+        (head[1] >= 3 && fread(&j->kind, 4, 1, f) != 1) || fread(&word_a, 4, 1, f) != 1 ||
+        (head[1] >= 2 && fread(&cmd, 4, 1, f) != 1) || fread(job->pbe, 4, 4, f) != 4 ||
+        fread(job->code_base, 4, SGX_CODE_BASES, f) != SGX_CODE_BASES ||
         (head[1] >= 3 && fread(bif, 4, SGX_BIF_TILES, f) != SGX_BIF_TILES) || fread(&n, 4, 1, f) != 1) {
-        fprintf(stderr, "%s: not a job file\n", argv[1]);
-        return 1;
+        fprintf(stderr, "%s: not a job file\n", path);
+        fclose(f);
+        return false;
     }
-    pages.count = n;
-    pages.dva = malloc(n * sizeof(uint32_t));
-    pages.data = malloc((size_t)n * PAGE);
-    if (!pages.dva || !pages.data) {
-        return 1;
+    j->pages.count = n;
+    j->pages.dva = malloc(n * sizeof(uint32_t));
+    j->pages.data = malloc((size_t)n * PAGE);
+    if (!j->pages.dva || !j->pages.data) {
+        fprintf(stderr, "%s: out of memory\n", path);
+        fclose(f);
+        return false;
     }
     for (uint32_t i = 0; i < n; i++) {
-        if (fread(&pages.dva[i], 4, 1, f) != 1 || fread(pages.data + (size_t)i * PAGE, PAGE, 1, f) != 1) {
-            fprintf(stderr, "%s: truncated\n", argv[1]);
-            return 1;
+        if (fread(&j->pages.dva[i], 4, 1, f) != 1 || fread(j->pages.data + (size_t)i * PAGE, PAGE, 1, f) != 1) {
+            fprintf(stderr, "%s: truncated\n", path);
+            fclose(f);
+            return false;
         }
     }
     fclose(f);
+    if (keep_pristine) {
+        j->pages.pristine = malloc((size_t)n * PAGE);
+        if (!j->pages.pristine) {
+            fprintf(stderr, "%s: out of memory\n", path);
+            return false;
+        }
+        memcpy(j->pages.pristine, j->pages.data, (size_t)n * PAGE);
+    }
     if (head[1] >= 3) {
-        memcpy(job.bif, bif, sizeof(bif));
+        memcpy(job->bif, bif, sizeof(bif));
     }
 
-    mem.opaque = &pages;
-    mem.read = replay_read;
-    mem.write = replay_write;
-    if (kind == SGX_JOB_TRANSFER) {
-        uint32_t regs[SGX_CODE_BASES];
+    j->mem.opaque = &j->pages;
+    j->mem.read = replay_read;
+    j->mem.write = replay_write;
+    if (j->kind == SGX_JOB_TRANSFER) {
+        uint32_t regs[SGX_CODE_BASES], keep[SGX_BIF_TILES];
 
         for (int i = 0; i < SGX_CODE_BASES; i++) {
-            regs[i] = job.code_base[i] >> 7;
+            regs[i] = job->code_base[i] >> 7;
         }
-        uint32_t keep[SGX_BIF_TILES];
-
-        memcpy(keep, job.bif, sizeof(keep));
-        if (!sgx_job_from_transfer(&mem, word_a, regs, &job)) {
-            fprintf(stderr, "%s: transfer packet %#x has nothing to draw\n", argv[1], word_a);
-            return 1;
+        memcpy(keep, job->bif, sizeof(keep));
+        if (!sgx_job_from_transfer(&j->mem, word_a, regs, job)) {
+            fprintf(stderr, "%s: transfer packet %#x has nothing to draw\n", path, word_a);
+            return false;
         }
-        memcpy(job.bif, keep, sizeof(keep));
+        memcpy(job->bif, keep, sizeof(keep));
     } else {
-        job.kind = SGX_JOB_RENDER;
-        job.vdm_start = word_a;
-        job.scale = 1;
-        sgx_job_read_cmd(&mem, cmd, &job);
+        job->kind = SGX_JOB_RENDER;
+        job->vdm_start = word_a;
+        job->scale = 1;
+        sgx_job_read_cmd(&j->mem, cmd, job);
     }
-    job.threads = getenv("SGX_REPLAY_THREADS") ? (uint32_t)atoi(getenv("SGX_REPLAY_THREADS")) : 0;
-    width = sgx_job_width(&job);
-    height = sgx_job_height(&job);
-    stored = sgx_job_execute(&job, &mem, &stats, &ended, &why);
-    fprintf(stderr, "%ux%u%s %s %s: %u draws, %u prims, %u pixels, %u skipped, %u errors%s%s\n",
-            sgx_job_frame_width(&job), sgx_job_frame_height(&job), sgx_job_downscale(&job) > 1 ? " downscaled" : "",
-            kind == SGX_JOB_TRANSFER ? "transfer" : "vdm", ended ? "ended" : "NOT ended", stats.draws, stats.prims,
-            stats.pixels, stats.skipped_draws, stats.errors, stats.errors ? "; last: " : "", stats.last_error);
-    if (!stored) {
-        fprintf(stderr, "target %#x: %s\n", job.pbe[3], why);
-    }
+    job->threads = getenv("SGX_REPLAY_THREADS") ? (uint32_t)atoi(getenv("SGX_REPLAY_THREADS")) : 0;
+    return true;
+}
 
-    /* the ppm shows the target as a later gpu access reads it back, through the bif like the store */
-    back = malloc((size_t)width * height * 4);
-    if (!back) {
-        return 1;
+/* renders the job from its captured pages with the given pixel stage and reads the target back */
+static bool run_job(Job *j, SGXVkPixel *gpu, Run *run)
+{
+    uint32_t width = sgx_job_width(&j->job), height = sgx_job_height(&j->job);
+    SGXBifMem bif_mem;
+    const char *why;
+
+    memset(run, 0, sizeof(*run));
+    if (j->pages.pristine) {
+        memcpy(j->pages.data, j->pages.pristine, (size_t)j->pages.count * PAGE);
     }
-    if (!sgx_pbe_surface_load(sgx_bif_mem_init(&bif_mem, &mem, job.bif), job.pbe, width, height, 0, height, back,
-                              &why)) {
-        fprintf(stderr, "target %#x: %s, writing magenta\n", job.pbe[3], why);
+    j->job.gpu = gpu;
+    run->stored = sgx_job_execute(&j->job, &j->mem, &run->stats, &run->ended, &run->why);
+    run->back = malloc((size_t)width * height * 4);
+    if (!run->back) {
+        return false;
+    }
+    /* the target as a later gpu access reads it back, through the bif like the store */
+    if (!sgx_pbe_surface_load(sgx_bif_mem_init(&bif_mem, &j->mem, j->job.bif), j->job.pbe, width, height, 0,
+                              height, run->back, &why)) {
+        fprintf(stderr, "target %#x: %s, writing magenta\n", j->job.pbe[3], why);
         for (size_t i = 0; i < (size_t)width * height; i++) {
-            back[i] = 0xffff00ff;
+            run->back[i] = 0xffff00ff;
         }
     }
-    f = strcmp(argv[2], "-") ? fopen(argv[2], "wb") : stdout;
+    return true;
+}
+
+static void print_summary(const Job *j, const Run *run)
+{
+    const SGXRenderStats *st = &run->stats;
+
+    fprintf(stderr, "%ux%u%s %s %s: %u draws, %u prims, %u pixels, %u skipped, %u errors%s%s\n",
+            sgx_job_frame_width(&j->job), sgx_job_frame_height(&j->job),
+            sgx_job_downscale(&j->job) > 1 ? " downscaled" : "", j->kind == SGX_JOB_TRANSFER ? "transfer" : "vdm",
+            run->ended ? "ended" : "NOT ended", st->draws, st->prims, st->pixels, st->skipped_draws, st->errors,
+            st->errors ? "; last: " : "", st->last_error);
+    if (!run->stored) {
+        fprintf(stderr, "target %#x: %s\n", j->job.pbe[3], run->why);
+    }
+}
+
+static void print_time(const char *label, const SGXRenderStats *st)
+{
+    fprintf(stderr, "time%s%s: front %llu us, pixel %llu us (gpu %llu), io %llu us\n", *label ? " " : "", label,
+            (unsigned long long)st->front_us, (unsigned long long)st->pixel_us, (unsigned long long)st->gpu_us,
+            (unsigned long long)st->io_us);
+}
+
+static bool write_ppm(const char *path, const uint32_t *px, uint32_t width, uint32_t height)
+{
+    FILE *f = strcmp(path, "-") ? fopen(path, "wb") : stdout;
+
     if (!f) {
-        perror(argv[2]);
-        return 1;
+        perror(path);
+        return false;
     }
     fprintf(f, "P6\n%u %u\n255\n", width, height);
     for (size_t i = 0; i < (size_t)width * height; i++) {
-        uint8_t rgb[3] = { back[i] >> 16 & 0xff, back[i] >> 8 & 0xff, back[i] & 0xff };
+        uint8_t rgb[3] = { px[i] >> 16 & 0xff, px[i] >> 8 & 0xff, px[i] & 0xff };
 
         fwrite(rgb, 1, 3, f);
     }
     if (fclose(f) != 0) {
-        perror(argv[2]);
-        return 1;
+        perror(path);
+        return false;
     }
-    return 0;
+    return true;
+}
+
+/* the largest difference of any byte of a pixel pair */
+static uint32_t pixel_delta(uint32_t a, uint32_t b)
+{
+    uint32_t d = 0;
+
+    for (int c = 0; c < 32; c += 8) {
+        int x = (int)(a >> c & 0xff) - (int)(b >> c & 0xff);
+
+        x = x < 0 ? -x : x;
+        d = (uint32_t)x > d ? (uint32_t)x : d;
+    }
+    return d;
+}
+
+static int usage(const char *argv0)
+{
+    fprintf(stderr, "usage: %s [--time] [--gpu[=DEVICE]] JOB OUT.ppm\n"
+                    "       %s --compare [--time] [--gpu=DEVICE] JOB...\n", argv0, argv0);
+    return 2;
+}
+
+int main(int argc, char **argv)
+{
+    bool timing = false, compare = false, want_gpu = false;
+    const char *device = NULL;
+    SGXVkPixel *gpu = NULL;
+    int first = 1, status = 0;
+
+    for (; first < argc && strncmp(argv[first], "--", 2) == 0; first++) {
+        if (strcmp(argv[first], "--time") == 0) {
+            timing = true;
+        } else if (strcmp(argv[first], "--compare") == 0) {
+            compare = want_gpu = true;
+        } else if (strcmp(argv[first], "--gpu") == 0) {
+            want_gpu = true;
+        } else if (strncmp(argv[first], "--gpu=", 6) == 0) {
+            want_gpu = true;
+            device = argv[first] + 6;
+        } else {
+            return usage(argv[0]);
+        }
+    }
+    if (compare ? first >= argc : argc - first != 2) {
+        return usage(argv[0]);
+    }
+    if (want_gpu) {
+#ifdef CONFIG_SGX_VULKAN
+        char err[256];
+
+        gpu = sgx_vk_pixel_new(device, NULL, err, sizeof(err));
+        if (!gpu) {
+            fprintf(stderr, "gpu: %s\n", err);
+            return 1;
+        }
+        fprintf(stderr, "gpu: %s\n", sgx_vk_pixel_device(gpu));
+#else
+        fprintf(stderr, "%s: built without CONFIG_SGX_VULKAN (make VULKAN=1), no gpu %s\n", argv[0],
+                device ? device : "auto");
+        return 1;
+#endif
+    }
+
+    if (!compare) {
+        Job j;
+        Run run;
+
+        if (!load_job(argv[first], &j, false) || !run_job(&j, gpu, &run)) {
+            status = 1;
+        } else {
+            print_summary(&j, &run);
+            if (timing) {
+                print_time("", &run.stats);
+            }
+            if (!write_ppm(argv[first + 1], run.back, sgx_job_width(&j.job), sgx_job_height(&j.job))) {
+                status = 1;
+            }
+            free(run.back);
+        }
+        free_job(&j);
+    } else {
+        uint32_t jobs = 0, differ = 0, failed = 0;
+        SGXRenderStats cpu_total = { 0 }, gpu_total = { 0 };
+
+        for (int i = first; i < argc; i++) {
+            Job j;
+            Run a, b;
+
+            if (!load_job(argv[i], &j, true) || !run_job(&j, NULL, &a)) {
+                failed++;
+                free_job(&j);
+                continue;
+            }
+            if (!run_job(&j, gpu, &b)) {
+                failed++;
+                free(a.back);
+                free_job(&j);
+                continue;
+            }
+            size_t n = (size_t)sgx_job_width(&j.job) * sgx_job_height(&j.job), bad = 0;
+            uint32_t worst = 0;
+
+            for (size_t k = 0; k < n; k++) {
+                if (a.back[k] != b.back[k]) {
+                    uint32_t d = pixel_delta(a.back[k], b.back[k]);
+
+                    bad++;
+                    worst = d > worst ? d : worst;
+                }
+            }
+            jobs++;
+            if (bad || b.stats.errors != a.stats.errors) {
+                differ++;
+                fprintf(stderr, "%s: %zu pixels differ (max delta %u), errors cpu %u gpu %u%s%s\n", argv[i], bad,
+                        worst, a.stats.errors, b.stats.errors, b.stats.errors ? "; gpu last: " : "",
+                        b.stats.last_error);
+            }
+            if (timing) {
+                fprintf(stderr, "%s: cpu pixel %llu us, gpu pixel %llu us (gpu %llu), front %llu us\n", argv[i],
+                        (unsigned long long)a.stats.pixel_us, (unsigned long long)b.stats.pixel_us,
+                        (unsigned long long)b.stats.gpu_us, (unsigned long long)a.stats.front_us);
+            }
+            cpu_total.front_us += a.stats.front_us;
+            cpu_total.pixel_us += a.stats.pixel_us;
+            cpu_total.io_us += a.stats.io_us;
+            gpu_total.front_us += b.stats.front_us;
+            gpu_total.pixel_us += b.stats.pixel_us;
+            gpu_total.gpu_us += b.stats.gpu_us;
+            gpu_total.io_us += b.stats.io_us;
+            free(a.back);
+            free(b.back);
+            free_job(&j);
+        }
+        fprintf(stderr, "compare: %u jobs, %u differ, %u could not be rendered\n", jobs, differ, failed);
+        if (timing) {
+            print_time("cpu", &cpu_total);
+            print_time("gpu", &gpu_total);
+        }
+        status = differ || failed ? 3 : 0;
+    }
+#ifdef CONFIG_SGX_VULKAN
+    sgx_vk_pixel_free(gpu);
+#endif
+    return status;
 }

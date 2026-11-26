@@ -1,0 +1,90 @@
+/*
+ * vulkan compute context of the sgx535 renderer's gpu back end
+ *
+ * one device, one compute queue and one command batch that is recorded lazily and submitted by
+ * sgx_vk_flush. every upload, dispatch and download goes through the batch in order with a full barrier
+ * between commands, so a later upload never races an earlier dispatch (renders are synchronous: the guest
+ * sees the result only once the batch has been flushed). glsl is compiled to spir-v at runtime with
+ * libshaderc; compiled pipelines go through a vulkan pipeline cache that can persist in a file.
+ */
+#ifndef HW_ARM_S5L8930_SGX_VK_CONTEXT_H
+#define HW_ARM_S5L8930_SGX_VK_CONTEXT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <vulkan/vulkan.h>
+
+#define SGX_VK_MAX_BINDINGS 8
+
+typedef struct SGXVk SGXVk;
+
+/* a device local storage buffer; the host reaches it only through sgx_vk_upload and sgx_vk_download */
+typedef struct SGXVkBuffer {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    VkDeviceSize size;
+} SGXVkBuffer;
+
+/* a compute pipeline whose bindings 0 to nbuffers-1 are storage buffers, with optional push constants */
+typedef struct SGXVkPipeline {
+    VkPipeline pipe;
+    VkPipelineLayout layout;
+    VkDescriptorSetLayout set_layout;
+    uint32_t nbuffers;
+    uint32_t push_size;
+} SGXVkPipeline;
+
+typedef struct SGXVkInfo {
+    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    bool cpu;            /* a software device (lavapipe) */
+    bool float64;        /* shaderFloat64 */
+    bool quad_compute;   /* subgroup quad operations in compute shaders */
+    uint32_t subgroup;   /* subgroup size */
+    bool preserve32;     /* signed zeros, infinities and nans kept in f32 maths on request */
+    bool preserve64;
+    bool denorm32;       /* f32 denormals kept on request */
+} SGXVkInfo;
+
+/*
+ * opens a device: device NULL, "" or "auto" picks the first discrete gpu, then integrated, virtual and cpu
+ * devices; "cpu" picks a software device; any other string picks the first device whose name contains it
+ * (case insensitive). cache_path, when not NULL, holds the pipeline cache between runs. NULL with the reason
+ * in err when no usable device opens
+ */
+SGXVk *sgx_vk_new(const char *device, const char *cache_path, char *err, size_t errlen);
+/* waits for the device, writes the pipeline cache file and releases everything */
+void sgx_vk_free(SGXVk *vk);
+const SGXVkInfo *sgx_vk_info(const SGXVk *vk);
+
+/* buffer storage is rounded up and never shrinks; reserving more than the current size drops the contents */
+bool sgx_vk_buffer_reserve(SGXVk *vk, SGXVkBuffer *b, VkDeviceSize size, char *err, size_t errlen);
+void sgx_vk_buffer_destroy(SGXVk *vk, SGXVkBuffer *b);
+
+/* compiles glsl compute source to spir-v (*spv is malloc'd, nwords 32 bit words); name labels errors */
+bool sgx_vk_compile(SGXVk *vk, const char *name, const char *glsl, uint32_t **spv, size_t *nwords, char *err,
+                    size_t errlen);
+/* the same; optimize false skips shaderc's spir-v optimiser, which is slow on large inlined shaders and
+ * whose work the driver's own compiler repeats */
+bool sgx_vk_compile_opt(SGXVk *vk, const char *name, const char *glsl, bool optimize, uint32_t **spv,
+                        size_t *nwords, char *err, size_t errlen);
+bool sgx_vk_pipeline_init(SGXVk *vk, SGXVkPipeline *p, const uint32_t *spv, size_t nwords, uint32_t nbuffers,
+                          uint32_t push_size, char *err, size_t errlen);
+void sgx_vk_pipeline_destroy(SGXVk *vk, SGXVkPipeline *p);
+
+/*
+ * batch commands, run in the order they are recorded. uploads copy data into a staging ring at once, so the
+ * caller's memory can change right after the call; downloads land in dst only when sgx_vk_flush returns true
+ */
+bool sgx_vk_upload(SGXVk *vk, SGXVkBuffer *dst, VkDeviceSize off, const void *data, size_t len, char *err,
+                   size_t errlen);
+bool sgx_vk_fill(SGXVk *vk, SGXVkBuffer *dst, VkDeviceSize off, VkDeviceSize len, uint32_t value, char *err,
+                 size_t errlen);
+bool sgx_vk_dispatch(SGXVk *vk, const SGXVkPipeline *p, SGXVkBuffer *const *bufs, const void *push,
+                     uint32_t gx, uint32_t gy, uint32_t gz, char *err, size_t errlen);
+bool sgx_vk_download(SGXVk *vk, SGXVkBuffer *src, VkDeviceSize off, void *dst, size_t len, char *err,
+                     size_t errlen);
+/* submits the batch and waits for it; false (with err) when the device failed, the downloads are then void */
+bool sgx_vk_flush(SGXVk *vk, char *err, size_t errlen);
+
+#endif

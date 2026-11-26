@@ -30,8 +30,10 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qapi/error.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "hw/core/irq.h"
@@ -39,6 +41,9 @@
 #include "hw/arm/s5l8930/sgx535.h"
 #include "sgx/job.h"
 #include "sgx/pbe.h"
+#ifdef CONFIG_SGX_VULKAN
+#include "sgx/vk/vk-pixel.h"
+#endif
 
 #define SGX_CLKGATESTATUS       0x004
 #define SGX_SOFT_RESET          0x080
@@ -298,6 +303,7 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet, int kind)
         return;
     }
     job.threads = s->render_threads;
+    job.gpu = s->gpu;
     for (int i = 0; i < SGX_BIF_TILES; i++) {
         job.bif[i] = s->regs[SGX_BIF_TILE0_REG / 4 + i];
     }
@@ -314,6 +320,7 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet, int kind)
         sgx_render_failed(s, stats.errors ? stats.last_error : "vdm stream not walked to its end");
     }
     s->render_us += g_get_monotonic_time() - start;
+    s->gpu_us += stats.gpu_us;
 }
 
 static void sgx_apply_records(S5L8930SGXState *s, uint32_t packet, const SGXRingLayout *layout)
@@ -546,6 +553,7 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->draws_skipped = 0;
     s->render_errors = 0;
     s->render_us = 0;
+    s->gpu_us = 0;
 }
 
 static void sgx_reset_exit(Object *obj, ResetType type)
@@ -571,6 +579,33 @@ static void sgx_init(Object *obj)
     object_property_add_uint32_ptr(obj, "draws-skipped", &s->draws_skipped, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "render-errors", &s->render_errors, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "render-us", &s->render_us, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "gpu-us", &s->gpu_us, OBJ_PROP_FLAG_READ);
+}
+
+/* opens the gpu pixel stage when asked for; without a usable device the renders stay on the cpu */
+static void sgx_realize(DeviceState *dev, Error **errp)
+{
+    S5L8930SGXState *s = S5L8930_SGX(dev);
+
+    if (!s->renderer || strcmp(s->renderer, "cpu") == 0) {
+        return;
+    }
+    if (strcmp(s->renderer, "vulkan") != 0) {
+        error_setg(errp, "s5l8930-sgx535: renderer must be cpu or vulkan, not \"%s\"", s->renderer);
+        return;
+    }
+#ifdef CONFIG_SGX_VULKAN
+    char err[256];
+
+    s->gpu = sgx_vk_pixel_new(s->render_device, s->render_cache, err, sizeof(err));
+    if (s->gpu) {
+        info_report("s5l8930-sgx535: gpu pixel stage on %s", sgx_vk_pixel_device(s->gpu));
+    } else {
+        warn_report("s5l8930-sgx535: no gpu pixel stage (%s), rendering on the cpu", err);
+    }
+#else
+    warn_report("s5l8930-sgx535: built without vulkan and shaderc, rendering on the cpu");
+#endif
 }
 
 static const VMStateDescription sgx_vmstate = {
@@ -598,7 +633,13 @@ static const VMStateDescription sgx_vmstate = {
 
 static void sgx_unrealize(DeviceState *dev)
 {
-    s5l8930_sgx_dump_close(S5L8930_SGX(dev));
+    S5L8930SGXState *s = S5L8930_SGX(dev);
+
+    s5l8930_sgx_dump_close(s);
+#ifdef CONFIG_SGX_VULKAN
+    sgx_vk_pixel_free(s->gpu);
+#endif
+    s->gpu = NULL;
 }
 
 static const Property sgx_properties[] = {
@@ -613,6 +654,10 @@ static const Property sgx_properties[] = {
     DEFINE_PROP_BOOL("render", S5L8930SGXState, render, true),
     /* worker threads of the pixel stage, 0 = one per host cpu */
     DEFINE_PROP_UINT32("render-threads", S5L8930SGXState, render_threads, 0),
+    /* the vulkan pixel stage only carries the frame through the gpu so far, so the cpu stays the default */
+    DEFINE_PROP_STRING("renderer", S5L8930SGXState, renderer),
+    DEFINE_PROP_STRING("render-device", S5L8930SGXState, render_device),
+    DEFINE_PROP_STRING("render-cache", S5L8930SGXState, render_cache),
 };
 
 static void sgx_class_init(ObjectClass *klass, const void *data)
@@ -623,6 +668,7 @@ static void sgx_class_init(ObjectClass *klass, const void *data)
     rc->phases.hold = sgx_reset_hold;
     rc->phases.exit = sgx_reset_exit;
     dc->vmsd = &sgx_vmstate;
+    dc->realize = sgx_realize;
     dc->unrealize = sgx_unrealize;
     dc->user_creatable = false;
     device_class_set_props(dc, sgx_properties);

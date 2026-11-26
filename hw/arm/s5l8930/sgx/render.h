@@ -8,6 +8,9 @@
 #include "bif.h"
 #include "sgx-mem.h"
 
+/* the gpu pixel stage (vk/vk-pixel.h), only built with vulkan and shaderc */
+typedef struct SGXVkPixel SGXVkPixel;
+
 #define SGX_PIXEL_PDS_BASE 0x8c000000u
 #define SGX_CODE_BASES 16
 
@@ -83,6 +86,7 @@ typedef struct SGXRenderJob {
     uint32_t code_base[SGX_CODE_BASES];  /* device addresses of the USE_CODE_BASE registers */
     uint32_t pbe[4];                     /* end of tile state: word 1 holds the frame size, word 3 the target */
     uint32_t threads;                    /* worker threads for the pixel stage, 0 picks the cpu count */
+    SGXVkPixel *gpu;                     /* gpu pixel stage, NULL draws on the cpu */
 } SGXRenderJob;
 
 typedef struct SGXFrame {
@@ -98,6 +102,9 @@ typedef struct SGXRenderStats {
     uint32_t pixels;
     uint32_t skipped_draws;  /* draws that were not drawn, with the reason in last_error */
     uint32_t errors;
+    /* microseconds spent: walking the stream and the vertex programs, the pixel stage (the gpu's share of it
+     * in gpu_us), and loading and storing the target, depth and stencil */
+    uint64_t front_us, pixel_us, gpu_us, io_us;
     char last_error[160];
 } SGXRenderStats;
 

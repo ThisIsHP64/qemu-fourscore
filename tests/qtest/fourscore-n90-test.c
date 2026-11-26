@@ -3439,6 +3439,32 @@ static void test_sgx_render_off(void)
     qtest_quit(qts);
 }
 
+/*
+ * the vulkan pixel stage on the software device, and a device name that matches nothing: either way the
+ * render completes like on the cpu (a build without vulkan, or a host without the device, stays on the cpu)
+ */
+static void test_sgx_render_vulkan(void)
+{
+    const char *devices[] = { "cpu", "no-such-gpu" };
+
+    for (size_t i = 0; i < ARRAY_SIZE(devices); i++) {
+        QTestState *qts = qtest_initf(N90_ARGS " -global s5l8930-sgx535.renderer=vulkan"
+                                      " -global s5l8930-sgx535.render-device=%s", devices[i]);
+        uint32_t pixel_dva = SGX_R_TARGET + 3 * 256 + 5 * 4;
+
+        sgx_setup(qts);
+        sgx_r_map_target(qts);
+        sgx_kick(qts);
+        qtest_writel(qts, sgx_r_target_pa(pixel_dva), 0x11223344);
+        sgx_r_queue_render(qts, SGX_R_VDM);
+        g_assert_cmpuint(sgx_counter(qts, "renders"), ==, 1);
+        g_assert_cmpuint(sgx_counter(qts, "render-errors"), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, sgx_r_target_pa(pixel_dva)), ==, 0x11223344);
+        g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 4);
+        qtest_quit(qts);
+    }
+}
+
 static void test_sgx_power_down(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -3898,6 +3924,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/sgx/render-unmapped-target", test_sgx_render_unmapped_target);
     qtest_add_func("/fourscore-n90/sgx/render-unreachable-programs", test_sgx_render_unreachable_programs);
     qtest_add_func("/fourscore-n90/sgx/render-off", test_sgx_render_off);
+    qtest_add_func("/fourscore-n90/sgx/render-vulkan", test_sgx_render_vulkan);
     qtest_add_func("/fourscore-n90/sgx/power-down", test_sgx_power_down);
     qtest_add_func("/fourscore-n90/sgx/dump", test_sgx_dump);
     qtest_add_func("/fourscore-n90/sgx/dump-code", test_sgx_dump_code);

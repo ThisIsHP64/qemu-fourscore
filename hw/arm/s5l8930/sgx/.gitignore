@@ -1,1 +1,3 @@
 sgx-replay
+# the embedded glsl header of the replay build (make VULKAN=1)
+gen/

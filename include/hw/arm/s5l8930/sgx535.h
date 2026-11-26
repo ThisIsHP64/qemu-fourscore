@@ -46,6 +46,15 @@ struct S5L8930SGXState {
     uint64_t render_us;
     bool render;
     uint32_t render_threads;
+    /*
+     * pixel stage back end: "cpu" or "vulkan" (sgx/vk/), the vulkan device ("auto", "cpu" or part of a name)
+     * and the file that keeps compiled pipelines between runs. a device that does not open leaves the cpu
+     */
+    char *renderer;
+    char *render_device;
+    char *render_cache;
+    struct SGXVkPixel *gpu;
+    uint64_t gpu_us;
     /* packet capture (sgx535-dump.c), off unless the dump property names a file */
     char *dump_path;
     uint32_t dump_depth;
