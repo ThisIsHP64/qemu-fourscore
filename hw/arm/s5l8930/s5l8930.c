@@ -320,7 +320,18 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
     {
         DeviceState *wlan = qdev_new(TYPE_BCM4329);
         DeviceState *sdhci = qdev_new(TYPE_S5L8930_SDHCI);
+        NICInfo *nd = qemu_find_nic_info(TYPE_BCM4329, true, NULL);
 
+        /*
+         * a -nic or -net nic option bridges the chip to that backend; the chip keeps
+         * its own mac, because the device tree already told the driver which one it has
+         */
+        if (nd) {
+            if (nd->netdev) {
+                qdev_prop_set_netdev(wlan, "netdev", nd->netdev);
+            }
+            nd->instantiated = 1;
+        }
         object_property_add_child(OBJECT(dev), "wlan", OBJECT(wlan));
         if (!qdev_realize_and_unref(wlan, NULL, errp)) {
             return;

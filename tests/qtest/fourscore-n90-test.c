@@ -983,6 +983,293 @@ static void test_sdio_bcm_ioctl_roundtrip(void)
     qtest_quit(qts);
 }
 
+/*
+ * bcm4329 firmware: scan, join and the data path. the access point only exists
+ * while a netdev backs the chip; a socketpair netdev lets the test play the network.
+ */
+#define BCM_CHAN_CTRL       0
+#define BCM_CHAN_EVT        1
+#define BCM_CHAN_DATA       2
+#define BCM_EVT_SET_SSID    0
+#define BCM_EVT_AUTH        3
+#define BCM_EVT_ASSOC       7
+#define BCM_EVT_LINK        16
+#define BCM_EVT_SCAN_DONE   26
+#define BCM_WLC_SET_SSID    26
+#define BCM_WLC_GET_BSSID   23
+#define BCM_WLC_GET_VAR     262
+#define BCM_WLC_SET_VAR     263
+#define BCM_FRAME_MAX       1600
+/* the virtual time a scan or join needs to complete, with margin */
+#define BCM_SETTLE_NS       (500 * SCALE_MS)
+#define BCM_NIC_ARGS        N90_ARGS " -net nic,model=bcm4329-sdio,netdev=n0 -netdev socket,id=n0,fd=%d"
+
+static const uint8_t bcm_test_bssid[6] = { 0x02, 0x46, 0x53, 0x43, 0x00, 0xfe };
+static const uint8_t bcm_test_mac[6] = { 0x02, 0x46, 0x53, 0x43, 0x00, 0x01 };
+
+/* downloads and starts the firmware and unmasks the frame indication interrupt */
+static void bcm_boot(QTestState *qts)
+{
+    uint8_t fw[8] = { 0 };
+
+    sdio_cmd52(qts, true, 0, 0x02, 0x06);
+    bcm_set_window(qts, 0);
+    sdio_cmd53(qts, true, 1, 0, fw, sizeof(fw));
+    bcm_bp_write32(qts, BCM_ENUM_BASE + BCM_ARM_CORE * 0x1000 + 0xf98, 0x10000);
+    sdio_cmd52(qts, true, 0, 0x04, 0x03);
+    bcm_bp_write32(qts, BCM_ENUM_BASE + BCM_SDIOD_CORE * 0x1000 + 0x24, 0x40);
+}
+
+static void bcm_send(QTestState *qts, uint8_t chan, const uint8_t *payload, size_t len)
+{
+    g_autofree uint8_t *f = g_malloc0(12 + len + 4);
+    uint16_t flen = 12 + len;
+    size_t total = ROUND_UP(flen, 4);
+
+    stw_le_p(f, flen);
+    stw_le_p(f + 2, ~flen);
+    f[5] = chan;
+    f[7] = 12;
+    memcpy(f + 12, payload, len);
+    for (size_t off = 0; off < total; off += 256) {
+        sdio_cmd53(qts, true, 2, 0, f + off, MIN(256, total - off));
+    }
+}
+
+/* reads one queued frame; returns its channel and puts the payload (after the sdpcm header) in out */
+static int bcm_recv(QTestState *qts, uint8_t *out, size_t *len)
+{
+    uint8_t hdr[12];
+    uint16_t flen;
+
+    sdio_cmd53(qts, false, 2, 0, hdr, sizeof(hdr));
+    flen = lduw_le_p(hdr);
+    if (!flen) {
+        return -1;
+    }
+    g_assert_cmphex((uint16_t)(flen ^ lduw_le_p(hdr + 2)), ==, 0xffff);
+    g_assert_cmpuint(flen, <=, 12 + BCM_FRAME_MAX);
+    *len = flen - 12;
+    for (size_t off = 0; off < *len; off += 256) {
+        sdio_cmd53(qts, false, 2, 0, out + off, MIN(256, *len - off));
+    }
+    return hdr[5] & 0x0f;
+}
+
+/* reads frames until one on chan arrives, failing if the queue empties first */
+static size_t bcm_recv_chan(QTestState *qts, int chan, uint8_t *out)
+{
+    size_t len;
+
+    for (int i = 0; i < 16; i++) {
+        int got = bcm_recv(qts, out, &len);
+
+        g_assert_cmpint(got, >=, 0);
+        if (got == chan) {
+            return len;
+        }
+    }
+    g_assert_not_reached();
+}
+
+/* one bcdc ioctl; returns the reply payload length and leaves the payload in out */
+static size_t bcm_ioctl(QTestState *qts, uint32_t cmd, bool set, const void *in, size_t inlen,
+                        uint32_t olen, uint8_t *out)
+{
+    uint8_t msg[16 + 256] = { 0 };
+    uint8_t rx[16 + BCM_FRAME_MAX];
+    size_t len;
+
+    g_assert_cmpuint(inlen, <=, 256);
+    stl_le_p(msg, cmd);
+    stl_le_p(msg + 4, olen);
+    stl_le_p(msg + 8, (set ? 2 : 0) | (9u << 16));
+    memcpy(msg + 16, in, inlen);
+    bcm_send(qts, BCM_CHAN_CTRL, msg, 16 + inlen);
+    len = bcm_recv_chan(qts, BCM_CHAN_CTRL, rx);
+    g_assert_cmpuint(len, >=, 16);
+    g_assert_cmphex(ldl_le_p(rx), ==, cmd);
+    g_assert_cmphex(ldl_le_p(rx + 8) >> 16, ==, 9);
+    g_assert_cmpint(ldl_le_p(rx + 12), ==, 0);
+    memcpy(out, rx + 16, len - 16);
+    return len - 16;
+}
+
+static void bcm_set_var(QTestState *qts, const char *name, const void *val, size_t len)
+{
+    uint8_t buf[256];
+    size_t nlen = strlen(name) + 1;
+    uint8_t out[256];
+
+    memcpy(buf, name, nlen);
+    memcpy(buf + nlen, val, len);
+    bcm_ioctl(qts, BCM_WLC_SET_VAR, true, buf, nlen + len, nlen + len, out);
+}
+
+/* checks the next event frame's bdc, ethernet and bcmeth framing; returns the event message */
+static const uint8_t *bcm_expect_event(QTestState *qts, uint8_t *buf, uint32_t type,
+                                       uint32_t status)
+{
+    size_t len = bcm_recv_chan(qts, BCM_CHAN_EVT, buf);
+    const uint8_t *msg = buf + 4 + 14 + 10;
+
+    g_assert_cmpuint(len, >=, 4 + 14 + 10 + 48);
+    g_assert_cmphex(buf[0] >> 4, ==, 2);
+    g_assert_cmphex(lduw_be_p(buf + 4 + 12), ==, 0x886c);
+    g_assert_cmphex(buf[4 + 14 + 5], ==, 0x00);
+    g_assert_cmphex(buf[4 + 14 + 6], ==, 0x10);
+    g_assert_cmphex(buf[4 + 14 + 7], ==, 0x18);
+    g_assert_cmphex(lduw_be_p(buf + 4 + 14 + 8), ==, 1);
+    g_assert_cmpuint(ldl_be_p(msg + 4), ==, type);
+    g_assert_cmpuint(ldl_be_p(msg + 8), ==, status);
+    return msg;
+}
+
+/* scans and returns the iscanresults reply (status word, then wl_scan_results) */
+static size_t bcm_scan(QTestState *qts, uint8_t *res, uint32_t cap)
+{
+    uint8_t evt[BCM_FRAME_MAX];
+    uint8_t params[64] = { 0 };
+    char req[] = "iscanresults";
+
+    bcm_set_var(qts, "iscan", params, sizeof(params));
+    qtest_clock_step(qts, BCM_SETTLE_NS);
+    bcm_expect_event(qts, evt, BCM_EVT_SCAN_DONE, 0);
+    return bcm_ioctl(qts, BCM_WLC_GET_VAR, false, req, sizeof(req), cap, res);
+}
+
+static void bcm_join(QTestState *qts, const char *ssid)
+{
+    uint8_t in[36] = { 0 };
+    uint8_t out[64];
+
+    stl_le_p(in, strlen(ssid));
+    memcpy(in + 4, ssid, strlen(ssid));
+    bcm_ioctl(qts, BCM_WLC_SET_SSID, true, in, sizeof(in), sizeof(in), out);
+    qtest_clock_step(qts, BCM_SETTLE_NS);
+}
+
+static void test_sdio_bcm_scan_without_backend(void)
+{
+    /* without any network option qemu would add its default user mode backend */
+    QTestState *qts = qtest_init(N90_ARGS " -nic none");
+    uint8_t res[1024];
+
+    bcm_boot(qts);
+    g_assert_cmpuint(bcm_scan(qts, res, sizeof(res)), ==, sizeof(res));
+    g_assert_cmpuint(ldl_le_p(res), ==, 0);         /* complete */
+    g_assert_cmpuint(ldl_le_p(res + 4), ==, 12);    /* nothing but the header */
+    g_assert_cmpuint(ldl_le_p(res + 12), ==, 0);    /* no bss */
+    qtest_quit(qts);
+}
+
+static void test_sdio_bcm_scan_finds_ap(void)
+{
+    int sv[2];
+    QTestState *qts;
+    uint8_t res[1024];
+    const uint8_t *bss = res + 16;
+
+    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
+    qts = qtest_initf(BCM_NIC_ARGS, sv[1]);
+    bcm_boot(qts);
+    bcm_scan(qts, res, sizeof(res));
+    g_assert_cmpuint(ldl_le_p(res), ==, 0);
+    g_assert_cmpuint(ldl_le_p(res + 8), ==, 109);
+    g_assert_cmpuint(ldl_le_p(res + 12), ==, 1);
+    /* the checks the apple driver makes: lengths within the reply, ie offset past the fixed part */
+    g_assert_cmpuint(ldl_le_p(res + 4), ==, 12 + ldl_le_p(bss + 4));
+    g_assert_cmpuint(ldl_le_p(res + 4), <=, sizeof(res) - 4);
+    g_assert_cmpuint(lduw_le_p(bss + 116), ==, 128);
+    g_assert_cmpuint(lduw_le_p(bss + 116) + ldl_le_p(bss + 120), ==, ldl_le_p(bss + 4));
+    g_assert_cmpmem(bss + 8, 6, bcm_test_bssid, 6);
+    g_assert_cmpuint(bss[18], ==, 9);
+    g_assert_cmpmem(bss + 19, 9, "Fourscore", 9);
+    g_assert_cmphex(lduw_le_p(bss + 16) & 0x10, ==, 0);   /* open: no privacy bit */
+    g_assert_cmphex(lduw_le_p(bss + 72), ==, 0x2b06);
+    /* the first ie is the ssid again */
+    g_assert_cmpuint(bss[128], ==, 0);
+    g_assert_cmpuint(bss[129], ==, 9);
+    qtest_quit(qts);
+    close(sv[0]);
+}
+
+static void test_sdio_bcm_join_wrong_ssid(void)
+{
+    int sv[2];
+    QTestState *qts;
+    uint8_t evt[BCM_FRAME_MAX];
+
+    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
+    qts = qtest_initf(BCM_NIC_ARGS, sv[1]);
+    bcm_boot(qts);
+    bcm_join(qts, "Elsewhere");
+    bcm_expect_event(qts, evt, BCM_EVT_SET_SSID, 3);     /* no networks */
+    qtest_quit(qts);
+    close(sv[0]);
+}
+
+static void test_sdio_bcm_join_and_data(void)
+{
+    int sv[2];
+    QTestState *qts;
+    uint8_t buf[BCM_FRAME_MAX];
+    uint8_t pkt[64];
+    uint8_t wire[4 + sizeof(pkt)];
+    uint32_t be_len;
+    const uint8_t *msg;
+    size_t len;
+    char ssid_req[] = "";
+
+    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
+    qts = qtest_initf(BCM_NIC_ARGS, sv[1]);
+    bcm_boot(qts);
+    bcm_join(qts, "Fourscore");
+    bcm_expect_event(qts, buf, BCM_EVT_AUTH, 0);
+    bcm_expect_event(qts, buf, BCM_EVT_ASSOC, 0);
+    msg = bcm_expect_event(qts, buf, BCM_EVT_LINK, 0);
+    g_assert_cmphex(lduw_be_p(msg + 2) & 1, ==, 1);
+    g_assert_cmpmem(msg + 24, 6, bcm_test_bssid, 6);
+    bcm_expect_event(qts, buf, BCM_EVT_SET_SSID, 0);
+    bcm_ioctl(qts, BCM_WLC_GET_BSSID, false, ssid_req, 0, 6, buf);
+    g_assert_cmpmem(buf, 6, bcm_test_bssid, 6);
+
+    /* host to network: a bdc header with one word of signalling before the frame */
+    for (size_t i = 0; i < sizeof(pkt); i++) {
+        pkt[i] = i * 7;
+    }
+    memcpy(pkt, bcm_test_bssid, 6);
+    memcpy(pkt + 6, bcm_test_mac, 6);
+    memset(buf, 0, 8);
+    buf[0] = 0x20;
+    buf[3] = 1;
+    memcpy(buf + 8, pkt, sizeof(pkt));
+    bcm_send(qts, BCM_CHAN_DATA, buf, 8 + sizeof(pkt));
+    g_assert_cmpint(recv(sv[0], &be_len, 4, MSG_WAITALL), ==, 4);
+    g_assert_cmpuint(ntohl(be_len), ==, sizeof(pkt));
+    g_assert_cmpint(recv(sv[0], buf, sizeof(pkt), MSG_WAITALL), ==, sizeof(pkt));
+    g_assert_cmpmem(buf, sizeof(pkt), pkt, sizeof(pkt));
+
+    /* network to host: the frame is announced and arrives behind a bdc header */
+    memcpy(pkt, bcm_test_mac, 6);
+    memcpy(pkt + 6, bcm_test_bssid, 6);
+    stl_be_p(wire, sizeof(pkt));
+    memcpy(wire + 4, pkt, sizeof(pkt));
+    g_assert_cmpint(write(sv[0], wire, sizeof(wire)), ==, sizeof(wire));
+    for (int i = 0; i < 1000; i++) {
+        if (qtest_readw(qts, SDIO_BASE + SDHCI_NIS) & NIS_CARD_INT) {
+            break;
+        }
+        g_usleep(1000);
+    }
+    len = bcm_recv_chan(qts, BCM_CHAN_DATA, buf);
+    g_assert_cmpuint(len, ==, 4 + sizeof(pkt));
+    g_assert_cmphex(buf[0] >> 4, ==, 2);
+    g_assert_cmpmem(buf + 4 + 4 * buf[3], sizeof(pkt), pkt, sizeof(pkt));
+    qtest_quit(qts);
+    close(sv[0]);
+}
+
 static void test_iop_halt_and_run(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -3571,6 +3858,10 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/sdio/cdma-fifo-read", test_sdio_cdma_fifo_read);
     qtest_add_func("/fourscore-n90/sdio/irq-signal", test_sdio_irq_signal);
     qtest_add_func("/fourscore-n90/sdio/bcm-ioctl-roundtrip", test_sdio_bcm_ioctl_roundtrip);
+    qtest_add_func("/fourscore-n90/sdio/bcm-scan-without-backend", test_sdio_bcm_scan_without_backend);
+    qtest_add_func("/fourscore-n90/sdio/bcm-scan-finds-ap", test_sdio_bcm_scan_finds_ap);
+    qtest_add_func("/fourscore-n90/sdio/bcm-join-wrong-ssid", test_sdio_bcm_join_wrong_ssid);
+    qtest_add_func("/fourscore-n90/sdio/bcm-join-and-data", test_sdio_bcm_join_and_data);
     qtest_add_func("/fourscore-n90/iop/halt-and-run", test_iop_halt_and_run);
     qtest_add_func("/fourscore-n90/iop/registers-store-values",
                    test_iop_registers_store_values);

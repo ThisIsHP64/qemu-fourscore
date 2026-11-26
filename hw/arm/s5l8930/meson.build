@@ -14,6 +14,7 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: files(
   'i2s.c',
   'sdhci.c',
   'bcm4329.c',
+  'bcm4329-fw.c',
   'displaypipe.c',
   'dart.c',
   'cdma.c',

@@ -23,6 +23,8 @@
  *   the request id in bits 31:16, status) that are answered on channel 0 with
  *   the same id. frames for the host are announced by the sdio device core's
  *   intstatus frame indication bit, which raises the function 1 interrupt.
+ *   what travels inside the frames (ioctls, events, ethernet data) is the
+ *   emulated firmware's business, in bcm4329-fw.c.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -39,6 +41,7 @@
 #include "migration/vmstate.h"
 #include "hw/arm/s5l8930/bcm4329.h"
 #include "hw/arm/s5l8930/sdio-card.h"
+#include "bcm4329-fw.h"
 
 /* cccr */
 #define CCCR_REV        0x00
@@ -125,23 +128,7 @@
 #define SDPCM_HWHDR     4
 #define SDPCM_SWHDR     8
 #define SDPCM_HDR       (SDPCM_HWHDR + SDPCM_SWHDR)
-#define SDPCM_CHAN_CTRL 0
-#define SDPCM_CHAN_EVT  1
-#define SDPCM_CHAN_DATA 2
 #define SDPCM_WINDOW    32
-#define BCDC_HDR        16
-#define BCDC_FLAG_ERROR 0x01
-#define BCDC_MAX_LEN    8192
-
-#define WLC_GET_MAGIC   0
-#define WLC_GET_VERSION 1
-#define WLC_GET_VAR     262
-#define WLC_SET_VAR     263
-#define WLC_IOCTL_MAGIC 0x14e46c77u
-#define WLC_IOCTL_VER   1
-
-/* a firmware version string in the shape the host prints */
-#define FW_VERSION      "wl0: Fourscore BCM4329 model version 4.218.248.0\n"
 
 typedef struct BCM4329CoreDesc {
     uint16_t id;
@@ -558,7 +545,7 @@ static void bcm_f1_access(BCM4329State *s, uint32_t addr, uint8_t *buf, size_t l
 
 /* function 2: sdpcm */
 
-static void bcm_queue_frame(BCM4329State *s, uint8_t chan, const uint8_t *payload, size_t len)
+void bcm4329_queue_frame(BCM4329State *s, uint8_t chan, const uint8_t *payload, size_t len)
 {
     GByteArray *f = g_byte_array_sized_new(SDPCM_HDR + len);
     uint8_t hdr[SDPCM_HDR] = { 0 };
@@ -575,78 +562,6 @@ static void bcm_queue_frame(BCM4329State *s, uint8_t chan, const uint8_t *payloa
     g_byte_array_append(f, payload, len);
     g_queue_push_tail(&s->rx_frames, f);
     bcm_announce_frames(s);
-}
-
-static uint32_t bcm_iovar_get(BCM4329State *s, const char *name, uint8_t *out, uint32_t len)
-{
-    memset(out, 0, len);
-    if (!strcmp(name, "cur_etheraddr")) {
-        memcpy(out, s->mac.a, MIN(len, 6));
-    } else if (!strcmp(name, "ver")) {
-        pstrcpy((char *)out, len, FW_VERSION);
-    } else {
-        qemu_log_mask(LOG_UNIMP, "bcm4329: iovar get '%s' answered with zeros\n", name);
-    }
-    return 0;
-}
-
-static void bcm_handle_ioctl(BCM4329State *s, const uint8_t *msg, size_t len)
-{
-    uint32_t cmd, olen, flags;
-    g_autofree uint8_t *resp = NULL;
-    uint8_t *data;
-    int32_t status = 0;
-
-    if (len < BCDC_HDR) {
-        qemu_log_mask(LOG_GUEST_ERROR, "bcm4329: short bcdc message (%zu bytes)\n", len);
-        return;
-    }
-    cmd = ldl_le_p(msg);
-    olen = ldl_le_p(msg + 4) & 0xffff;
-    flags = ldl_le_p(msg + 8);
-    olen = MIN(olen, BCDC_MAX_LEN);
-    resp = g_malloc0(BCDC_HDR + olen);
-    data = resp + BCDC_HDR;
-    /* the request data doubles as the input of a get (an iovar name, for example) */
-    memcpy(data, msg + BCDC_HDR, MIN(olen, len - BCDC_HDR));
-
-    switch (cmd) {
-    case WLC_GET_MAGIC:
-        if (olen >= 4) {
-            stl_le_p(data, WLC_IOCTL_MAGIC);
-        }
-        break;
-    case WLC_GET_VERSION:
-        if (olen >= 4) {
-            stl_le_p(data, WLC_IOCTL_VER);
-        }
-        break;
-    case WLC_GET_VAR: {
-        g_autofree char *name = g_strndup((const char *)msg + BCDC_HDR, len - BCDC_HDR);
-
-        DPRINTF(s, "ioctl get_var '%s' len %u\n", name, olen);
-        status = bcm_iovar_get(s, name, data, olen);
-        break;
-    }
-    case WLC_SET_VAR: {
-        g_autofree char *name = g_strndup((const char *)msg + BCDC_HDR, len - BCDC_HDR);
-
-        DPRINTF(s, "ioctl set_var '%s' len %u\n", name, olen);
-        break;
-    }
-    default:
-        DPRINTF(s, "ioctl %u (%s) len %u answered with success\n", cmd,
-                (flags & 2) ? "set" : "get", olen);
-        if (!(flags & 2)) {
-            memset(data, 0, olen);
-        }
-        break;
-    }
-    stl_le_p(resp, cmd);
-    stl_le_p(resp + 4, olen);
-    stl_le_p(resp + 8, (flags & ~BCDC_FLAG_ERROR) | (status ? BCDC_FLAG_ERROR : 0));
-    stl_le_p(resp + 12, status);
-    bcm_queue_frame(s, SDPCM_CHAN_CTRL, resp, BCDC_HDR + olen);
 }
 
 static void bcm_f2_write(BCM4329State *s, const uint8_t *buf, size_t len)
@@ -674,11 +589,10 @@ static void bcm_f2_write(BCM4329State *s, const uint8_t *buf, size_t len)
     }
     switch (chan) {
     case SDPCM_CHAN_CTRL:
-        bcm_handle_ioctl(s, buf + doff, flen - doff);
+        bcm4329_fw_ioctl(s, buf + doff, flen - doff);
         break;
     case SDPCM_CHAN_DATA:
-        /* no association exists yet, so transmitted packets have nowhere to go */
-        DPRINTF(s, "dropped data frame of %u bytes\n", flen - doff);
+        bcm4329_fw_tx_data(s, buf + doff, flen - doff);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "bcm4329: f2 frame on channel %u\n", chan);
@@ -706,6 +620,7 @@ static void bcm_f2_read(BCM4329State *s, uint8_t *buf, size_t len)
     if (s->rx_pos >= f->len) {
         g_byte_array_unref(g_queue_pop_head(&s->rx_frames));
         s->rx_pos = 0;
+        bcm4329_fw_rx_drained(s);
     }
 }
 
@@ -850,6 +765,7 @@ static void bcm_reset_state(BCM4329State *s)
     s->host_seq = 0;
     s->rx_pos = 0;
     g_queue_clear_full(&s->rx_frames, bcm_free_frame);
+    bcm4329_fw_reset(s);
     bcm_update_irq(s);
 }
 
@@ -875,12 +791,14 @@ static void bcm_realize(DeviceState *dev, Error **errp)
     bcm_build_cis(s->cis);
     s->ram = g_malloc0(BCM4329_RAM_SIZE);
     g_queue_init(&s->rx_frames);
+    bcm4329_fw_realize(s, errp);
 }
 
 static void bcm_unrealize(DeviceState *dev)
 {
     BCM4329State *s = BCM4329(dev);
 
+    bcm4329_fw_unrealize(s);
     g_queue_clear_full(&s->rx_frames, bcm_free_frame);
     g_free(s->ram);
     s->ram = NULL;
@@ -893,11 +811,11 @@ static void bcm_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->card_irq, S5L8930_SDIO_CARD_IRQ, 1);
 }
 
-/* queued frames are transient protocol replies and are not migrated */
+/* queued frames are transient replies and packets and are not migrated */
 static const VMStateDescription bcm_vmstate = {
     .name = TYPE_BCM4329,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(cccr, BCM4329State, 0x100),
         VMSTATE_UINT8_2DARRAY(fbr, BCM4329State, 3, 0x100),
@@ -914,12 +832,28 @@ static const VMStateDescription bcm_vmstate = {
         VMSTATE_BOOL(xfer_incr, BCM4329State),
         VMSTATE_UINT8(tx_seq, BCM4329State),
         VMSTATE_UINT8(host_seq, BCM4329State),
+        VMSTATE_UINT8_ARRAY(event_mask, BCM4329State, BCM4329_EVENT_MASK_LEN),
+        VMSTATE_BOOL(event_mask_set, BCM4329State),
+        VMSTATE_UINT32(infra, BCM4329State),
+        VMSTATE_UINT32(auth, BCM4329State),
+        VMSTATE_UINT32(wsec, BCM4329State),
+        VMSTATE_UINT32(wpa_auth, BCM4329State),
+        VMSTATE_UINT32(pm, BCM4329State),
+        VMSTATE_UINT32(scan_state, BCM4329State),
+        VMSTATE_UINT32(link_state, BCM4329State),
+        VMSTATE_UINT8_ARRAY(join_ssid, BCM4329State, BCM4329_SSID_MAX),
+        VMSTATE_UINT32(join_ssid_len, BCM4329State),
+        VMSTATE_TIMER_PTR(scan_timer, BCM4329State),
+        VMSTATE_TIMER_PTR(join_timer, BCM4329State),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const Property bcm_properties[] = {
     DEFINE_PROP_MACADDR("mac", BCM4329State, mac),
+    DEFINE_PROP_NETDEV("netdev", BCM4329State, conf.peers),
+    DEFINE_PROP_STRING("ap-ssid", BCM4329State, ap_ssid),
+    DEFINE_PROP_UINT8("ap-channel", BCM4329State, ap_channel, 6),
     /* logs backplane register accesses, ioctls and the boot */
     DEFINE_PROP_BOOL("debug", BCM4329State, debug, false),
 };
