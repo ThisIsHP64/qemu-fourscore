@@ -45,6 +45,19 @@ typedef struct SGXTexture {
 
 #define TEX_CACHE_MAX 1024
 
+/*
+ * decoded textures kept between renders, keyed by their image words and a hash of the bytes they were decoded
+ * from: a render reads a texture's bytes anyway, and hashing them is far cheaper than decoding them again, so a
+ * guest that rewrites a texture simply misses. entries a render holds are never evicted under it
+ */
+typedef struct SGXTexStore SGXTexStore;
+
+/* limit is the decoded bytes kept beyond what running renders hold */
+SGXTexStore *sgx_tex_store_new(size_t limit);
+void sgx_tex_store_free(SGXTexStore *s);
+/* decodes saved by the store so far, and decodes done */
+void sgx_tex_store_counts(SGXTexStore *s, uint64_t *hits, uint64_t *misses);
+
 /* the decoded textures of one render keyed by their control words. lookups take no lock: entries are only
  * appended and the count is published after the entry, so the pixel threads can decode a texture that only
  * a dependent sample names (an smp reads its words from registers) */
@@ -53,9 +66,10 @@ typedef struct SGXTexCache {
     uint32_t count;
     pthread_mutex_t lock;
     const SGXMem *mem;
+    SGXTexStore *store;  /* NULL keeps the decodes to this render */
 } SGXTexCache;
 
-void sgx_tex_cache_init(SGXTexCache *c, const SGXMem *mem);
+void sgx_tex_cache_init(SGXTexCache *c, const SGXMem *mem, SGXTexStore *store);
 void sgx_tex_cache_free(SGXTexCache *c);
 
 /* the decoded texture of four control words, decoding it on first use; null when it cannot be decoded,

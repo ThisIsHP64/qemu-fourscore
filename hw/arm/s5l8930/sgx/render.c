@@ -313,7 +313,7 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
     r->ta.wclamp = 1e-5f;
     r->scale = job->scale > 1 ? (float)job->scale : 1.0f;
     r->env = (USSEEnv){ .opaque = r, .sample = tsp_sample, .mem = mem };
-    sgx_tex_cache_init(&r->tex, mem);
+    sgx_tex_cache_init(&r->tex, mem, job->texstore);
     r->vcache_slot = malloc(MAX_INDEX * sizeof(*r->vcache_slot));
     r->vcache_stamp = calloc(MAX_INDEX, sizeof(*r->vcache_stamp));
     r->mask = malloc(npix);

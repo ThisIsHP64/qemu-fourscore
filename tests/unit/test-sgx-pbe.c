@@ -117,6 +117,47 @@ static void test_blocked_surface(void)
     g_free(back);
 }
 
+/*
+ * a clip that cuts through blocks: whole blocks move in one access and the cut ones row by row, and either way
+ * only clipped pixels change; a load through the same words gives the clipped pixels back
+ */
+static void test_blocked_partial_clip(void)
+{
+    const uint32_t word2 = 0x153f8000u, fw = 130, fh = 40, cx0 = 5, cx1 = 100, cy0 = 3, cy1 = 37;
+    const uint32_t words[4] = { cy0 << 12 | cx0, cy1 << 12 | cx1, word2, BASE };
+    uint8_t *surface = g_malloc(SIZE);
+    uint32_t *frame = g_new0(uint32_t, fw * fh), *back = g_new0(uint32_t, fw * fh);
+    SGXMem mem = { .opaque = surface, .read = mem_read, .write = mem_write };
+
+    memset(surface, 0xab, SIZE);
+    for (uint32_t i = 0; i < fw * fh; i++) {
+        frame[i] = 0x80000000u | i * 0x10307u;
+    }
+    g_assert_true(sgx_pbe_surface_store(&mem, words, fw, fh, 0, fh, frame, NULL));
+    for (uint32_t y = 0; y < 64; y++) {
+        for (uint32_t x = 0; x < 160; x++) {
+            uint32_t at = (uint32_t)sgx_block_index(x, y, 640), got = ((uint32_t *)surface)[at];
+            bool inside = x >= cx0 && x <= cx1 && y >= cy0 && y <= cy1;
+
+            if (inside) {
+                uint32_t v = frame[y * fw + x];
+
+                g_assert_cmphex(got, ==, (v & 0xff00ff00u) | (v >> 16 & 0xff) | (v & 0xff) << 16);
+            } else {
+                g_assert_cmphex(got, ==, 0xababababu);
+            }
+        }
+    }
+    g_assert_true(sgx_pbe_surface_load(&mem, words, fw, fh, 0, fh, back, NULL));
+    for (uint32_t y = cy0; y <= cy1; y++) {
+        g_assert_cmpint(memcmp(&back[y * fw + cx0], &frame[y * fw + cx0], (cx1 - cx0 + 1) * 4), ==, 0);
+    }
+    g_assert_cmphex(back[0], ==, 0);  /* outside the clip the frame is left alone */
+    g_free(surface);
+    g_free(frame);
+    g_free(back);
+}
+
 /* the 640 pitch target of the captures (word 2 0x013f8000, neither blocked nor twiddled) is linear rows: its
  * mapping ends exactly at 640 * 920 * 4 bytes */
 static void test_linear_pitch(void)
@@ -353,6 +394,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/pbe/layout", test_layout);
     g_test_add_func("/sgx/pbe/roundtrip-rows", test_roundtrip_rows);
     g_test_add_func("/sgx/pbe/blocked-surface", test_blocked_surface);
+    g_test_add_func("/sgx/pbe/blocked-partial-clip", test_blocked_partial_clip);
     g_test_add_func("/sgx/pbe/linear-pitch", test_linear_pitch);
     g_test_add_func("/sgx/pbe/bif-swap-chain", test_bif_swap_chain);
     g_test_add_func("/sgx/pbe/pack-formats", test_pack_formats);

@@ -26,13 +26,21 @@
  * +0x94 word holds the device address of that busy word. a packet word that points at such a slot
  * (its +0x94 equals its own address + 0x19c) is therefore released by storing 0 there.
  *
+ * with render-async (the default) the kick only takes the commands off the ring; renders, transfers and
+ * power downs run in order on one worker thread, which completes each job (slots, stamps, ring index) when it
+ * has been drawn and then raises the software event again, like the core finishing a job on its own time.
+ * every command carries the mmu, code base and bif registers of its kick, so later register writes cannot
+ * change a job that is already queued.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/thread.h"
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "migration/vmstate.h"
@@ -42,6 +50,7 @@
 #include "hw/arm/s5l8930/sgx535.h"
 #include "sgx/job.h"
 #include "sgx/pbe.h"
+#include "sgx/tex.h"
 #ifdef CONFIG_SGX_VULKAN
 #include "sgx/vk/vk-pixel.h"
 #endif
@@ -111,6 +120,8 @@
 /* the largest frame the renderer accepts (the iphone 4 panel is 640 x 960) and how many failures are logged */
 #define SGX_RENDER_MAX_DIM      2048u
 #define SGX_RENDER_LOG_LIMIT    8
+/* decoded texture bytes kept between renders: a few screens of full size layers */
+#define SGX_TEX_STORE_LIMIT     (256u << 20)
 
 typedef struct SGXRingLayout {
     const char *name;
@@ -128,9 +139,55 @@ static const SGXRingLayout sgx_transfer_ring = {
     "transfer", S5L8930_SGX_KIND_TRANSFER, 0x68, 0x70
 };
 
-bool s5l8930_sgx_translate(S5L8930SGXState *s, uint32_t dva, hwaddr *pa)
+/*
+ * a job reads and writes guest memory in many small pieces (tile rows, texture levels, stream words), and each
+ * would walk the two level page table again. the job keeps its translations in a direct mapped cache of words
+ * {device page, valid bit, physical page}, single words so the render threads can share it without a lock
+ */
+#define SGX_TLB_ENTRIES 64
+#define SGX_TLB_VALID   (1ull << 32)
+
+static bool sgx_tlb_lookup(uint64_t *tlb, uint32_t dva, hwaddr *pa)
 {
-    uint32_t pd = s->regs[SGX_BIF_DIR_LIST_BASE0 / 4] & ~SGX_PAGE_MASK;
+    uint64_t e = __atomic_load_n(&tlb[(dva >> 12) % SGX_TLB_ENTRIES], __ATOMIC_RELAXED);
+
+    if ((e & SGX_TLB_VALID) && (uint32_t)(e >> 44) == dva >> 12) {
+        *pa = (hwaddr)(e & 0xfffff) << 12 | (dva & SGX_PAGE_MASK);
+        return true;
+    }
+    return false;
+}
+
+static void sgx_tlb_fill(uint64_t *tlb, uint32_t dva, hwaddr pa)
+{
+    uint64_t e = (uint64_t)(dva >> 12) << 44 | SGX_TLB_VALID | (pa >> 12 & 0xfffff);
+
+    /* the cache packs 32 bit physical pages, which is all the soc's dram */
+    if (pa >> 32 == 0) {
+        __atomic_store_n(&tlb[(dva >> 12) % SGX_TLB_ENTRIES], e, __ATOMIC_RELAXED);
+    }
+}
+
+/* a command as its kick found it, with the registers its job reads */
+typedef struct SGXCommand {
+    uint32_t handler, arg2, hostctl;
+    uint32_t pd;
+    /* the job ring's write index at the kick: packets past it came with a later kick and its registers */
+    uint32_t ring_write;
+    /* translations the job's memory accesses made, see sgx_tlb_lookup */
+    uint64_t tlb[SGX_TLB_ENTRIES];
+    uint32_t bases[SGX_CODE_BASES];
+    uint32_t bif[SGX_BIF_TILES];
+} SGXCommand;
+
+static uint32_t sgx_pd(S5L8930SGXState *s)
+{
+    return s->regs[SGX_BIF_DIR_LIST_BASE0 / 4] & ~SGX_PAGE_MASK;
+}
+
+/* the mmu walk of a given page directory; the worker passes the one of its command's kick */
+static bool sgx_translate_pd(uint32_t pd, uint32_t dva, hwaddr *pa)
+{
     uint32_t pde, pte;
     MemTxResult res;
 
@@ -153,7 +210,27 @@ bool s5l8930_sgx_translate(S5L8930SGXState *s, uint32_t dva, hwaddr *pa)
     return true;
 }
 
-uint32_t s5l8930_sgx_read(S5L8930SGXState *s, uint32_t dva, void *buf, uint32_t len)
+bool s5l8930_sgx_translate(S5L8930SGXState *s, uint32_t dva, hwaddr *pa)
+{
+    return sgx_translate_pd(sgx_pd(s), dva, pa);
+}
+
+static bool sgx_translate_cached(uint32_t pd, uint64_t *tlb, uint32_t dva, hwaddr *pa)
+{
+    if (!tlb) {
+        return sgx_translate_pd(pd, dva, pa);
+    }
+    if (sgx_tlb_lookup(tlb, dva, pa)) {
+        return true;
+    }
+    if (!sgx_translate_pd(pd, dva, pa)) {
+        return false;
+    }
+    sgx_tlb_fill(tlb, dva, *pa);
+    return true;
+}
+
+static uint32_t sgx_read_pd(uint32_t pd, uint64_t *tlb, uint32_t dva, void *buf, uint32_t len)
 {
     uint32_t done = 0;
 
@@ -161,7 +238,7 @@ uint32_t s5l8930_sgx_read(S5L8930SGXState *s, uint32_t dva, void *buf, uint32_t 
         uint32_t chunk = MIN(len - done, SGX_PAGE_SIZE - ((dva + done) & SGX_PAGE_MASK));
         hwaddr pa;
 
-        if (!s5l8930_sgx_translate(s, dva + done, &pa) ||
+        if (!sgx_translate_cached(pd, tlb, dva + done, &pa) ||
             address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
                                (uint8_t *)buf + done, chunk) != MEMTX_OK) {
             break;
@@ -171,7 +248,12 @@ uint32_t s5l8930_sgx_read(S5L8930SGXState *s, uint32_t dva, void *buf, uint32_t 
     return done;
 }
 
-uint32_t s5l8930_sgx_write(S5L8930SGXState *s, uint32_t dva, const void *buf, uint32_t len)
+uint32_t s5l8930_sgx_read(S5L8930SGXState *s, uint32_t dva, void *buf, uint32_t len)
+{
+    return sgx_read_pd(sgx_pd(s), NULL, dva, buf, len);
+}
+
+static uint32_t sgx_write_pd(uint32_t pd, uint64_t *tlb, uint32_t dva, const void *buf, uint32_t len)
 {
     uint32_t done = 0;
 
@@ -179,7 +261,7 @@ uint32_t s5l8930_sgx_write(S5L8930SGXState *s, uint32_t dva, const void *buf, ui
         uint32_t chunk = MIN(len - done, SGX_PAGE_SIZE - ((dva + done) & SGX_PAGE_MASK));
         hwaddr pa;
 
-        if (!s5l8930_sgx_translate(s, dva + done, &pa) ||
+        if (!sgx_translate_cached(pd, tlb, dva + done, &pa) ||
             address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
                                 (const uint8_t *)buf + done, chunk) != MEMTX_OK) {
             break;
@@ -189,30 +271,45 @@ uint32_t s5l8930_sgx_write(S5L8930SGXState *s, uint32_t dva, const void *buf, ui
     return done;
 }
 
-static bool sgx_load(S5L8930SGXState *s, uint32_t dva, uint32_t *value)
+uint32_t s5l8930_sgx_write(S5L8930SGXState *s, uint32_t dva, const void *buf, uint32_t len)
+{
+    return sgx_write_pd(sgx_pd(s), NULL, dva, buf, len);
+}
+
+static bool sgx_load_pd(uint32_t pd, uint32_t dva, uint32_t *value)
 {
     hwaddr pa;
     MemTxResult res;
 
-    if (!s5l8930_sgx_translate(s, dva, &pa)) {
+    if (!sgx_translate_pd(pd, dva, &pa)) {
         return false;
     }
     *value = address_space_ldl_le(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, &res);
     return res == MEMTX_OK;
 }
 
-static bool sgx_store(S5L8930SGXState *s, uint32_t dva, uint32_t value)
+static bool sgx_store_pd(uint32_t pd, uint32_t dva, uint32_t value)
 {
     hwaddr pa;
     MemTxResult res;
 
-    if (!s5l8930_sgx_translate(s, dva, &pa)) {
+    if (!sgx_translate_pd(pd, dva, &pa)) {
         qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-sgx535: store to unmapped device address 0x%08x\n",
                       dva);
         return false;
     }
     address_space_stl_le(&address_space_memory, pa, value, MEMTXATTRS_UNSPECIFIED, &res);
     return res == MEMTX_OK;
+}
+
+static bool sgx_load(S5L8930SGXState *s, uint32_t dva, uint32_t *value)
+{
+    return sgx_load_pd(sgx_pd(s), dva, value);
+}
+
+static bool sgx_store(S5L8930SGXState *s, uint32_t dva, uint32_t value)
+{
+    return sgx_store_pd(sgx_pd(s), dva, value);
 }
 
 static void sgx_update_irq(S5L8930SGXState *s)
@@ -259,12 +356,16 @@ static bool sgx_find_root(S5L8930SGXState *s)
 
 static bool sgx_mem_read_cb(void *opaque, uint32_t dva, void *buf, size_t len)
 {
-    return len <= UINT32_MAX && s5l8930_sgx_read(opaque, dva, buf, len) == len;
+    SGXCommand *c = opaque;
+
+    return len <= UINT32_MAX && sgx_read_pd(c->pd, c->tlb, dva, buf, len) == len;
 }
 
 static bool sgx_mem_write_cb(void *opaque, uint32_t dva, const void *buf, size_t len)
 {
-    return len <= UINT32_MAX && s5l8930_sgx_write(opaque, dva, buf, len) == len;
+    SGXCommand *c = opaque;
+
+    return len <= UINT32_MAX && sgx_write_pd(c->pd, c->tlb, dva, buf, len) == len;
 }
 
 static void sgx_render_failed(S5L8930SGXState *s, const char *why)
@@ -280,10 +381,9 @@ static void sgx_render_failed(S5L8930SGXState *s, const char *why)
  * draws a render or transfer packet into its target surface with the software renderer. the job completes
  * either way: a packet that cannot be drawn only costs the picture, never the guest's stamps.
  */
-static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet, int kind)
+static void sgx_render_packet(S5L8930SGXState *s, SGXCommand *c, uint32_t packet, int kind)
 {
-    SGXMem mem = { .opaque = s, .read = sgx_mem_read_cb, .write = sgx_mem_write_cb };
-    uint32_t bases[SGX_CODE_BASES];
+    SGXMem mem = { .opaque = c, .read = sgx_mem_read_cb, .write = sgx_mem_write_cb };
     SGXRenderJob job;
     SGXRenderStats stats;
     const char *why;
@@ -293,11 +393,8 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet, int kind)
     if (!s->render) {
         return;
     }
-    for (int i = 0; i < SGX_CODE_BASES; i++) {
-        bases[i] = s->regs[SGX_USE_CODE_BASE0 / 4 + i];
-    }
-    ok = kind == S5L8930_SGX_KIND_RENDER ? sgx_job_from_packet(&mem, packet, bases, &job)
-                                         : sgx_job_from_transfer(&mem, packet, bases, &job);
+    ok = kind == S5L8930_SGX_KIND_RENDER ? sgx_job_from_packet(&mem, packet, c->bases, &job)
+                                         : sgx_job_from_transfer(&mem, packet, c->bases, &job);
     if (!ok) {
         sgx_render_failed(s, kind == S5L8930_SGX_KIND_RENDER ? "no vdm stream or end of tile state"
                                                              : "transfer without objects or end of tile state");
@@ -305,9 +402,8 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet, int kind)
     }
     job.threads = s->render_threads;
     job.gpu = s->gpu;
-    for (int i = 0; i < SGX_BIF_TILES; i++) {
-        job.bif[i] = s->regs[SGX_BIF_TILE0_REG / 4 + i];
-    }
+    job.texstore = s->texstore;
+    memcpy(job.bif, c->bif, sizeof(job.bif));
     if (sgx_job_frame_width(&job) > SGX_RENDER_MAX_DIM || sgx_job_frame_height(&job) > SGX_RENDER_MAX_DIM) {
         sgx_render_failed(s, "implausible frame size");
         return;
@@ -322,17 +418,20 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet, int kind)
     }
     s->render_us += g_get_monotonic_time() - start;
     s->gpu_us += stats.gpu_us;
+    s->front_us += stats.front_us;
+    s->io_us += stats.io_us;
     s->gpu_draws += stats.gpu_draws;
     s->cpu_fallback_draws += stats.cpu_fallback_draws;
     s->cpu_unsupported_draws += stats.cpu_unsupported_draws;
     s->gpu_reruns += stats.gpu_reruns;
 }
 
-static void sgx_apply_records(S5L8930SGXState *s, uint32_t packet, const SGXRingLayout *layout)
+static void sgx_apply_records(S5L8930SGXState *s, const SGXCommand *c, uint32_t packet,
+                              const SGXRingLayout *layout)
 {
     uint32_t count, value, addr;
 
-    if (!sgx_load(s, packet + layout->count, &count)) {
+    if (!sgx_load_pd(c->pd, packet + layout->count, &count)) {
         return;
     }
     if (count > JOB_RECORD_MAX) {
@@ -343,46 +442,47 @@ static void sgx_apply_records(S5L8930SGXState *s, uint32_t packet, const SGXRing
     for (uint32_t i = 0; i < count; i++) {
         uint32_t rec = packet + layout->count + 4 + i * 8;
 
-        if (sgx_load(s, rec, &value) && sgx_load(s, rec + 4, &addr) && sgx_store(s, addr, value + 1)) {
+        if (sgx_load_pd(c->pd, rec, &value) && sgx_load_pd(c->pd, rec + 4, &addr) &&
+            sgx_store_pd(c->pd, addr, value + 1)) {
             s->stamps++;
         }
     }
 }
 
 /* releases every command slot a finished packet points at */
-static void sgx_release_slots(S5L8930SGXState *s, uint32_t packet, uint32_t size)
+static void sgx_release_slots(S5L8930SGXState *s, const SGXCommand *c, uint32_t packet, uint32_t size)
 {
     uint32_t word, link;
 
     for (uint32_t off = 0; off < size; off += 4) {
-        if (!sgx_load(s, packet + off, &word) || !word || (word & 3) ||
-            !sgx_load(s, word + SLOT_RELEASE_PTR, &link) || link != word + SLOT_BUSY) {
+        if (!sgx_load_pd(c->pd, packet + off, &word) || !word || (word & 3) ||
+            !sgx_load_pd(c->pd, word + SLOT_RELEASE_PTR, &link) || link != word + SLOT_BUSY) {
             continue;
         }
-        if (sgx_store(s, link, 0)) {
+        if (sgx_store_pd(c->pd, link, 0)) {
             s->slots++;
         }
     }
 }
 
 /* consumes every packet the host has queued on a job ring, completing each one */
-static void sgx_drain_job_ring(S5L8930SGXState *s, uint32_t job, const SGXRingLayout *layout)
+static void sgx_drain_job_ring(S5L8930SGXState *s, SGXCommand *c, const SGXRingLayout *layout)
 {
-    uint32_t data, index, write, read, size;
+    uint32_t job = c->arg2, data, index, write, read, size;
 
-    if (!sgx_load(s, job + JOB_RING_DATA, &data) || !sgx_load(s, job + JOB_RING_INDEX, &index) ||
-        !sgx_load(s, index, &write) || !sgx_load(s, index + 4, &read)) {
+    if (!sgx_load_pd(c->pd, job + JOB_RING_DATA, &data) || !sgx_load_pd(c->pd, job + JOB_RING_INDEX, &index) ||
+        !sgx_load_pd(c->pd, index + 4, &read)) {
         qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-sgx535: %s job 0x%08x not mapped\n",
                       layout->name, job);
         return;
     }
-    write %= JOB_RING_SIZE;
+    write = c->ring_write % JOB_RING_SIZE;
     read %= JOB_RING_SIZE;
     /* a packet never wraps, so every step moves forward; the bound only stops a corrupt ring */
     for (unsigned n = 0; read != write && n < JOB_RING_SIZE / 4; n++) {
         uint32_t packet = data + read;
 
-        if (!sgx_load(s, packet + layout->size, &size) || !size || size % 4 ||
+        if (!sgx_load_pd(c->pd, packet + layout->size, &size) || !size || size % 4 ||
             size > JOB_RING_SIZE - read) {
             qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-sgx535: %s ring packet at 0x%04x size 0x%x\n",
                           layout->name, read, size);
@@ -394,42 +494,173 @@ static void sgx_drain_job_ring(S5L8930SGXState *s, uint32_t job, const SGXRingLa
         } else {
             s->transfers++;
         }
-        /* captured before completion, while slots and records still hold the host's values */
+        /* captured before completion, while slots and records still hold the host's values (the dump turns
+         * the worker off, so this runs on the kick with the registers it snapshots) */
         s5l8930_sgx_dump_packet(s, layout->kind, packet, size);
-        sgx_render_packet(s, packet, layout->kind);
-        sgx_release_slots(s, packet, size);
-        sgx_apply_records(s, packet, layout);
+        sgx_render_packet(s, c, packet, layout->kind);
+        sgx_release_slots(s, c, packet, size);
+        sgx_apply_records(s, c, packet, layout);
         read = (read + size) % JOB_RING_SIZE;
     }
-    sgx_store(s, index + 4, read);
+    sgx_store_pd(c->pd, index + 4, read);
+}
+
+/* the host waits for the power down acknowledge bit, then for the idle signature; runs under the bql */
+static void sgx_power_down_ack(S5L8930SGXState *s, const SGXCommand *c)
+{
+    uint32_t power = 0;
+
+    sgx_load_pd(c->pd, c->hostctl + HOSTCTL_POWER, &power);
+    sgx_store_pd(c->pd, c->hostctl + HOSTCTL_POWER, power | HOSTCTL_POWER_DOWN_ACK);
+    s->regs[SGX_USE_IDLE / 4] = SGX_USE_IDLE_SIGNATURE;
+}
+
+/* runs a queued command to its end; on the worker a power down only hands its acknowledge to the bh */
+static void sgx_command_run(S5L8930SGXState *s, SGXCommand *c, bool worker)
+{
+    switch (c->handler) {
+    case HANDLER_RENDER:
+        sgx_drain_job_ring(s, c, &sgx_render_ring);
+        break;
+    case HANDLER_TRANSFER:
+        sgx_drain_job_ring(s, c, &sgx_transfer_ring);
+        break;
+    case HANDLER_POWER_DOWN:
+        if (worker) {
+            qemu_mutex_lock(&s->q_lock);
+            s->power_pd = c->pd;
+            s->power_hostctl = c->hostctl;
+            s->power_pending = true;
+            qemu_mutex_unlock(&s->q_lock);
+        } else {
+            sgx_power_down_ack(s, c);
+        }
+        break;
+    }
+}
+
+/* completions of the worker, under the bql: the power down acknowledge and the software event */
+static void sgx_done_bh(void *opaque)
+{
+    S5L8930SGXState *s = opaque;
+    SGXCommand power = { .handler = HANDLER_POWER_DOWN };
+    bool pending;
+    uint32_t done;
+
+    qemu_mutex_lock(&s->q_lock);
+    pending = s->power_pending;
+    power.pd = s->power_pd;
+    power.hostctl = s->power_hostctl;
+    s->power_pending = false;
+    done = s->q_done;
+    s->q_done = 0;
+    qemu_mutex_unlock(&s->q_lock);
+    if (pending) {
+        sgx_power_down_ack(s, &power);
+    }
+    s->jobs_pending -= MIN(done, s->jobs_pending);
+    s->event_status |= SGX_EVENT_SW_EVENT;
+    sgx_update_irq(s);
+}
+
+static void *sgx_worker(void *opaque)
+{
+    S5L8930SGXState *s = opaque;
+
+    qemu_mutex_lock(&s->q_lock);
+    for (;;) {
+        SGXCommand *c;
+
+        while (g_queue_is_empty(s->q) && !s->q_quit) {
+            qemu_cond_wait(&s->q_work, &s->q_lock);
+        }
+        /* a quit still finishes what was queued, so no job is left half done */
+        if (g_queue_is_empty(s->q)) {
+            break;
+        }
+        c = g_queue_pop_head(s->q);
+        s->q_running = true;
+        qemu_mutex_unlock(&s->q_lock);
+        sgx_command_run(s, c, true);
+        g_free(c);
+        qemu_mutex_lock(&s->q_lock);
+        s->q_running = false;
+        s->q_done++;
+        if (g_queue_is_empty(s->q)) {
+            qemu_cond_broadcast(&s->q_idle);
+        }
+        qemu_bh_schedule(s->done_bh);
+    }
+    qemu_mutex_unlock(&s->q_lock);
+    return NULL;
+}
+
+/*
+ * waits until the worker has finished every queued command. the bql is let go meanwhile, since a job that
+ * touches mmio (only a broken guest mapping does) takes it
+ */
+static void sgx_async_drain(S5L8930SGXState *s)
+{
+    bool locked;
+
+    if (!s->worker_started) {
+        return;
+    }
+    locked = bql_locked();
+    if (locked) {
+        bql_unlock();
+    }
+    qemu_mutex_lock(&s->q_lock);
+    while (!g_queue_is_empty(s->q) || s->q_running) {
+        qemu_cond_wait(&s->q_idle, &s->q_lock);
+    }
+    qemu_mutex_unlock(&s->q_lock);
+    if (locked) {
+        bql_lock();
+    }
 }
 
 static void sgx_command(S5L8930SGXState *s, uint32_t hostctl, uint32_t entry)
 {
-    uint32_t handler = 0, arg2 = 0, power = 0;
+    SGXCommand c = { .hostctl = hostctl, .pd = sgx_pd(s) };
 
-    if (!sgx_load(s, entry, &handler) || !sgx_load(s, entry + 12, &arg2)) {
+    if (!sgx_load(s, entry, &c.handler) || !sgx_load(s, entry + 12, &c.arg2)) {
         return;
     }
     s->commands++;
-    switch (handler) {
+    switch (c.handler) {
     case HANDLER_RENDER:
-        sgx_drain_job_ring(s, arg2, &sgx_render_ring);
-        break;
     case HANDLER_TRANSFER:
-        sgx_drain_job_ring(s, arg2, &sgx_transfer_ring);
-        break;
     case HANDLER_POWER_DOWN:
-        /* the host waits for the acknowledge bit, then for the idle signature */
-        sgx_load(s, hostctl + HOSTCTL_POWER, &power);
-        sgx_store(s, hostctl + HOSTCTL_POWER, power | HOSTCTL_POWER_DOWN_ACK);
-        s->regs[SGX_USE_IDLE / 4] = SGX_USE_IDLE_SIGNATURE;
+        if (c.handler != HANDLER_POWER_DOWN) {
+            uint32_t index;
+
+            if (!sgx_load(s, c.arg2 + JOB_RING_INDEX, &index) || !sgx_load(s, index, &c.ring_write)) {
+                qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-sgx535: job 0x%08x not mapped\n", c.arg2);
+                break;
+            }
+        }
+        for (int i = 0; i < SGX_CODE_BASES; i++) {
+            c.bases[i] = s->regs[SGX_USE_CODE_BASE0 / 4 + i];
+        }
+        for (int i = 0; i < SGX_BIF_TILES; i++) {
+            c.bif[i] = s->regs[SGX_BIF_TILE0_REG / 4 + i];
+        }
+        if (!s->worker_started) {
+            sgx_command_run(s, &c, false);
+            break;
+        }
+        s->jobs_pending++;
+        qemu_mutex_lock(&s->q_lock);
+        g_queue_push_tail(s->q, g_memdup2(&c, sizeof(c)));
+        qemu_cond_signal(&s->q_work);
+        qemu_mutex_unlock(&s->q_lock);
         break;
     case HANDLER_RECOVERY:
-        /* nothing was lost, since every job completes when it is kicked */
+        /* nothing was lost, since every job completes after it is kicked */
         break;
     default:
-        qemu_log_mask(LOG_UNIMP, "s5l8930-sgx535: command handler 0x%x\n", handler);
+        qemu_log_mask(LOG_UNIMP, "s5l8930-sgx535: command handler 0x%x\n", c.handler);
         break;
     }
 }
@@ -544,6 +775,14 @@ static void sgx_reset_hold(Object *obj, ResetType type)
 {
     S5L8930SGXState *s = S5L8930_SGX(obj);
 
+    /* queued jobs belong to the guest that kicked them; they finish first, and their completion is dropped */
+    sgx_async_drain(s);
+    if (s->done_bh) {
+        qemu_bh_cancel(s->done_bh);
+    }
+    s->power_pending = false;
+    s->q_done = 0;
+    s->jobs_pending = 0;
     memset(s->regs, 0, sizeof(s->regs));
     s->event_status = 0;
     s->event_status2 = 0;
@@ -559,6 +798,8 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->render_errors = 0;
     s->render_us = 0;
     s->gpu_us = 0;
+    s->front_us = 0;
+    s->io_us = 0;
     s->gpu_draws = 0;
     s->cpu_fallback_draws = 0;
     s->cpu_unsupported_draws = 0;
@@ -590,6 +831,20 @@ static void sgx_get_gpu_programs(Object *obj, Visitor *v, const char *name, void
     visit_type_str(v, name, &text, errp);
 }
 
+/* texture decodes the store saved and decodes it made, as hits/misses */
+static void sgx_get_texture_decodes(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    S5L8930SGXState *s = S5L8930_SGX(obj);
+    uint64_t hits = 0, misses = 0;
+    g_autofree char *text = NULL;
+
+    if (s->texstore) {
+        sgx_tex_store_counts(s->texstore, &hits, &misses);
+    }
+    text = g_strdup_printf("%" PRIu64 "/%" PRIu64, hits, misses);
+    visit_type_str(v, name, &text, errp);
+}
+
 static void sgx_init(Object *obj)
 {
     S5L8930SGXState *s = S5L8930_SGX(obj);
@@ -609,24 +864,26 @@ static void sgx_init(Object *obj)
     object_property_add_uint32_ptr(obj, "render-errors", &s->render_errors, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "render-us", &s->render_us, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "gpu-us", &s->gpu_us, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "front-us", &s->front_us, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "io-us", &s->io_us, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "gpu-draws", &s->gpu_draws, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "cpu-fallback-draws", &s->cpu_fallback_draws, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "cpu-unsupported-draws", &s->cpu_unsupported_draws, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "gpu-reruns", &s->gpu_reruns, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "jobs-pending", &s->jobs_pending, OBJ_PROP_FLAG_READ);
     object_property_add(obj, "gpu-programs", "string", sgx_get_gpu_programs, NULL, NULL, NULL);
+    object_property_add(obj, "texture-decodes", "string", sgx_get_texture_decodes, NULL, NULL, NULL);
 }
 
 /* opens the gpu pixel stage when asked for; without a usable device the renders stay on the cpu */
-static void sgx_realize(DeviceState *dev, Error **errp)
+static bool sgx_open_renderer(S5L8930SGXState *s, Error **errp)
 {
-    S5L8930SGXState *s = S5L8930_SGX(dev);
-
     if (!s->renderer || strcmp(s->renderer, "cpu") == 0) {
-        return;
+        return true;
     }
     if (strcmp(s->renderer, "vulkan") != 0) {
         error_setg(errp, "s5l8930-sgx535: renderer must be cpu or vulkan, not \"%s\"", s->renderer);
-        return;
+        return false;
     }
 #ifdef CONFIG_SGX_VULKAN
     char err[256];
@@ -640,12 +897,42 @@ static void sgx_realize(DeviceState *dev, Error **errp)
 #else
     warn_report("s5l8930-sgx535: built without vulkan and shaderc, rendering on the cpu");
 #endif
+    return true;
+}
+
+static void sgx_realize(DeviceState *dev, Error **errp)
+{
+    S5L8930SGXState *s = S5L8930_SGX(dev);
+
+    if (!sgx_open_renderer(s, errp)) {
+        return;
+    }
+    s->texstore = sgx_tex_store_new(SGX_TEX_STORE_LIMIT);
+    /* the packet capture reads the registers at the moment of each packet, so it keeps jobs on the kick */
+    if (!s->render_async || s->dump_path) {
+        return;
+    }
+    qemu_mutex_init(&s->q_lock);
+    qemu_cond_init(&s->q_work);
+    qemu_cond_init(&s->q_idle);
+    s->q = g_queue_new();
+    s->done_bh = qemu_bh_new_guarded(sgx_done_bh, s, &dev->mem_reentrancy_guard);
+    qemu_thread_create(&s->worker, "sgx-render", sgx_worker, s, QEMU_THREAD_JOINABLE);
+    s->worker_started = true;
+}
+
+/* a snapshot holds no queue, so every kicked job is complete in guest memory before the state is taken */
+static int sgx_pre_save(void *opaque)
+{
+    sgx_async_drain(opaque);
+    return 0;
 }
 
 static const VMStateDescription sgx_vmstate = {
     .name = TYPE_S5L8930_SGX,
     .version_id = 3,
     .minimum_version_id = 3,
+    .pre_save = sgx_pre_save,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, S5L8930SGXState, S5L8930_SGX_REGS),
         VMSTATE_UINT32(event_status, S5L8930SGXState),
@@ -669,7 +956,23 @@ static void sgx_unrealize(DeviceState *dev)
 {
     S5L8930SGXState *s = S5L8930_SGX(dev);
 
+    if (s->worker_started) {
+        qemu_mutex_lock(&s->q_lock);
+        s->q_quit = true;
+        qemu_cond_signal(&s->q_work);
+        qemu_mutex_unlock(&s->q_lock);
+        qemu_thread_join(&s->worker);
+        s->worker_started = false;
+        g_clear_pointer(&s->done_bh, qemu_bh_delete);
+        g_queue_free(s->q);
+        s->q = NULL;
+        qemu_cond_destroy(&s->q_work);
+        qemu_cond_destroy(&s->q_idle);
+        qemu_mutex_destroy(&s->q_lock);
+    }
     s5l8930_sgx_dump_close(s);
+    sgx_tex_store_free(s->texstore);
+    s->texstore = NULL;
 #ifdef CONFIG_SGX_VULKAN
     sgx_vk_pixel_free(s->gpu);
 #endif
@@ -688,6 +991,8 @@ static const Property sgx_properties[] = {
     DEFINE_PROP_BOOL("render", S5L8930SGXState, render, true),
     /* worker threads of the pixel stage, 0 = one per host cpu */
     DEFINE_PROP_UINT32("render-threads", S5L8930SGXState, render_threads, 0),
+    /* runs kicked jobs on a worker thread that completes them later, instead of inside the guest's kick */
+    DEFINE_PROP_BOOL("render-async", S5L8930SGXState, render_async, true),
     /* cpu or vulkan: the gpu pixel stage, with draws whose pipeline is still compiling left to the cpu. the cpu
      * stays the default until the gpu stage has been checked live */
     DEFINE_PROP_STRING("renderer", S5L8930SGXState, renderer),

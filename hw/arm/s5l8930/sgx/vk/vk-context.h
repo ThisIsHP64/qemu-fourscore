@@ -84,7 +84,20 @@ bool sgx_vk_dispatch(SGXVk *vk, const SGXVkPipeline *p, SGXVkBuffer *const *bufs
                      uint32_t gx, uint32_t gy, uint32_t gz, char *err, size_t errlen);
 bool sgx_vk_download(SGXVk *vk, SGXVkBuffer *src, VkDeviceSize off, void *dst, size_t len, char *err,
                      size_t errlen);
+/*
+ * a download left in the readback ring: *at names it for sgx_vk_view once sgx_vk_flush returned true, which saves
+ * the copy for data the caller may still decide to drop
+ */
+bool sgx_vk_download_view(SGXVk *vk, SGXVkBuffer *src, VkDeviceSize off, size_t len, size_t *at, char *err,
+                          size_t errlen);
+/* makes room for len bytes of downloads in the current batch (flushing or growing the ring now), so views
+ * recorded next are not split across batches; count pieces each add up to 16 bytes of alignment */
+bool sgx_vk_readback_room(SGXVk *vk, size_t len, size_t count, char *err, size_t errlen);
+/* the bytes of a flushed download_view, valid until the next command is recorded */
+const void *sgx_vk_view(const SGXVk *vk, size_t at);
 /* submits the batch and waits for it; false (with err) when the device failed, the downloads are then void */
 bool sgx_vk_flush(SGXVk *vk, char *err, size_t errlen);
+/* microseconds spent so far copying through the staging rings and waiting for batches, both growing only */
+void sgx_vk_times(const SGXVk *vk, uint64_t *copy_us, uint64_t *wait_us);
 
 #endif

@@ -45,7 +45,7 @@ static uint32_t sample_req(const uint32_t words[4], const USSESampleRequest *req
     const SGXTexture *t;
     uint32_t out[4] = { 0 }, count = 0;
 
-    sgx_tex_cache_init(&c, &mem);
+    sgx_tex_cache_init(&c, &mem, NULL);
     t = sgx_tex_get(&c, words, err, sizeof(err));
     if (!t) {
         g_test_message("decode failed: %s", err);
@@ -269,7 +269,7 @@ static void test_unmodelled(void)
     SGXTexCache c;
     char err[96] = "";
 
-    sgx_tex_cache_init(&c, &mem);
+    sgx_tex_cache_init(&c, &mem, NULL);
     g_assert_null(sgx_tex_get(&c, w, err, sizeof(err)));
     g_assert_nonnull(strstr(err, "pvrtc-ii"));
     /* a texture outside mapped memory fails cleanly */
@@ -278,6 +278,72 @@ static void test_unmodelled(void)
     g_assert_null(sgx_tex_get(&c, w, err, sizeof(err)));
     g_assert_nonnull(strstr(err, "unmapped"));
     sgx_tex_cache_free(&c);
+}
+
+/* the first texel of a 4 x 4 bgra texture at BASE, decoded through a render cache backed by the store */
+static uint32_t stored_texel(SGXTexStore *store, const SGXTexture **out)
+{
+    uint32_t w[4] = { T0_PLAIN, T1_POT(TEXFMT_BGRA8888, TEXLAYOUT_TWIDDLED, 2, 2), BASE, 0 };
+    SGXTexCache c;
+    char err[96] = "";
+    const SGXTexture *t;
+    uint32_t v;
+
+    sgx_tex_cache_init(&c, &mem, store);
+    t = sgx_tex_get(&c, w, err, sizeof(err));
+    g_assert_nonnull(t);
+    v = t->data[0][0][0];
+    *out = t;
+    sgx_tex_cache_free(&c);
+    return v;
+}
+
+/* a later render reuses the decode of unchanged bytes and decodes again once the guest rewrote them */
+static void test_store_reuse(void)
+{
+    SGXTexStore *store = sgx_tex_store_new(1u << 20);
+    const SGXTexture *a, *b, *c;
+    uint64_t hits, misses;
+
+    memset(texmem, 0, 64);
+    put32(0, 0xff112233);
+    g_assert_cmphex(stored_texel(store, &a), ==, 0xff112233);
+    g_assert_cmphex(stored_texel(store, &b), ==, 0xff112233);
+    g_assert_true(a == b);
+    put32(0, 0xff445566);
+    g_assert_cmphex(stored_texel(store, &c), ==, 0xff445566);
+    sgx_tex_store_counts(store, &hits, &misses);
+    g_assert_cmpuint(hits, ==, 1);
+    g_assert_cmpuint(misses, ==, 2);
+    sgx_tex_store_free(store);
+}
+
+/* over its limit the store drops released decodes but never one a running render holds */
+static void test_store_evicts_unheld(void)
+{
+    SGXTexStore *store = sgx_tex_store_new(0);
+    uint32_t w[4] = { T0_PLAIN, T1_POT(TEXFMT_BGRA8888, TEXLAYOUT_TWIDDLED, 2, 2), BASE, 0 };
+    SGXTexCache c;
+    char err[96] = "";
+    const SGXTexture *t;
+    uint64_t hits, misses;
+
+    memset(texmem, 0, 64);
+    put32(0, 0xff0000ff);
+    sgx_tex_cache_init(&c, &mem, store);
+    t = sgx_tex_get(&c, w, err, sizeof(err));
+    g_assert_nonnull(t);
+    /* held: still readable although the store is over its zero byte limit */
+    g_assert_cmphex(t->data[0][0][0], ==, 0xff0000ff);
+    sgx_tex_cache_free(&c);
+    /* released and evicted, so the same bytes decode again */
+    sgx_tex_cache_init(&c, &mem, store);
+    g_assert_nonnull(sgx_tex_get(&c, w, err, sizeof(err)));
+    sgx_tex_cache_free(&c);
+    sgx_tex_store_counts(store, &hits, &misses);
+    g_assert_cmpuint(hits, ==, 0);
+    g_assert_cmpuint(misses, ==, 2);
+    sgx_tex_store_free(store);
 }
 
 int main(int argc, char **argv)
@@ -292,5 +358,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/tex/etc1", test_etc1);
     g_test_add_func("/sgx/tex/pvrtc-uniform", test_pvrtc_uniform);
     g_test_add_func("/sgx/tex/unmodelled", test_unmodelled);
+    g_test_add_func("/sgx/tex/store-reuse", test_store_reuse);
+    g_test_add_func("/sgx/tex/store-evicts-unheld", test_store_evicts_unheld);
     return g_test_run();
 }

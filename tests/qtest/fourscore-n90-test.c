@@ -3192,9 +3192,14 @@ static uint32_t sgx_counter(QTestState *qts, const char *name)
     return v;
 }
 
+/* kicks and waits until the worker (render-async) has completed every job, so results can be read at once */
 static void sgx_kick(QTestState *qts)
 {
     qtest_writel(qts, SGX_BASE + SGX_EVENT_KICK, 1);
+    for (int i = 0; sgx_counter(qts, "jobs-pending"); i++) {
+        g_assert_cmpint(i, <, 20000);
+        g_usleep(1000);
+    }
 }
 
 static void test_sgx_power_up(void)
@@ -3404,6 +3409,59 @@ static void test_sgx_render_unmapped_target(void)
     g_assert_cmpuint(sgx_counter(qts, "draws"), ==, 0);
     g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 4);
     g_assert_cmphex(sgx_mem_read(qts, SGX_RENDER_INDEX + 4), ==, 0x2c0);
+    qtest_quit(qts);
+}
+
+/*
+ * a command drains the packets that were on the ring at its kick only: one queued later belongs to a later kick,
+ * whose mmu and code base registers may differ, so it stays put until that kick
+ */
+static void test_sgx_jobs_bounded_by_kick(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    sgx_setup(qts);
+    sgx_kick(qts);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x68, 0x4c0);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x70, 1);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x74, 8);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x78, SGX_STAMP);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x4c0 + 0x68, 0x4c0);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x4c0 + 0x70, 1);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x4c0 + 0x74, 9);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x4c0 + 0x78, SGX_STAMP);
+    sgx_mem_write(qts, SGX_XFER_INDEX, 0x4c0);
+    sgx_queue(qts, 0xce, SGX_XFER_JOB);
+    qtest_writel(qts, SGX_BASE + SGX_EVENT_KICK, 1);
+    /* the second packet arrives while the first may still be on the worker */
+    sgx_mem_write(qts, SGX_XFER_INDEX, 0x980);
+    sgx_kick(qts);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_XFER_INDEX + 4), ==, 0x4c0);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 9);
+    sgx_queue(qts, 0xce, SGX_XFER_JOB);
+    sgx_kick(qts);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_XFER_INDEX + 4), ==, 0x980);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 10);
+    qtest_quit(qts);
+}
+
+/* without render-async the job completes inside the kick write itself, before the helper's wait */
+static void test_sgx_jobs_sync(void)
+{
+    QTestState *qts = qtest_initf(N90_ARGS " -global s5l8930-sgx535.render-async=off");
+
+    sgx_setup(qts);
+    sgx_kick(qts);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x68, 0x4c0);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x70, 1);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x74, 8);
+    sgx_mem_write(qts, SGX_XFER_RING + 0x78, SGX_STAMP);
+    sgx_mem_write(qts, SGX_XFER_INDEX, 0x4c0);
+    sgx_queue(qts, 0xce, SGX_XFER_JOB);
+    qtest_writel(qts, SGX_BASE + SGX_EVENT_KICK, 1);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_STAMP), ==, 9);
+    g_assert_cmphex(sgx_mem_read(qts, SGX_XFER_INDEX + 4), ==, 0x4c0);
+    g_assert_cmpuint(sgx_counter(qts, "jobs-pending"), ==, 0);
     qtest_quit(qts);
 }
 
@@ -3920,6 +3978,8 @@ int main(int argc, char **argv)
                    test_spi_duplex_longer_than_fifo);
     qtest_add_func("/fourscore-n90/sgx/power-up", test_sgx_power_up);
     qtest_add_func("/fourscore-n90/sgx/jobs-complete", test_sgx_jobs_complete);
+    qtest_add_func("/fourscore-n90/sgx/jobs-sync", test_sgx_jobs_sync);
+    qtest_add_func("/fourscore-n90/sgx/jobs-bounded-by-kick", test_sgx_jobs_bounded_by_kick);
     qtest_add_func("/fourscore-n90/sgx/render-empty-scene", test_sgx_render_empty_scene);
     qtest_add_func("/fourscore-n90/sgx/render-unmapped-target", test_sgx_render_unmapped_target);
     qtest_add_func("/fourscore-n90/sgx/render-unreachable-programs", test_sgx_render_unreachable_programs);

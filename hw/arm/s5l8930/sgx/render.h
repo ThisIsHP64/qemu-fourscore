@@ -87,6 +87,7 @@ typedef struct SGXRenderJob {
     uint32_t pbe[4];                     /* end of tile state: word 1 holds the frame size, word 3 the target */
     uint32_t threads;                    /* worker threads for the pixel stage, 0 picks the cpu count */
     SGXVkPixel *gpu;                     /* gpu pixel stage, NULL draws on the cpu */
+    struct SGXTexStore *texstore;        /* decoded textures kept between renders, NULL for none */
 } SGXRenderJob;
 
 typedef struct SGXFrame {
@@ -109,6 +110,9 @@ typedef struct SGXRenderStats {
     /* microseconds spent: walking the stream and the vertex programs, the pixel stage (the gpu's share of it
      * in gpu_us), and loading and storing the target, depth and stencil */
     uint64_t front_us, pixel_us, gpu_us, io_us;
+    /* the gpu stage's share split: planning (setups, bins, textures), the frame state copy for a rerun, host
+     * copies into and out of the staging rings, and waiting for the device to finish a batch */
+    uint64_t plan_us, save_us, copy_us, wait_us;
     char last_error[160];
 } SGXRenderStats;
 

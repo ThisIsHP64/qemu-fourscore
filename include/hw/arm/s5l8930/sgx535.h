@@ -8,6 +8,7 @@
 #define HW_ARM_S5L8930_SGX535_H
 
 #include "hw/core/sysbus.h"
+#include "qemu/thread.h"
 #include "qom/object.h"
 
 #define TYPE_S5L8930_SGX "s5l8930-sgx535"
@@ -54,10 +55,32 @@ struct S5L8930SGXState {
     char *render_device;
     char *render_cache;
     struct SGXVkPixel *gpu;
+    /* decoded textures kept between renders (sgx/tex.c), so an unchanged texture is not decoded every frame */
+    struct SGXTexStore *texstore;
     uint64_t gpu_us;
+    /* microseconds of the renders' front end (stream walk, vertex programs, texture lookup) and target, depth
+     * and stencil loads and stores */
+    uint64_t front_us, io_us;
     /* draws the gpu pixel stage drew, left to the cpu (and of those, ones it cannot take at all), and stages it
      * drew again on the cpu after an error */
     uint32_t gpu_draws, cpu_fallback_draws, cpu_unsupported_draws, gpu_reruns;
+    /*
+     * render-async: one worker thread runs the kicked commands in order. q_lock guards the queue, q_running,
+     * q_quit, q_done and the power down hand-off; the job counters above have the worker as their only writer
+     * while it runs. jobs_pending (bql) counts commands queued whose completion the bh has not seen yet
+     */
+    bool render_async;
+    bool worker_started;
+    QemuThread worker;
+    QemuMutex q_lock;
+    QemuCond q_work, q_idle;
+    GQueue *q;
+    bool q_running, q_quit;
+    uint32_t q_done;
+    QEMUBH *done_bh;
+    bool power_pending;
+    uint32_t power_pd, power_hostctl;
+    uint32_t jobs_pending;
     /* packet capture (sgx535-dump.c), off unless the dump property names a file */
     char *dump_path;
     uint32_t dump_depth;

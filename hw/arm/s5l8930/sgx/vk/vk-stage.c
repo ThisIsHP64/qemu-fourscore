@@ -101,6 +101,10 @@ typedef struct Stage {
     uint32_t nslots;
     uint32_t *tile_count, *tile_at;   /* per tile of the frame while binning a segment */
     uint32_t *touched;
+    bool pristine;      /* depth, stencil and visible bits still hold the values every render starts with */
+    bool final_held;    /* the last download waits in the readback ring for commit_views */
+    size_t view_frame, view_depth, view_isp;
+    bool view_has_depth, view_has_isp;
     char err[256];
 } Stage;
 
@@ -610,9 +614,19 @@ static bool upload_state(Stage *s)
     Renderer *r = s->r;
     SGXVk *vk = s->px->vk;
     size_t first = (size_t)s->y0 * s->width, n = (size_t)(s->y1 - s->y0) * s->width;
-    uint32_t *isp = malloc(n * sizeof(uint32_t));
+    uint32_t *isp, depth_bits;
     bool ok;
 
+    if (!sgx_vk_upload(vk, &s->px->buf[PX_FRAME], first * 4, r->fb->pixels + first, n * 4, s->err, sizeof(s->err))) {
+        return false;
+    }
+    /* untouched isp state is one value per buffer, which the device writes itself instead of a staged copy */
+    if (s->pristine) {
+        memcpy(&depth_bits, &r->job->zls.bg_depth, sizeof(depth_bits));
+        return sgx_vk_fill(vk, &s->px->buf[PX_DEPTH], first * 4, n * 4, depth_bits, s->err, sizeof(s->err)) &&
+               sgx_vk_fill(vk, &s->px->buf[PX_ISP], first * 4, n * 4, 0x100u, s->err, sizeof(s->err));
+    }
+    isp = malloc(n * sizeof(uint32_t));
     if (!isp) {
         snprintf(s->err, sizeof(s->err), "out of memory");
         return false;
@@ -620,41 +634,77 @@ static bool upload_state(Stage *s)
     for (size_t i = 0; i < n; i++) {
         isp[i] = r->stencil[first + i] | (r->mask[first + i] ? 0x100u : 0);
     }
-    ok = sgx_vk_upload(vk, &s->px->buf[PX_FRAME], first * 4, r->fb->pixels + first, n * 4, s->err, sizeof(s->err)) &&
-         sgx_vk_upload(vk, &s->px->buf[PX_DEPTH], first * 4, r->depth + first, n * 4, s->err, sizeof(s->err)) &&
+    ok = sgx_vk_upload(vk, &s->px->buf[PX_DEPTH], first * 4, r->depth + first, n * 4, s->err, sizeof(s->err)) &&
          sgx_vk_upload(vk, &s->px->buf[PX_ISP], first * 4, isp, n * 4, s->err, sizeof(s->err));
     free(isp);
     return ok;
 }
 
-/* the device's frame state back into the renderer, with the error and pixel words of every draw */
-static bool download_state(Stage *s, uint32_t *bins_head)
+/* copies the isp words of rows y0 to y1 into the renderer's stencil and visible bits */
+static void unpack_isp(Stage *s, const uint32_t *isp)
+{
+    Renderer *r = s->r;
+    size_t first = (size_t)s->y0 * s->width, n = (size_t)(s->y1 - s->y0) * s->width;
+
+    for (size_t i = 0; i < n; i++) {
+        r->stencil[first + i] = (uint8_t)isp[i];
+        r->mask[first + i] = isp[i] >> 8 & 1;
+    }
+}
+
+/* moves the downloaded views into the renderer; nothing may be recorded between the download and this */
+static void commit_views(Stage *s)
 {
     Renderer *r = s->r;
     SGXVk *vk = s->px->vk;
     size_t first = (size_t)s->y0 * s->width, n = (size_t)(s->y1 - s->y0) * s->width;
-    uint32_t *isp = malloc(n * sizeof(uint32_t));
-    bool ok;
+    uint64_t t0 = now_us();
 
-    if (!isp) {
-        snprintf(s->err, sizeof(s->err), "out of memory");
+    memcpy(r->fb->pixels + first, sgx_vk_view(vk, s->view_frame), n * 4);
+    if (s->view_has_depth) {
+        memcpy(r->depth + first, sgx_vk_view(vk, s->view_depth), n * 4);
+    }
+    if (s->view_has_isp) {
+        unpack_isp(s, sgx_vk_view(vk, s->view_isp));
+    }
+    r->stats->copy_us += now_us() - t0;
+}
+
+/*
+ * the device's frame state of rows y0 to y1 and the error and pixel words of every draw. a download before a
+ * cpu segment lands in the renderer at once; the final one (final set) stays in the readback ring for
+ * commit_views, holding only what zls_store reads afterwards, so a rerun can still drop it
+ */
+static bool download_state(Stage *s, uint32_t *bins_head, bool final)
+{
+    Renderer *r = s->r;
+    SGXVk *vk = s->px->vk;
+    const SGXZls *z = &r->job->zls;
+    size_t first = (size_t)s->y0 * s->width, n = (size_t)(s->y1 - s->y0) * s->width;
+    bool stores_depth = z->ctl && z->depth;
+    size_t bins_at;
+
+    s->view_has_depth = !final || stores_depth;
+    s->view_has_isp = !final || (stores_depth && z->stencil && (z->ctl & SGX_ZLS_STENCIL_STORE));
+    if (!sgx_vk_readback_room(vk, n * 4 * (1 + s->view_has_depth + s->view_has_isp) + (size_t)2 * r->ndraws * 4, 4,
+                              s->err, sizeof(s->err)) ||
+        !sgx_vk_download_view(vk, &s->px->buf[PX_FRAME], first * 4, n * 4, &s->view_frame, s->err,
+                              sizeof(s->err)) ||
+        (s->view_has_depth && !sgx_vk_download_view(vk, &s->px->buf[PX_DEPTH], first * 4, n * 4, &s->view_depth,
+                                                    s->err, sizeof(s->err))) ||
+        (s->view_has_isp && !sgx_vk_download_view(vk, &s->px->buf[PX_ISP], first * 4, n * 4, &s->view_isp, s->err,
+                                                  sizeof(s->err))) ||
+        !sgx_vk_download_view(vk, &s->px->buf[PX_BINS], 0, (size_t)2 * r->ndraws * 4, &bins_at, s->err,
+                              sizeof(s->err)) ||
+        !sgx_vk_flush(vk, s->err, sizeof(s->err))) {
         return false;
     }
-    ok = sgx_vk_download(vk, &s->px->buf[PX_FRAME], first * 4, r->fb->pixels + first, n * 4, s->err,
-                         sizeof(s->err)) &&
-         sgx_vk_download(vk, &s->px->buf[PX_DEPTH], first * 4, r->depth + first, n * 4, s->err, sizeof(s->err)) &&
-         sgx_vk_download(vk, &s->px->buf[PX_ISP], first * 4, isp, n * 4, s->err, sizeof(s->err)) &&
-         sgx_vk_download(vk, &s->px->buf[PX_BINS], 0, bins_head, (size_t)2 * r->ndraws * 4, s->err,
-                         sizeof(s->err)) &&
-         sgx_vk_flush(vk, s->err, sizeof(s->err));
-    if (ok) {
-        for (size_t i = 0; i < n; i++) {
-            r->stencil[first + i] = (uint8_t)isp[i];
-            r->mask[first + i] = isp[i] >> 8 & 1;
-        }
+    memcpy(bins_head, sgx_vk_view(vk, bins_at), (size_t)2 * r->ndraws * 4);
+    s->final_held = final;
+    if (!final) {
+        commit_views(s);
     }
-    free(isp);
-    return ok;
+    return true;
 }
 
 /* the static buffers: primitives, vertices, draws, bins and textures */
@@ -817,36 +867,50 @@ static bool run_segments(Stage *s, uint32_t *bins_head, bool *gpu_ran)
             continue;
         }
         if (on_gpu) {
-            if (!download_state(s, bins_head)) {
+            if (!download_state(s, bins_head, false)) {
                 return false;
             }
             on_gpu = false;
         }
         render_cpu_setups(r, s->setups + seg->first, seg->count, s->y0, s->y1);
+        s->pristine = false;
         r->stats->cpu_fallback_draws += new_draw;
         r->stats->cpu_unsupported_draws += new_draw && s->draw_unsup[seg->draw];
     }
-    return !on_gpu || download_state(s, bins_head);
+    return !on_gpu || download_state(s, bins_head, true);
 }
 
 void sgx_vk_stage_run(Renderer *r, uint32_t y0, uint32_t y1)
 {
-    Stage s = { .r = r, .px = r->job->gpu, .y0 = y0, .y1 = y1, .width = r->fb->width, .height = r->fb->height };
+    const SGXZls *z = &r->job->zls;
+    Stage s = { .r = r, .px = r->job->gpu, .y0 = y0, .y1 = y1, .width = r->fb->width, .height = r->fb->height,
+                .pristine = !(z->depth && (z->ctl & SGX_ZLS_DEPTH_LOAD)) &&
+                            !(z->stencil && (z->ctl & SGX_ZLS_STENCIL_LOAD)) };
     Saved saved = { 0 };
     uint32_t *bins_head = calloc((size_t)2 * (r->ndraws ? r->ndraws : 1), sizeof(uint32_t));
-    uint64_t start = now_us();
-    bool gpu_ran = false, rerun = false;
+    uint64_t start = now_us(), t, copy0, wait0, copy1, wait1;
+    bool gpu_ran = false, rerun = false, planned;
 
-    if (!bins_head || !plan(&s)) {
+    sgx_vk_times(s.px->vk, &copy0, &wait0);
+    planned = bins_head && plan(&s);
+    r->stats->plan_us += now_us() - start;
+    if (!planned) {
         note_error(r, "gpu: out of memory planning the pixel stage");
         rerun = true;
     } else {
-        bool any_gpu = false;
+        bool any_gpu = false, any_cpu = false, mixed;
 
         for (uint32_t i = 0; i < s.nsegs; i++) {
             any_gpu |= s.segs[i].pipe != NULL;
+            any_cpu |= s.segs[i].pipe == NULL;
         }
-        if (any_gpu && !save_state(&s, &saved)) {
+        /* only cpu segments change the renderer's state before the gpu's result is known to be good: a pure
+         * gpu stage commits its final download after the check, so a rerun finds the state untouched */
+        mixed = any_gpu && any_cpu;
+        t = now_us();
+        planned = !mixed || save_state(&s, &saved);
+        r->stats->save_us += now_us() - t;
+        if (!planned) {
             note_error(r, "gpu: out of memory saving the frame state");
             free_saved(&saved);
             free_stage(&s);
@@ -869,11 +933,16 @@ void sgx_vk_stage_run(Renderer *r, uint32_t y0, uint32_t y1)
             }
             rerun |= (s.px->test_flags & SGX_VK_TEST_RERUN) != 0;
         }
-        if (rerun && any_gpu) {
+        if (rerun && mixed) {
             restore_state(&s, &saved);
+        } else if (!rerun && s.final_held) {
+            commit_views(&s);
         }
     }
     r->stats->gpu_us += now_us() - start;
+    sgx_vk_times(s.px->vk, &copy1, &wait1);
+    r->stats->copy_us += copy1 - copy0;
+    r->stats->wait_us += wait1 - wait0;
     if (rerun) {
         r->stats->gpu_reruns++;
         r->stats->pixels = 0;

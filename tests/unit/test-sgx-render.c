@@ -1131,6 +1131,23 @@ static void test_gpu_mixed(void)
     g_free(f);
 }
 
+/* a rerun after cpu segments already changed the state restores what the stage started with, since only a pure gpu
+ * stage keeps its result out of the renderer until the check */
+static void test_gpu_mixed_rerun(void)
+{
+    SGXRenderStats stats;
+    uint32_t *f;
+
+    if (!gpu) {
+        g_test_skip("no software vulkan device");
+        return;
+    }
+    f = syn_layered(SGX_VK_TEST_RERUN | SGX_VK_TEST_ODD_DRAWS_CPU, &stats);
+    g_assert_cmpuint(stats.gpu_reruns, ==, 1);
+    g_assert_cmphex(AT(f, 200, 200), ==, RED);
+    g_free(f);
+}
+
 /* every draw of the scene on the gpu, which must agree with the cpu */
 static void test_gpu_layered(void)
 {
@@ -1221,6 +1238,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/gpu/layered", test_gpu_layered);
     g_test_add_func("/sgx/render/gpu/rerun", test_gpu_rerun);
     g_test_add_func("/sgx/render/gpu/mixed", test_gpu_mixed);
+    g_test_add_func("/sgx/render/gpu/mixed-rerun", test_gpu_mixed_rerun);
     g_test_add_func("/sgx/render/gpu/cached-no-wait", test_gpu_cached_no_wait);
 #endif
     g_test_add_func("/sgx/render/black-quad-split-constants", test_black_quad_with_split_constants);

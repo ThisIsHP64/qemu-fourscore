@@ -20,6 +20,7 @@
 #include <string.h>
 #include "pbe.h"
 #include "render.h"
+#include "tex.h"
 #ifdef CONFIG_SGX_VULKAN
 #include "vk/vk-pixel.h"
 #endif
@@ -199,6 +200,9 @@ static bool load_job(const char *path, Job *j, bool keep_pristine)
 }
 
 /* renders the job from its captured pages with the given pixel stage and reads the target back */
+/* decoded textures kept across every job of the run, as a live session keeps them across renders */
+static SGXTexStore *texstore;
+
 static bool run_job(Job *j, SGXVkPixel *gpu, Run *run)
 {
     uint32_t width = sgx_job_width(&j->job), height = sgx_job_height(&j->job);
@@ -210,6 +214,7 @@ static bool run_job(Job *j, SGXVkPixel *gpu, Run *run)
         memcpy(j->pages.data, j->pages.pristine, (size_t)j->pages.count * PAGE);
     }
     j->job.gpu = gpu;
+    j->job.texstore = texstore;
     run->stored = sgx_job_execute(&j->job, &j->mem, &run->stats, &run->ended, &run->why);
     run->back = malloc((size_t)width * height * 4);
     if (!run->back) {
@@ -253,6 +258,11 @@ static void print_time(const char *label, const SGXRenderStats *st)
     fprintf(stderr, "time%s%s: front %llu us, pixel %llu us (gpu %llu), io %llu us\n", *label ? " " : "", label,
             (unsigned long long)st->front_us, (unsigned long long)st->pixel_us, (unsigned long long)st->gpu_us,
             (unsigned long long)st->io_us);
+    if (st->gpu_us) {
+        fprintf(stderr, "time%s%s gpu stage: plan %llu us, save %llu us, staging copies %llu us, batch wait %llu us\n",
+                *label ? " " : "", label, (unsigned long long)st->plan_us, (unsigned long long)st->save_us,
+                (unsigned long long)st->copy_us, (unsigned long long)st->wait_us);
+    }
 }
 
 static bool write_ppm(const char *path, const uint32_t *px, uint32_t width, uint32_t height)
@@ -292,15 +302,16 @@ static uint32_t pixel_delta(uint32_t a, uint32_t b)
 
 static int usage(const char *argv0)
 {
-    fprintf(stderr, "usage: %s [--time] [--gpu[=DEVICE]] [--cache=PATH] [--no-wait] JOB OUT.ppm\n"
-                    "       %s --compare [--time] [--warm] [--gpu=DEVICE] [--cache=PATH] [--no-wait] JOB...\n",
+    fprintf(stderr, "usage: %s [--time] [--gpu[=DEVICE]] [--cache=PATH] [--no-wait] [--no-tex-store] JOB OUT.ppm\n"
+                    "       %s --compare [--time] [--warm] [--gpu=DEVICE] [--cache=PATH] [--no-wait] [--no-tex-store] "
+                    "JOB...\n",
             argv0, argv0);
     return 2;
 }
 
 int main(int argc, char **argv)
 {
-    bool timing = false, compare = false, want_gpu = false, wait = true, warm = false;
+    bool timing = false, compare = false, want_gpu = false, wait = true, warm = false, tex_store = true;
     const char *device = NULL, *cache = NULL;
     SGXVkPixel *gpu = NULL;
     int first = 1, status = 0;
@@ -321,12 +332,18 @@ int main(int argc, char **argv)
             wait = false;
         } else if (strcmp(argv[first], "--warm") == 0) {
             warm = true;
+        } else if (strcmp(argv[first], "--no-tex-store") == 0) {
+            tex_store = false;
         } else {
             return usage(argv[0]);
         }
     }
     if (compare ? first >= argc : argc - first != 2) {
         return usage(argv[0]);
+    }
+    if (tex_store && !(texstore = sgx_tex_store_new((size_t)256 << 20))) {
+        fprintf(stderr, "out of memory\n");
+        return 1;
     }
     if (want_gpu) {
 #ifdef CONFIG_SGX_VULKAN
@@ -420,6 +437,10 @@ int main(int argc, char **argv)
             gpu_total.pixel_us += b.stats.pixel_us;
             gpu_total.gpu_us += b.stats.gpu_us;
             gpu_total.io_us += b.stats.io_us;
+            gpu_total.plan_us += b.stats.plan_us;
+            gpu_total.save_us += b.stats.save_us;
+            gpu_total.copy_us += b.stats.copy_us;
+            gpu_total.wait_us += b.stats.wait_us;
             gpu_total.gpu_draws += b.stats.gpu_draws;
             gpu_total.cpu_fallback_draws += b.stats.cpu_fallback_draws;
             gpu_total.cpu_unsupported_draws += b.stats.cpu_unsupported_draws;
@@ -437,11 +458,19 @@ int main(int argc, char **argv)
         if (timing) {
             print_time("cpu", &cpu_total);
             print_time("gpu", &gpu_total);
+            if (texstore) {
+                uint64_t hits, misses;
+
+                sgx_tex_store_counts(texstore, &hits, &misses);
+                fprintf(stderr, "texture store: %llu decodes saved, %llu made\n", (unsigned long long)hits,
+                        (unsigned long long)misses);
+            }
         }
         status = differ || failed ? 3 : 0;
     }
 #ifdef CONFIG_SGX_VULKAN
     sgx_vk_pixel_free(gpu);
 #endif
+    sgx_tex_store_free(texstore);
     return status;
 }

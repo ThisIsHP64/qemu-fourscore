@@ -361,9 +361,9 @@ static bool read_rows(const SGXMem *mem, uint32_t addr, uint8_t *buf, size_t str
     return true;
 }
 
-/* decodes one face's level of size w x h from addr into out */
-static bool decode_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, uint32_t w, uint32_t h,
-                         uint32_t *out, char *err, size_t errlen)
+/* reads the stored bytes of one face's level of size w x h at addr into a new buffer (*raw, *len) */
+static bool read_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, uint32_t w, uint32_t h,
+                       uint8_t **out_raw, size_t *out_len, char *err, size_t errlen)
 {
     size_t bytes = level_bytes(t->format, w, h);
     uint32_t bpp = texel_bytes(t->format);
@@ -390,6 +390,16 @@ static bool decode_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, 
         free(raw);
         return false;
     }
+    *out_raw = raw;
+    *out_len = bytes;
+    return true;
+}
+
+/* decodes one face's level of size w x h from the bytes read_level returned */
+static void decode_level(const SGXTexture *t, const uint8_t *raw, uint32_t w, uint32_t h, uint32_t *out)
+{
+    uint32_t bpp = texel_bytes(t->format);
+
     if (t->format == TEXFMT_PVRTC2 || t->format == TEXFMT_PVRTC4) {
         sgx_tex_decode_pvrtc(raw, w, h, t->format == TEXFMT_PVRTC2, out);
     } else if (block_format(t->format)) {
@@ -458,8 +468,6 @@ static bool decode_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, 
             }
         }
     }
-    free(raw);
-    return true;
 }
 
 /* reads the control words into the texture's parameters (no memory access) */
@@ -540,11 +548,189 @@ static void free_texture(SGXTexture *t)
     free(t);
 }
 
-static SGXTexture *decode_texture(const SGXMem *mem, const uint32_t words[4], char *err, size_t errlen)
+/*
+ * a 64 bit hash of a texture's bytes: four independent multiply lanes over 8 byte words, so it runs near memory
+ * speed. it only has to tell a rewritten texture from the one stored, not resist an adversary
+ */
+static uint64_t hash_mix(uint64_t h, uint64_t v)
 {
-    SGXTexture *t = calloc(1, sizeof(*t));
+    h ^= v;
+    h *= 0x9e3779b97f4a7c15ull;
+    return h ^ (h >> 29);
+}
+
+static uint64_t hash_bytes(uint64_t seed, const uint8_t *p, size_t len)
+{
+    uint64_t lane[4] = { seed, seed ^ 0x6a09e667f3bcc909ull, seed ^ 0xbb67ae8584caa73bull, seed ^ 0x3c6ef372fe94f82bull };
+    size_t i = 0;
+
+    for (; i + 32 <= len; i += 32) {
+        for (int k = 0; k < 4; k++) {
+            uint64_t v;
+
+            memcpy(&v, p + i + 8 * k, 8);
+            lane[k] = hash_mix(lane[k], v);
+        }
+    }
+    for (; i < len; i++) {
+        lane[0] = hash_mix(lane[0], p[i]);
+    }
+    return hash_mix(hash_mix(hash_mix(hash_mix(len, lane[0]), lane[1]), lane[2]), lane[3]);
+}
+
+typedef struct StoreEntry {
+    SGXTexture *tex;
+    uint64_t hash;
+    uint64_t used;   /* store clock at the last lookup, for the least recently used eviction */
+    size_t bytes;    /* decoded size */
+    uint32_t refs;   /* renders holding it */
+} StoreEntry;
+
+struct SGXTexStore {
+    pthread_mutex_t lock;
+    StoreEntry *e;
+    size_t n, cap;
+    size_t bytes, limit;
+    uint64_t clock, hits, misses;
+};
+
+SGXTexStore *sgx_tex_store_new(size_t limit)
+{
+    SGXTexStore *s = calloc(1, sizeof(*s));
+
+    if (s) {
+        pthread_mutex_init(&s->lock, NULL);
+        s->limit = limit;
+    }
+    return s;
+}
+
+void sgx_tex_store_free(SGXTexStore *s)
+{
+    if (!s) {
+        return;
+    }
+    for (size_t i = 0; i < s->n; i++) {
+        free_texture(s->e[i].tex);
+    }
+    free(s->e);
+    pthread_mutex_destroy(&s->lock);
+    free(s);
+}
+
+void sgx_tex_store_counts(SGXTexStore *s, uint64_t *hits, uint64_t *misses)
+{
+    pthread_mutex_lock(&s->lock);
+    *hits = s->hits;
+    *misses = s->misses;
+    pthread_mutex_unlock(&s->lock);
+}
+
+/* drops unheld entries, oldest first, until the store fits its limit; called with the lock held */
+static void store_evict(SGXTexStore *s)
+{
+    while (s->bytes > s->limit) {
+        size_t victim = SIZE_MAX;
+
+        for (size_t i = 0; i < s->n; i++) {
+            if (!s->e[i].refs && (victim == SIZE_MAX || s->e[i].used < s->e[victim].used)) {
+                victim = i;
+            }
+        }
+        if (victim == SIZE_MAX) {
+            return;
+        }
+        s->bytes -= s->e[victim].bytes;
+        free_texture(s->e[victim].tex);
+        s->e[victim] = s->e[--s->n];
+    }
+}
+
+/* the held stored texture of these words and bytes, or NULL */
+static SGXTexture *store_take(SGXTexStore *s, const uint32_t words[4], uint64_t hash)
+{
+    SGXTexture *t = NULL;
+
+    pthread_mutex_lock(&s->lock);
+    for (size_t i = 0; i < s->n; i++) {
+        StoreEntry *e = &s->e[i];
+
+        if (e->hash == hash && e->tex->words[0] == words[0] && e->tex->words[1] == words[1] &&
+            e->tex->words[2] == words[2]) {
+            e->refs++;
+            e->used = ++s->clock;
+            s->hits++;
+            t = e->tex;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+    return t;
+}
+
+/* hands a new decode to the store, held by the caller; false (the caller keeps it) when out of memory */
+static bool store_put(SGXTexStore *s, SGXTexture *t, uint64_t hash, size_t bytes)
+{
+    bool ok = true;
+
+    pthread_mutex_lock(&s->lock);
+    s->misses++;
+    if (s->n == s->cap) {
+        size_t cap = s->cap ? s->cap * 2 : 64;
+        StoreEntry *e = realloc(s->e, cap * sizeof(*e));
+
+        if (!e) {
+            ok = false;
+        } else {
+            s->e = e;
+            s->cap = cap;
+        }
+    }
+    if (ok) {
+        s->e[s->n++] = (StoreEntry){ .tex = t, .hash = hash, .used = ++s->clock, .bytes = bytes, .refs = 1 };
+        s->bytes += bytes;
+        store_evict(s);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return ok;
+}
+
+/* gives back a render's hold on a stored texture; false when the store does not know it */
+static bool store_release(SGXTexStore *s, const SGXTexture *t)
+{
+    bool found = false;
+
+    pthread_mutex_lock(&s->lock);
+    for (size_t i = 0; i < s->n; i++) {
+        if (s->e[i].tex == t) {
+            if (s->e[i].refs) {
+                s->e[i].refs--;
+            }
+            found = true;
+            break;
+        }
+    }
+    if (found) {
+        store_evict(s);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return found;
+}
+
+/*
+ * reads every level of every face, then takes the store's decode of those bytes or decodes them. the result
+ * belongs to the store when the store knows it (sgx_tex_cache_free releases it), else to the caller
+ */
+static SGXTexture *decode_texture(const SGXMem *mem, SGXTexStore *store, const uint32_t words[4], char *err,
+                                  size_t errlen)
+{
+    SGXTexture *t = calloc(1, sizeof(*t)), *hit;
+    uint8_t *raw[TEX_MAX_FACES][TEX_MAX_LEVELS] = { { NULL } };
+    size_t len[TEX_MAX_FACES][TEX_MAX_LEVELS] = { { 0 } };
     uint32_t addr;
-    size_t chain = 0;
+    size_t chain = 0, decoded = 0;
+    uint64_t hash;
+    bool ok = true;
 
     if (!t || !parse_words(t, words, err, errlen)) {
         free(t);
@@ -556,16 +742,17 @@ static SGXTexture *decode_texture(const SGXMem *mem, const uint32_t words[4], ch
         chain += level_bytes(t->format, lw, lh);
     }
     addr = t->address;
-    for (uint32_t f = 0; f < t->faces; f++) {
+    hash = hash_bytes(((uint64_t)words[1] << 32 | words[0]) ^ words[2], NULL, 0);
+    for (uint32_t f = 0; ok && f < t->faces; f++) {
         uint32_t level_addr = addr;
 
-        for (uint32_t l = 0; l < t->levels; l++) {
+        for (uint32_t l = 0; ok && l < t->levels; l++) {
             uint32_t lw = t->width >> l ? t->width >> l : 1, lh = t->height >> l ? t->height >> l : 1;
 
-            t->data[f][l] = malloc((size_t)lw * lh * 4);
-            if (!t->data[f][l] || !decode_level(mem, t, level_addr, lw, lh, t->data[f][l], err, errlen)) {
-                free_texture(t);
-                return NULL;
+            ok = read_level(mem, t, level_addr, lw, lh, &raw[f][l], &len[f][l], err, errlen);
+            if (ok) {
+                hash = hash_bytes(hash, raw[f][l], len[f][l]);
+                decoded += (size_t)lw * lh * 4;
             }
             level_addr += (uint32_t)level_bytes(t->format, lw, lh);
         }
@@ -579,20 +766,51 @@ static SGXTexture *decode_texture(const SGXMem *mem, const uint32_t words[4], ch
             addr += (uint32_t)stride;
         }
     }
+    hit = ok && store ? store_take(store, words, hash) : NULL;
+    for (uint32_t f = 0; ok && !hit && f < t->faces; f++) {
+        for (uint32_t l = 0; ok && l < t->levels; l++) {
+            uint32_t lw = t->width >> l ? t->width >> l : 1, lh = t->height >> l ? t->height >> l : 1;
+
+            t->data[f][l] = malloc((size_t)lw * lh * 4);
+            if (!t->data[f][l]) {
+                snprintf(err, errlen, "out of memory decoding a %u x %u texture", lw, lh);
+                ok = false;
+            } else {
+                decode_level(t, raw[f][l], lw, lh, t->data[f][l]);
+            }
+        }
+    }
+    for (uint32_t f = 0; f < TEX_MAX_FACES; f++) {
+        for (uint32_t l = 0; l < TEX_MAX_LEVELS; l++) {
+            free(raw[f][l]);
+        }
+    }
+    if (hit || !ok) {
+        free_texture(t);
+        return hit;
+    }
+    if (store) {
+        /* out of memory for the entry leaves the texture to this render alone */
+        store_put(store, t, hash, decoded);
+    }
     return t;
 }
 
-void sgx_tex_cache_init(SGXTexCache *c, const SGXMem *mem)
+void sgx_tex_cache_init(SGXTexCache *c, const SGXMem *mem, SGXTexStore *store)
 {
     memset(c, 0, sizeof(*c));
     pthread_mutex_init(&c->lock, NULL);
     c->mem = mem;
+    c->store = store;
 }
 
 void sgx_tex_cache_free(SGXTexCache *c)
 {
     for (uint32_t i = 0; i < c->count; i++) {
-        free_texture(c->tex[i]);
+        /* a texture the store does not know was decoded for this render alone */
+        if (!c->store || !store_release(c->store, c->tex[i])) {
+            free_texture(c->tex[i]);
+        }
     }
     pthread_mutex_destroy(&c->lock);
     c->count = 0;
@@ -635,7 +853,7 @@ const SGXTexture *sgx_tex_get(SGXTexCache *c, const uint32_t words[4], char *err
         snprintf(err, errlen, "more than %u textures in one render", TEX_CACHE_MAX);
         return NULL;
     }
-    t = decode_texture(c->mem, words, err, errlen);
+    t = decode_texture(c->mem, c->store, words, err, errlen);
     if (t) {
         c->tex[c->count] = t;
         __atomic_store_n(&c->count, c->count + 1, __ATOMIC_RELEASE);

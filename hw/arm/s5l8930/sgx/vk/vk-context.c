@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <shaderc/shaderc.h>
 #include <spirv-tools/libspirv.h>
 #include "vk-context.h"
@@ -47,7 +48,22 @@ struct SGXVk {
     Staging up, down;
     Download *downloads;
     size_t ndownloads, cap_downloads;
+    uint64_t copy_us, wait_us;
 };
+
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+void sgx_vk_times(const SGXVk *vk, uint64_t *copy_us, uint64_t *wait_us)
+{
+    *copy_us = vk->copy_us;
+    *wait_us = vk->wait_us;
+}
 
 static bool fail(char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 
@@ -261,7 +277,10 @@ bool sgx_vk_upload(SGXVk *vk, SGXVkBuffer *dst, VkDeviceSize off, const void *da
     if (!staging_room(vk, &vk->up, false, len, &at, err, errlen) || !begin(vk, err, errlen)) {
         return false;
     }
+    uint64_t t0 = now_us();
+
     memcpy(vk->up.map + at, data, len);
+    vk->copy_us += now_us() - t0;
     VkBufferCopy copy = { .srcOffset = at, .dstOffset = off, .size = len };
     vkCmdCopyBuffer(vk->cmd, vk->up.buf, dst->buf, 1, &copy);
     return true;
@@ -317,14 +336,12 @@ bool sgx_vk_dispatch(SGXVk *vk, const SGXVkPipeline *p, SGXVkBuffer *const *bufs
     return true;
 }
 
-bool sgx_vk_download(SGXVk *vk, SGXVkBuffer *src, VkDeviceSize off, void *dst, size_t len, char *err,
-                     size_t errlen)
+/* records a copy of src into the readback ring; dst NULL leaves it there for sgx_vk_view */
+static bool download(SGXVk *vk, SGXVkBuffer *src, VkDeviceSize off, void *dst, size_t len, VkDeviceSize *out,
+                     char *err, size_t errlen)
 {
     VkDeviceSize at;
 
-    if (len == 0) {
-        return true;
-    }
     if (off + len > src->size) {
         return fail(err, errlen, "download of %zu bytes at %llu past a %llu byte buffer", len,
                     (unsigned long long)off, (unsigned long long)src->size);
@@ -344,8 +361,45 @@ bool sgx_vk_download(SGXVk *vk, SGXVkBuffer *src, VkDeviceSize off, void *dst, s
     }
     VkBufferCopy copy = { .srcOffset = off, .dstOffset = at, .size = len };
     vkCmdCopyBuffer(vk->cmd, src->buf, vk->down.buf, 1, &copy);
-    vk->downloads[vk->ndownloads++] = (Download){ .dst = dst, .off = at, .len = len };
+    if (dst) {
+        vk->downloads[vk->ndownloads++] = (Download){ .dst = dst, .off = at, .len = len };
+    }
+    *out = at;
     return true;
+}
+
+bool sgx_vk_download(SGXVk *vk, SGXVkBuffer *src, VkDeviceSize off, void *dst, size_t len, char *err,
+                     size_t errlen)
+{
+    VkDeviceSize at;
+
+    return len == 0 || download(vk, src, off, dst, len, &at, err, errlen);
+}
+
+bool sgx_vk_download_view(SGXVk *vk, SGXVkBuffer *src, VkDeviceSize off, size_t len, size_t *at, char *err,
+                          size_t errlen)
+{
+    VkDeviceSize where = 0;
+    bool ok = len == 0 || download(vk, src, off, NULL, len, &where, err, errlen);
+
+    *at = (size_t)where;
+    return ok;
+}
+
+bool sgx_vk_readback_room(SGXVk *vk, size_t len, size_t count, char *err, size_t errlen)
+{
+    VkDeviceSize at;
+
+    if (!staging_room(vk, &vk->down, true, len + count * STAGING_ALIGN, &at, err, errlen)) {
+        return false;
+    }
+    vk->down.used = at;
+    return true;
+}
+
+const void *sgx_vk_view(const SGXVk *vk, size_t at)
+{
+    return vk->down.map + at;
 }
 
 bool sgx_vk_flush(SGXVk *vk, char *err, size_t errlen)
@@ -357,6 +411,7 @@ bool sgx_vk_flush(SGXVk *vk, char *err, size_t errlen)
     };
     VkResult res;
     bool ok = true;
+    uint64_t t0;
 
     if (!vk->recording) {
         return true;
@@ -365,6 +420,7 @@ bool sgx_vk_flush(SGXVk *vk, char *err, size_t errlen)
     vk->up.used = 0;
     vk->down.used = 0;
     res = vkEndCommandBuffer(vk->cmd);
+    t0 = now_us();
     if (res == VK_SUCCESS) {
         res = vkResetFences(vk->dev, 1, &vk->fence);
     }
@@ -374,6 +430,8 @@ bool sgx_vk_flush(SGXVk *vk, char *err, size_t errlen)
     if (res == VK_SUCCESS) {
         res = vkWaitForFences(vk->dev, 1, &vk->fence, VK_TRUE, UINT64_MAX);
     }
+    vk->wait_us += now_us() - t0;
+    t0 = now_us();
     if (res != VK_SUCCESS) {
         ok = fail(err, errlen, "gpu batch failed: %d", res);
     } else {
@@ -381,6 +439,7 @@ bool sgx_vk_flush(SGXVk *vk, char *err, size_t errlen)
             memcpy(vk->downloads[i].dst, vk->down.map + vk->downloads[i].off, vk->downloads[i].len);
         }
     }
+    vk->copy_us += now_us() - t0;
     vk->ndownloads = 0;
     return ok;
 }

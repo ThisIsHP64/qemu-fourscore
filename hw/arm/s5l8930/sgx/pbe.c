@@ -185,6 +185,68 @@ static bool span_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t wid
     return true;
 }
 
+/*
+ * a tiled or blocked target a whole tile or block at a time: the rows a band needs of one unit are contiguous,
+ * so each unit costs one memory access instead of one per row. a store into a unit the clip only partly covers
+ * keeps the pixels outside the clip by writing that unit's rows as spans
+ */
+static bool unit_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t y0, uint32_t y1,
+                          uint32_t x0, uint32_t x1, uint32_t *pixels, bool store)
+{
+    bool tiled = t->layout == SGX_PBE_TILED;
+    uint32_t per_tile = tiled ? SGX_TILE_ROW_BYTES / t->bpp : SGX_BLOCK_PIXELS;
+    uint32_t unit_rows = tiled ? SGX_TILE_ROWS : SGX_BLOCK_PIXELS;
+    uint32_t row_bytes = tiled ? SGX_TILE_ROW_BYTES : SGX_BLOCK_PIXELS * t->bpp;
+    uint8_t buf[SGX_BLOCK_PIXELS * SGX_BLOCK_PIXELS * 4];
+
+    _Static_assert(SGX_TILE_BYTES <= sizeof(buf), "a tile fits the unit buffer");
+    for (uint32_t y = y0; y < y1;) {
+        uint32_t r0 = y % unit_rows, rows = unit_rows - r0;
+
+        rows = rows < y1 - y ? rows : y1 - y;
+        for (uint32_t tx = x0 / per_tile * per_tile; tx < x1; tx += per_tile) {
+            uint32_t px0 = tx > x0 ? tx : x0, px1 = tx + per_tile < x1 ? tx + per_tile : x1, addr;
+            size_t len = (size_t)rows * row_bytes;
+
+            span_at(t, tx, y, &addr);
+            if (store && (px0 != tx || px1 != tx + per_tile)) {
+                if (!span_transfer(mem, t, width, y, y + rows, px0, px1, pixels, true)) {
+                    return false;
+                }
+                continue;
+            }
+            if (!store && !sgx_mem_read(mem, addr, buf, len)) {
+                return false;
+            }
+            for (uint32_t r = 0; r < rows; r++) {
+                uint32_t *row = pixels + (size_t)(y + r) * width;
+                uint8_t *line = buf + (size_t)r * row_bytes;
+
+                if (t->bpp == 4 && (t->format == SGX_PBE_BGRA8888 || t->format == SGX_PBE_RAW32)) {
+                    if (store) {
+                        memcpy(line + (px0 - tx) * 4, row + px0, (size_t)(px1 - px0) * 4);
+                    } else {
+                        memcpy(row + px0, line + (px0 - tx) * 4, (size_t)(px1 - px0) * 4);
+                    }
+                    continue;
+                }
+                for (uint32_t x = px0; x < px1; x++) {
+                    if (store) {
+                        put_pixel(line + (x - tx) * t->bpp, t->bpp, sgx_pbe_pack(t->format, row[x]));
+                    } else {
+                        row[x] = sgx_pbe_unpack(t->format, get_pixel(line + (x - tx) * t->bpp, t->bpp));
+                    }
+                }
+            }
+            if (store && !sgx_mem_write(mem, addr, buf, len)) {
+                return false;
+            }
+        }
+        y += rows;
+    }
+    return true;
+}
+
 /* the address of one memory pixel in any layout */
 static uint32_t pixel_addr(const SGXPbeTarget *t, uint32_t x, uint32_t y)
 {
@@ -285,6 +347,9 @@ static bool target_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t w
     }
     if (t->layout == SGX_PBE_TWIDDLED) {
         return twiddled_transfer(mem, t, width, y0, y1, x0, x1, pixels, store);
+    }
+    if (t->layout == SGX_PBE_TILED || t->layout == SGX_PBE_BLOCKED) {
+        return unit_transfer(mem, t, width, y0, y1, x0, x1, pixels, store);
     }
     return span_transfer(mem, t, width, y0, y1, x0, x1, pixels, store);
 }
