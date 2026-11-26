@@ -11,7 +11,7 @@
 #include <unistd.h>
 #include "render-internal.h"
 #ifdef CONFIG_SGX_VULKAN
-#include "vk/vk-pixel.h"
+#include "vk/vk-stage.h"
 #endif
 
 static pthread_mutex_t error_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -74,7 +74,19 @@ typedef struct Worker {
     uint32_t *next_band;
     uint32_t first_band, bands;
     uint32_t pixels;
+    const PrimSetup *setups;  /* the primitives to draw, NULL for all of the render's */
+    uint32_t nsetups;
 } Worker;
+
+/* the gpu stage's cpu fallback: set up primitives in order, already free of failed draws */
+static void run_setups(Renderer *r, const PrimSetup *ps, uint32_t n, int row0, int row1, uint32_t *pixels)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (!__atomic_load_n(&r->draws[ps[i].draw].pix.failed, __ATOMIC_RELAXED)) {
+            isp_raster_setup(r, &ps[i], row0, row1, pixels);
+        }
+    }
+}
 
 static void *worker_main(void *arg)
 {
@@ -89,20 +101,73 @@ static void *worker_main(void *arg)
         int row0 = (int)((w->first_band + b) * SGX_TILE_ROWS), row1 = row0 + (int)SGX_TILE_ROWS;
 
         row1 = row1 < (int)w->r->fb->height ? row1 : (int)w->r->fb->height;
-        run_band(w->r, row0, row1, &w->pixels);
+        if (w->setups) {
+            run_setups(w->r, w->setups, w->nsetups, row0, row1, &w->pixels);
+        } else {
+            run_band(w->r, row0, row1, &w->pixels);
+        }
     }
 }
 
 #define MAX_THREADS 64
 
-static void run_pixel_stage(Renderer *r)
+/* host threads for the cpu pixel stage: one when any fragment program stores to memory */
+static uint32_t pixel_threads(const Renderer *r)
 {
-    SGXFrame *fb = r->fb;
-    uint32_t y0 = fb->height, y1 = 0, threads = r->job->threads;
-    uint32_t next = 0;
+    uint32_t threads = r->job->threads;
+
+    if (threads == 0) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+
+        threads = n > 0 ? (uint32_t)n : 1;
+    }
+    for (uint32_t i = 0; i < r->ndraws; i++) {
+        if (!r->draws[i].pix.failed && r->draws[i].pix.stores) {
+            threads = 1;  /* fragment stores to memory keep their order only on one thread */
+        }
+    }
+    return threads > MAX_THREADS ? MAX_THREADS : threads;
+}
+
+/* draws rows y0 to y1 (whole bands) on the cpu threads: setups when given, else every primitive */
+static void cpu_pixel_stage(Renderer *r, const PrimSetup *setups, uint32_t nsetups, uint32_t y0, uint32_t y1)
+{
+    uint32_t threads = pixel_threads(r), next = 0;
     Worker workers[MAX_THREADS];
     pthread_t tid[MAX_THREADS];
     bool started[MAX_THREADS] = { false };
+
+    for (uint32_t t = 0; t < threads; t++) {
+        /* a frame whose height is no multiple of the band keeps its last, partial band */
+        workers[t] = (Worker){ .r = r, .next_band = &next, .first_band = y0 / SGX_TILE_ROWS,
+                               .bands = (y1 - y0 + SGX_TILE_ROWS - 1) / SGX_TILE_ROWS, .setups = setups,
+                               .nsetups = nsetups };
+    }
+    for (uint32_t t = 1; t < threads; t++) {
+        started[t] = pthread_create(&tid[t], NULL, worker_main, &workers[t]) == 0;
+    }
+    worker_main(&workers[0]);
+    for (uint32_t t = 1; t < threads; t++) {
+        if (started[t]) {
+            pthread_join(tid[t], NULL);
+        }
+    }
+    for (uint32_t t = 0; t < threads; t++) {
+        r->stats->pixels += workers[t].pixels;
+    }
+}
+
+void render_cpu_setups(Renderer *r, const PrimSetup *setups, uint32_t n, uint32_t y0, uint32_t y1)
+{
+    if (!setups || n) {
+        cpu_pixel_stage(r, setups, n, y0, y1);
+    }
+}
+
+static void run_pixel_stage(Renderer *r)
+{
+    SGXFrame *fb = r->fb;
+    uint32_t y0 = fb->height, y1 = 0;
 
     for (uint32_t i = 0; i < r->nprims; i++) {
         const DrawState *ds = &r->draws[r->prims[i].draw];
@@ -122,47 +187,13 @@ static void run_pixel_stage(Renderer *r)
     y1 = y1 > fb->height ? fb->height : y1;
     fb->dirty_y0 = y0;
     fb->dirty_y1 = y1;
-
-    if (threads == 0) {
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
-
-        threads = n > 0 ? (uint32_t)n : 1;
-    }
-    for (uint32_t i = 0; i < r->ndraws; i++) {
-        if (!r->draws[i].pix.failed && r->draws[i].pix.stores) {
-            threads = 1;  /* fragment stores to memory keep their order only on one thread */
-        }
-    }
-    threads = threads > MAX_THREADS ? MAX_THREADS : threads;
-    for (uint32_t t = 0; t < threads; t++) {
-        /* a frame whose height is no multiple of the band keeps its last, partial band */
-        workers[t] = (Worker){ .r = r, .next_band = &next, .first_band = y0 / SGX_TILE_ROWS,
-                               .bands = (y1 - y0 + SGX_TILE_ROWS - 1) / SGX_TILE_ROWS };
-    }
-    for (uint32_t t = 1; t < threads; t++) {
-        started[t] = pthread_create(&tid[t], NULL, worker_main, &workers[t]) == 0;
-    }
-    worker_main(&workers[0]);
-    for (uint32_t t = 1; t < threads; t++) {
-        if (started[t]) {
-            pthread_join(tid[t], NULL);
-        }
-    }
-    for (uint32_t t = 0; t < threads; t++) {
-        r->stats->pixels += workers[t].pixels;
-    }
 #ifdef CONFIG_SGX_VULKAN
     if (r->job->gpu) {
-        /* phase 7a: the frame only travels through the gpu, which must hand it back unchanged */
-        uint64_t start = now_us();
-        char err[128];
-
-        if (!sgx_vk_pixel_roundtrip(r->job->gpu, fb->pixels, fb->width, y0, y1, err, sizeof(err))) {
-            note_error(r, "gpu: %s", err);
-        }
-        r->stats->gpu_us += now_us() - start;
+        sgx_vk_stage_run(r, y0, y1);
+        return;
     }
 #endif
+    cpu_pixel_stage(r, NULL, 0, y0, y1);
 }
 
 static uint32_t zls_padded_pixels(uint32_t width, uint32_t height)

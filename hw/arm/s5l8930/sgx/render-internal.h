@@ -200,7 +200,28 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double
                    USSEState *lanes[USSE_QUAD]);
 bool tsp_sample(void *opaque, const USSESampleRequest *req, uint32_t out[4], uint32_t *count);
 
+/* a primitive ready to rasterise: wound clockwise in memory, its edge functions, depth bias and the box of
+ * pixels it can cover inside its draw's clip (half open). the cpu and gpu pixel stages share it, so the
+ * coverage both compute comes from the same doubles */
+typedef struct PrimSetup {
+    double ea[3], eb[3], ec[3];  /* e_i(x, y) = ea x + eb y + ec, >= 0 inside */
+    double area, bias;
+    int x0, y0, x1, y1;
+    uint32_t v[3], provoking, draw;
+    uint32_t group;              /* isp word group: 1 for the back face of a two sided draw */
+    uint32_t facing;             /* g16 b0 */
+    bool top_left[3];            /* the edge includes its boundary */
+    bool always_front, point;
+} PrimSetup;
+
 /* isp.c */
+/* false when the primitive is culled, has no area or covers no pixel of its clip */
+bool isp_setup(const Renderer *r, const Prim *p, PrimSetup *ps);
 void isp_raster(Renderer *r, const Prim *p, int row0, int row1, uint32_t *pixels);
+void isp_raster_setup(Renderer *r, const PrimSetup *ps, int row0, int row1, uint32_t *pixels);
+
+/* render.c: draws set up primitives in order on rows y0 to y1 (whole bands) with the cpu threads; NULL setups
+ * draws every primitive of the render as the cpu pixel stage does */
+void render_cpu_setups(Renderer *r, const PrimSetup *setups, uint32_t n, uint32_t y0, uint32_t y1);
 
 #endif

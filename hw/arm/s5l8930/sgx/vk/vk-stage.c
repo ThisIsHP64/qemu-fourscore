@@ -1,0 +1,879 @@
+/*
+ * gpu pixel stage of the sgx535 renderer, see vk-stage.h.
+ *
+ * the cpu sets every primitive up (isp_setup, shared with the cpu stage) and bins it into the 16 x 16 tiles
+ * its box touches. the primitives then run in submission order as segments of one draw each: a segment whose
+ * draw has a ready pipeline is one dispatch over its tiles, any other runs on the cpu threads. the frame,
+ * depth and isp state move between the host and the device only when the side changes, so a render whose
+ * draws all have pipelines uploads once and reads back once, and one with none never touches the device.
+ *
+ * a draw's pipeline is its fragment program and tsp inputs compiled into raster-*.glsl (vk-pixel.c compiles
+ * them in the background); the draw state that does not change the code (isp words, output layout, texture
+ * slots, sa) is data in the draws buffer
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "../render-internal.h"
+#include "usse-shader.h"
+#include "vk-pixel.h"
+#include "vk-stage.h"
+#include "hw/arm/s5l8930/sgx-glsl.h"
+
+/* the layouts of raster-head.glsl */
+#define VSTRIDE 68u
+#define V_VAR 6u
+#define DSTRIDE 256u
+#define DR_ISP 0u
+#define DR_FLAGS 6u
+#define DR_SETOFF 8u
+#define DR_SETSIZE 16u
+#define DR_COLOUR0 24u
+#define DR_NSMP 25u
+#define DR_TEXSLOT 32u
+#define DR_SMP 48u
+#define DR_SA 128u
+#define MAX_SMP 16u
+#define TEXD 88u
+#define GRID_X 4096u
+
+typedef struct GpuPrim {
+    double ea[3], eb[3], ec[3];
+    double area, bias, pad;
+    int32_t x0, y0, x1, y1;
+    uint32_t v[3], provoking;
+    uint32_t flags;  /* b0-2 top left edges, b3 group, b4 facing, b5 always front, b6 point */
+    uint32_t draw;
+    uint32_t pad2[6];
+} GpuPrim;
+
+_Static_assert(sizeof(GpuPrim) == 160, "GpuPrim must match raster-head.glsl PrimRec");
+
+typedef struct RasterPush {
+    uint32_t draw, tiles, width, height;
+    float scale;
+} RasterPush;
+
+/* one tsp input as the pipeline's code depends on it */
+typedef struct KeyEntry {
+    uint32_t sample, src, comps, fmt, flat, sprite, coord_set, ccomps, projected, dim, reg;
+} KeyEntry;
+
+/* the bytes that decide a draw's shader; the program's words follow it */
+typedef struct KeyHead {
+    uint32_t shade, file, scratch, nent;
+    uint32_t entry, phase1, count, code_base, base_va;
+    KeyEntry ent[MAX_TSP_ENTRIES];
+} KeyHead;
+
+typedef struct SourceCtx {
+    const KeyHead *key;
+    const USSEProgram *prog;
+} SourceCtx;
+
+/* a growing host array of words */
+typedef struct Words {
+    uint32_t *w;
+    size_t n, cap;
+} Words;
+
+typedef struct Segment {
+    uint32_t first, count;  /* setups */
+    uint32_t draw;
+    const SGXVkPipeline *pipe;  /* NULL runs on the cpu */
+    uint32_t tiles;             /* word of the first tile in bins */
+    uint32_t gx, gy;
+} Segment;
+
+typedef struct Stage {
+    Renderer *r;
+    SGXVkPixel *px;
+    uint32_t y0, y1, width, height;
+    PrimSetup *setups;
+    uint32_t nsetups;
+    Segment *segs;
+    uint32_t nsegs;
+    const SGXVkPipeline **draw_pipe;  /* per draw, NULL for the cpu */
+    Words draws, bins, tex;
+    const SGXTexture **slots;
+    uint32_t nslots;
+    uint32_t *tile_count, *tile_at;   /* per tile of the frame while binning a segment */
+    uint32_t *touched;
+    char err[256];
+} Stage;
+
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static bool words_reserve(Words *w, size_t n)
+{
+    if (n <= w->cap) {
+        return true;
+    }
+    size_t cap = w->cap ? w->cap : 1024;
+
+    while (cap < n) {
+        cap *= 2;
+    }
+    uint32_t *more = realloc(w->w, cap * sizeof(uint32_t));
+
+    if (!more) {
+        return false;
+    }
+    w->w = more;
+    w->cap = cap;
+    return true;
+}
+
+/* n zeroed words at the end, their index in *at */
+static bool words_grow(Words *w, size_t n, size_t *at)
+{
+    if (!words_reserve(w, w->n + n)) {
+        return false;
+    }
+    memset(w->w + w->n, 0, n * sizeof(uint32_t));
+    *at = w->n;
+    w->n += n;
+    return true;
+}
+
+static uint32_t round16(uint32_t v)
+{
+    return (v + 15) & ~15u;
+}
+
+/* the draw runs its fragment program for some primitive: it can write colour or kill */
+static bool draw_shades(const DrawState *ds)
+{
+    bool can_kill = ds->pass == PASS_DISCARD || ds->pass == PASS_PUNCH || ds->pass == PASS_DEPTH_ONLY;
+
+    if (ds->pass == PASS_VIEWPORT) {
+        return false;
+    }
+    if (can_kill) {
+        return true;
+    }
+    if (ds->pass != PASS_DEPTH_ONLY && !(ds->isp[0][0] >> 21 & 1)) {
+        return true;
+    }
+    return ds->two_sided && ds->pass != PASS_DEPTH_ONLY && !(ds->isp[1][0] >> 21 & 1);
+}
+
+/* the texture slot of a decoded texture, added on first use */
+static bool texture_slot(Stage *s, const SGXTexture *t, uint32_t *slot)
+{
+    for (uint32_t i = 0; i < s->nslots; i++) {
+        if (s->slots[i] == t) {
+            *slot = i;
+            return true;
+        }
+    }
+    if (s->nslots == TEX_CACHE_MAX) {
+        return false;
+    }
+    s->slots[s->nslots] = t;
+    *slot = s->nslots++;
+    return true;
+}
+
+/*
+ * the smp table of a draw: every texture its program's samples name through sa words the secondary program
+ * left. false when a sample takes its words from anywhere else (the gpu could not know them beforehand), or
+ * the program stores to memory or loads from it beyond local memory
+ */
+static bool program_samples(Stage *s, const DrawState *ds, uint32_t *rec)
+{
+    const USSEProgram *prog = ds->pix.code;
+    uint32_t n = 0;
+
+    for (uint32_t i = 0; i < prog->count; i++) {
+        uint64_t w = prog->insn[i];
+        uint32_t op = (uint32_t)(w >> 59);
+
+        if (op == 0x1e || (op == 0x1d && (uint32_t)(w >> 42 & 3) != 1)) {
+            return false;
+        }
+        if (op != 0x1c) {
+            continue;
+        }
+        /* the state operand is source 1 (usse_decode_src): bank bits 30-31 with the extension bit 49, a plain
+         * sa register is bank 3 without it */
+        uint32_t bank = (uint32_t)(w >> 30 & 3) | (uint32_t)(w >> 49 & 1) << 2, num = (uint32_t)(w >> 7 & 0x7f);
+        uint32_t words[4] = { 0 }, slot;
+        const SGXTexture *t;
+        char err[96];
+        bool seen = false;
+
+        if (bank != 3 || num + 4 > USSE_REGS) {
+            return false;
+        }
+        if (ds->pix.has_sa) {
+            memcpy(words, &ds->pix.sa[num], sizeof(words));
+        }
+        for (uint32_t k = 0; k < n; k++) {
+            seen |= rec[DR_SMP + 4 * k] == words[0] && rec[DR_SMP + 4 * k + 1] == words[1] &&
+                    rec[DR_SMP + 4 * k + 2] == words[2];
+        }
+        if (seen) {
+            continue;
+        }
+        t = sgx_tex_get(&s->r->tex, words, err, sizeof(err));
+        if (!t || n == MAX_SMP || !texture_slot(s, t, &slot)) {
+            return false;
+        }
+        rec[DR_SMP + 4 * n] = words[0];
+        rec[DR_SMP + 4 * n + 1] = words[1];
+        rec[DR_SMP + 4 * n + 2] = words[2];
+        rec[DR_SMP + 4 * n + 3] = slot;
+        n++;
+    }
+    rec[DR_NSMP] = n;
+    return true;
+}
+
+/* the key of a shading draw's pipeline and its texture slots; false when the gpu cannot draw it */
+static bool shade_key(Stage *s, const DrawState *ds, KeyHead *k, uint32_t *rec)
+{
+    const PixelProgram *pix = &ds->pix;
+    SGXUsseVariant v;
+    uint32_t reg = 0;
+
+    if (!pix->code || pix->stores || !program_samples(s, ds, rec)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < pix->nent; i++) {
+        const TspEntry *e = &pix->ent[i];
+        KeyEntry *ke = &k->ent[i];
+        uint32_t n;
+
+        ke->sample = e->sample;
+        ke->reg = reg;
+        if (e->sample) {
+            uint32_t slot;
+
+            if (!e->tex || e->coord_set >= MAX_SETS || !texture_slot(s, e->tex, &slot)) {
+                return false;
+            }
+            rec[DR_TEXSLOT + i] = slot;
+            ke->coord_set = e->coord_set;
+            ke->ccomps = ds->layout.set_size[e->coord_set];
+            ke->projected = e->projected;
+            ke->dim = e->tex->layout == TEXLAYOUT_CUBE ? 3 : 2;
+            n = 1;
+        } else {
+            ke->src = e->src;
+            ke->comps = e->comps;
+            ke->fmt = e->fmt;
+            ke->flat = e->flat;
+            ke->sprite = e->sprite;
+            if (e->src == 0xd || e->src == 0xe || e->fmt == ITER_F32) {
+                n = e->comps;
+            } else if (e->fmt == ITER_U8) {
+                n = 1;
+            } else if (e->fmt == ITER_C10) {
+                n = e->comps < 4 ? 1 : 2;
+            } else {
+                n = (e->comps + 1) / 2;
+            }
+        }
+        if (reg + n > USSE_REGS) {
+            return false;  /* the cpu reports the overflow */
+        }
+        reg += n;
+    }
+    sgx_usse_program_variant(pix->code, true, &v);
+    v.file = v.file > round16(reg) ? v.file : round16(reg);
+    k->shade = 1;
+    k->file = v.file > USSE_REGS ? USSE_REGS : v.file;
+    k->scratch = v.scratch;
+    k->nent = pix->nent;
+    k->entry = pix->code->entry;
+    k->phase1 = pix->code->phase1;
+    k->count = pix->code->count;
+    k->code_base = pix->code->code_base;
+    k->base_va = pix->code->base_va;
+    return true;
+}
+
+static bool append(char **buf, size_t *cap, size_t *at, const char *text)
+{
+    size_t len = strlen(text);
+
+    if (*at + len + 1 > *cap) {
+        size_t ncap = (*cap + len + 1) * 2;
+        char *more = realloc(*buf, ncap);
+
+        if (!more) {
+            return false;
+        }
+        *buf = more;
+        *cap = ncap;
+    }
+    memcpy(*buf + *at, text, len + 1);
+    *at += len;
+    return true;
+}
+
+/* tsp_fill(): the draw's inputs in pa order with their register numbers as constants */
+static char *tsp_fill_source(const KeyHead *k)
+{
+    size_t cap = 1024, at = 0;
+    char *src = malloc(cap), line[256];
+    bool ok = src && append(&src, &cap, &at, "void tsp_fill()\n{\n");
+
+    for (uint32_t i = 0; ok && i < k->nent; i++) {
+        const KeyEntry *e = &k->ent[i];
+
+        if (e->sample) {
+            snprintf(line, sizeof(line), "    tsp_sample_entry(%uu, %uu, %uu, %s, %uu, %uu);\n", i, e->coord_set,
+                     e->ccomps, e->projected ? "true" : "false", e->dim, e->reg);
+        } else {
+            snprintf(line, sizeof(line), "    tsp_iterate(%uu, %uu, %uu, %s, %s, %uu);\n", e->src, e->comps,
+                     e->fmt, e->flat ? "true" : "false",
+                     e->sprite ? "true" : (e->src == 0 ? "tsp_sprite_set0" : "false"), e->reg);
+        }
+        ok = append(&src, &cap, &at, line);
+    }
+    if (!ok || !append(&src, &cap, &at, "}\n")) {
+        free(src);
+        return NULL;
+    }
+    return src;
+}
+
+static char *make_source(void *opaque)
+{
+    const SourceCtx *c = opaque;
+    const KeyHead *k = c->key;
+    SGXUsseVariant v = { .file = k->shade ? k->file : 16, .scratch = k->scratch, .quad = true };
+    char *fill = k->shade ? tsp_fill_source(k) : NULL;
+    char *prog = k->shade ? sgx_usse_program_source(c->prog) : NULL;
+    size_t cap = 4096, at = 0;
+    char *prefix = malloc(cap), *suffix = NULL, *full = NULL;
+    size_t scap = 4096, sat = 0;
+
+    if (k->shade && (!fill || !prog)) {
+        goto out;
+    }
+    if (!prefix || !append(&prefix, &cap, &at, k->shade ? "#define RASTER_SHADE 1\n" : "#define RASTER_SHADE 0\n") ||
+        !append(&prefix, &cap, &at, sgx_glsl_raster_head)) {
+        goto out;
+    }
+    suffix = malloc(scap);
+    if (!suffix || !append(&suffix, &scap, &sat, sgx_glsl_raster_tsp) ||
+        (k->shade && (!append(&suffix, &scap, &sat, fill) || !append(&suffix, &scap, &sat, prog))) ||
+        !append(&suffix, &scap, &sat, sgx_glsl_raster_main)) {
+        goto out;
+    }
+    full = sgx_usse_shader_source(&v, prefix, suffix);
+out:
+    free(fill);
+    free(prog);
+    free(prefix);
+    free(suffix);
+    return full;
+}
+
+/* the pipeline of a draw, NULL when it is not ready or the gpu cannot draw it; fills the draw's record */
+static const SGXVkPipeline *draw_pipeline(Stage *s, uint32_t d)
+{
+    const DrawState *ds = &s->r->draws[d];
+    uint32_t *rec = s->draws.w + (size_t)d * DSTRIDE;
+    KeyHead *k;
+    size_t keylen;
+    const SGXVkPipeline *pipe = NULL;
+
+    rec[DR_ISP] = ds->isp[0][0];
+    rec[DR_ISP + 1] = ds->isp[0][1];
+    rec[DR_ISP + 2] = ds->isp[0][2];
+    rec[DR_ISP + 3] = ds->isp[1][0];
+    rec[DR_ISP + 4] = ds->isp[1][1];
+    rec[DR_ISP + 5] = ds->isp[1][2];
+    rec[DR_FLAGS] = (uint32_t)ds->pass | (ds->pix.has_sa ? 8u : 0) | (ds->layout.psize >= 0 ? 16u : 0);
+    for (uint32_t i = 0; i < MAX_SETS; i++) {
+        rec[DR_SETOFF + i] = ds->layout.set_off[i];
+        rec[DR_SETSIZE + i] = ds->layout.set_size[i];
+    }
+    rec[DR_COLOUR0] = (uint32_t)ds->layout.colour0;
+    if (ds->pix.has_sa) {
+        memcpy(rec + DR_SA, ds->pix.sa, sizeof(ds->pix.sa));
+    }
+
+    keylen = sizeof(KeyHead) + (draw_shades(ds) && ds->pix.code ? ds->pix.code->count * sizeof(uint64_t) : 0);
+    k = calloc(1, keylen);
+    if (!k) {
+        return NULL;
+    }
+    if (draw_shades(ds)) {
+        if (shade_key(s, ds, k, rec)) {
+            SourceCtx ctx = { .key = k, .prog = ds->pix.code };
+
+            memcpy(k + 1, ds->pix.code->insn, ds->pix.code->count * sizeof(uint64_t));
+            pipe = sgx_vk_pixel_pipeline(s->px, k, keylen, make_source, &ctx);
+        }
+    } else {
+        SourceCtx ctx = { .key = k };
+
+        pipe = sgx_vk_pixel_pipeline(s->px, k, keylen, make_source, &ctx);
+    }
+    free(k);
+    return pipe;
+}
+
+static void pack_prim(const PrimSetup *ps, GpuPrim *g)
+{
+    memset(g, 0, sizeof(*g));
+    for (int i = 0; i < 3; i++) {
+        g->ea[i] = ps->ea[i];
+        g->eb[i] = ps->eb[i];
+        g->ec[i] = ps->ec[i];
+        g->v[i] = ps->v[i];
+        g->flags |= ps->top_left[i] ? 1u << i : 0;
+    }
+    g->area = ps->area;
+    g->bias = ps->bias;
+    g->x0 = ps->x0;
+    g->y0 = ps->y0;
+    g->x1 = ps->x1;
+    g->y1 = ps->y1;
+    g->provoking = ps->provoking;
+    g->flags |= ps->group << 3 | ps->facing << 4 | (ps->always_front ? 1u << 5 : 0) | (ps->point ? 1u << 6 : 0);
+    g->draw = ps->draw;
+}
+
+/* every decoded level of the slots' textures after their descriptors */
+static bool pack_textures(Stage *s)
+{
+    size_t at;
+
+    if (!words_grow(&s->tex, (size_t)(s->nslots ? s->nslots : 1) * TEXD, &at)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < s->nslots; i++) {
+        const SGXTexture *t = s->slots[i];
+        uint32_t d = i * TEXD;
+        uint32_t flags = (t->filterable ? 1u : 0) | (t->min_linear ? 2u : 0) | (t->mag_linear ? 4u : 0) |
+                         (t->mip_linear ? 8u : 0) | (t->mipmapped ? 16u : 0) |
+                         (t->layout == TEXLAYOUT_CUBE ? 32u : 0);
+        uint32_t bias;
+
+        memcpy(&bias, &t->lod_bias, sizeof(bias));
+        s->tex.w[d] = t->width;
+        s->tex.w[d + 1] = t->height;
+        s->tex.w[d + 2] = t->levels;
+        s->tex.w[d + 3] = flags;
+        s->tex.w[d + 4] = t->wrap_s;
+        s->tex.w[d + 5] = t->wrap_t;
+        s->tex.w[d + 6] = bias;
+        for (uint32_t f = 0; f < t->faces && f < TEX_MAX_FACES; f++) {
+            for (uint32_t l = 0; l < t->levels && l < TEX_MAX_LEVELS; l++) {
+                uint32_t w = t->width >> l ? t->width >> l : 1, h = t->height >> l ? t->height >> l : 1;
+
+                if (!t->data[f][l] || !words_grow(&s->tex, (size_t)w * h, &at)) {
+                    return false;
+                }
+                if (at > UINT32_MAX) {
+                    return false;
+                }
+                /* words_grow may move the array, so the descriptor is written through it afterwards */
+                s->tex.w[d + 8 + f * TEX_MAX_LEVELS + l] = (uint32_t)at;
+                memcpy(s->tex.w + at, t->data[f][l], (size_t)w * h * sizeof(uint32_t));
+            }
+        }
+    }
+    return true;
+}
+
+/* a gpu segment's tiles with their primitive lists, counting sorted from the setups' boxes */
+static bool bin_segment(Stage *s, Segment *seg)
+{
+    uint32_t tw = (s->width + TILE - 1) / TILE, th = (s->height + TILE - 1) / TILE, ntouched = 0, total = 0;
+    size_t tiles_at, list_at;
+
+    for (uint32_t i = seg->first; i < seg->first + seg->count; i++) {
+        const PrimSetup *ps = &s->setups[i];
+        uint32_t tx0 = ps->x0 > 0 ? (uint32_t)ps->x0 / TILE : 0, ty0 = ps->y0 > 0 ? (uint32_t)ps->y0 / TILE : 0;
+        uint32_t tx1 = ps->x1 > 0 ? (uint32_t)(ps->x1 - 1) / TILE + 1 : 0;
+        uint32_t ty1 = ps->y1 > 0 ? (uint32_t)(ps->y1 - 1) / TILE + 1 : 0;
+
+        tx1 = tx1 < tw ? tx1 : tw;
+        ty1 = ty1 < th ? ty1 : th;
+        for (uint32_t ty = ty0; ty < ty1; ty++) {
+            for (uint32_t tx = tx0; tx < tx1; tx++) {
+                uint32_t t = ty * tw + tx;
+
+                if (!s->tile_count[t]++) {
+                    s->touched[ntouched++] = t;
+                }
+                total++;
+            }
+        }
+    }
+    seg->gx = ntouched < GRID_X ? ntouched : GRID_X;
+    seg->gy = seg->gx ? (ntouched + GRID_X - 1) / GRID_X : 0;
+    if (!words_grow(&s->bins, (size_t)seg->gx * seg->gy * 3, &tiles_at) || !words_grow(&s->bins, total, &list_at)) {
+        return false;
+    }
+    seg->tiles = (uint32_t)tiles_at;
+    for (uint32_t k = 0, at = (uint32_t)list_at; k < ntouched; k++) {
+        uint32_t t = s->touched[k];
+
+        s->bins.w[tiles_at + 3 * k] = (t % tw) | (t / tw) << 16;
+        s->bins.w[tiles_at + 3 * k + 1] = at;
+        s->bins.w[tiles_at + 3 * k + 2] = s->tile_count[t];
+        s->tile_at[t] = at;
+        at += s->tile_count[t];
+    }
+    for (uint32_t i = seg->first; i < seg->first + seg->count; i++) {
+        const PrimSetup *ps = &s->setups[i];
+        uint32_t tx0 = ps->x0 > 0 ? (uint32_t)ps->x0 / TILE : 0, ty0 = ps->y0 > 0 ? (uint32_t)ps->y0 / TILE : 0;
+        uint32_t tx1 = ps->x1 > 0 ? (uint32_t)(ps->x1 - 1) / TILE + 1 : 0;
+        uint32_t ty1 = ps->y1 > 0 ? (uint32_t)(ps->y1 - 1) / TILE + 1 : 0;
+
+        tx1 = tx1 < tw ? tx1 : tw;
+        ty1 = ty1 < th ? ty1 : th;
+        for (uint32_t ty = ty0; ty < ty1; ty++) {
+            for (uint32_t tx = tx0; tx < tx1; tx++) {
+                s->bins.w[s->tile_at[ty * tw + tx]++] = i;
+            }
+        }
+    }
+    for (uint32_t k = 0; k < ntouched; k++) {
+        s->tile_count[s->touched[k]] = 0;
+    }
+    return true;
+}
+
+/* sets up the primitives, cuts them into segments and fills every buffer but the frame state */
+static bool plan(Stage *s)
+{
+    Renderer *r = s->r;
+    uint32_t ntiles = ((s->width + TILE - 1) / TILE) * ((s->height + TILE - 1) / TILE);
+    size_t at;
+
+    s->setups = malloc((r->nprims ? r->nprims : 1) * sizeof(*s->setups));
+    s->segs = malloc((r->nprims ? r->nprims : 1) * sizeof(*s->segs));
+    s->draw_pipe = calloc(r->ndraws ? r->ndraws : 1, sizeof(*s->draw_pipe));
+    s->slots = malloc(TEX_CACHE_MAX * sizeof(*s->slots));
+    s->tile_count = calloc(ntiles, sizeof(uint32_t));
+    s->tile_at = malloc(ntiles * sizeof(uint32_t));
+    s->touched = malloc(ntiles * sizeof(uint32_t));
+    if (!s->setups || !s->segs || !s->draw_pipe || !s->slots || !s->tile_count || !s->tile_at || !s->touched ||
+        !words_grow(&s->draws, (size_t)(r->ndraws ? r->ndraws : 1) * DSTRIDE, &at) ||
+        !words_grow(&s->bins, (size_t)2 * (r->ndraws ? r->ndraws : 1), &at)) {
+        return false;
+    }
+    for (uint32_t d = 0; d < r->ndraws; d++) {
+        if (!r->draws[d].pix.failed) {
+            s->draw_pipe[d] = draw_pipeline(s, d);
+        }
+        if ((s->px->test_flags & SGX_VK_TEST_ODD_DRAWS_CPU) && (d & 1)) {
+            s->draw_pipe[d] = NULL;
+        }
+    }
+    for (uint32_t i = 0; i < r->nprims; i++) {
+        const Prim *p = &r->prims[i];
+        PrimSetup *ps = &s->setups[s->nsetups];
+
+        if (r->draws[p->draw].pix.failed || !isp_setup(r, p, ps)) {
+            continue;
+        }
+        if (!s->nsegs || s->segs[s->nsegs - 1].draw != p->draw) {
+            s->segs[s->nsegs++] = (Segment){ .first = s->nsetups, .draw = p->draw, .pipe = s->draw_pipe[p->draw] };
+        }
+        s->segs[s->nsegs - 1].count++;
+        s->nsetups++;
+    }
+    for (uint32_t i = 0; i < s->nsegs; i++) {
+        if (s->segs[i].pipe && !bin_segment(s, &s->segs[i])) {
+            return false;
+        }
+    }
+    return pack_textures(s);
+}
+
+/* the frame rows, depth and isp state of rows y0 to y1 onto the device */
+static bool upload_state(Stage *s)
+{
+    Renderer *r = s->r;
+    SGXVk *vk = s->px->vk;
+    size_t first = (size_t)s->y0 * s->width, n = (size_t)(s->y1 - s->y0) * s->width;
+    uint32_t *isp = malloc(n * sizeof(uint32_t));
+    bool ok;
+
+    if (!isp) {
+        snprintf(s->err, sizeof(s->err), "out of memory");
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        isp[i] = r->stencil[first + i] | (r->mask[first + i] ? 0x100u : 0);
+    }
+    ok = sgx_vk_upload(vk, &s->px->buf[PX_FRAME], first * 4, r->fb->pixels + first, n * 4, s->err, sizeof(s->err)) &&
+         sgx_vk_upload(vk, &s->px->buf[PX_DEPTH], first * 4, r->depth + first, n * 4, s->err, sizeof(s->err)) &&
+         sgx_vk_upload(vk, &s->px->buf[PX_ISP], first * 4, isp, n * 4, s->err, sizeof(s->err));
+    free(isp);
+    return ok;
+}
+
+/* the device's frame state back into the renderer, with the error and pixel words of every draw */
+static bool download_state(Stage *s, uint32_t *bins_head)
+{
+    Renderer *r = s->r;
+    SGXVk *vk = s->px->vk;
+    size_t first = (size_t)s->y0 * s->width, n = (size_t)(s->y1 - s->y0) * s->width;
+    uint32_t *isp = malloc(n * sizeof(uint32_t));
+    bool ok;
+
+    if (!isp) {
+        snprintf(s->err, sizeof(s->err), "out of memory");
+        return false;
+    }
+    ok = sgx_vk_download(vk, &s->px->buf[PX_FRAME], first * 4, r->fb->pixels + first, n * 4, s->err,
+                         sizeof(s->err)) &&
+         sgx_vk_download(vk, &s->px->buf[PX_DEPTH], first * 4, r->depth + first, n * 4, s->err, sizeof(s->err)) &&
+         sgx_vk_download(vk, &s->px->buf[PX_ISP], first * 4, isp, n * 4, s->err, sizeof(s->err)) &&
+         sgx_vk_download(vk, &s->px->buf[PX_BINS], 0, bins_head, (size_t)2 * r->ndraws * 4, s->err,
+                         sizeof(s->err)) &&
+         sgx_vk_flush(vk, s->err, sizeof(s->err));
+    if (ok) {
+        for (size_t i = 0; i < n; i++) {
+            r->stencil[first + i] = (uint8_t)isp[i];
+            r->mask[first + i] = isp[i] >> 8 & 1;
+        }
+    }
+    free(isp);
+    return ok;
+}
+
+/* the static buffers: primitives, vertices, draws, bins and textures */
+static bool upload_static(Stage *s)
+{
+    Renderer *r = s->r;
+    SGXVk *vk = s->px->vk;
+    SGXVkBuffer *b = s->px->buf;
+    size_t frame_bytes = (size_t)s->width * s->height * 4;
+    GpuPrim *prims = malloc((s->nsetups ? s->nsetups : 1) * sizeof(GpuPrim));
+    float *verts = calloc((size_t)(r->nverts ? r->nverts : 1) * VSTRIDE, sizeof(float));
+    bool ok;
+
+    if (!prims || !verts) {
+        free(prims);
+        free(verts);
+        snprintf(s->err, sizeof(s->err), "out of memory");
+        return false;
+    }
+    for (uint32_t i = 0; i < s->nsetups; i++) {
+        pack_prim(&s->setups[i], &prims[i]);
+    }
+    for (uint32_t i = 0; i < r->nverts; i++) {
+        const Vertex *v = &r->verts[i];
+        float *o = verts + (size_t)i * VSTRIDE;
+
+        o[0] = v->x;
+        o[1] = v->y;
+        o[2] = v->z;
+        o[3] = v->w;
+        o[4] = v->pc[0];
+        o[5] = v->pc[1];
+        memcpy(o + V_VAR, v->var, sizeof(v->var));
+    }
+    ok = sgx_vk_buffer_reserve(vk, &b[PX_FRAME], frame_bytes, s->err, sizeof(s->err)) &&
+         sgx_vk_buffer_reserve(vk, &b[PX_DEPTH], frame_bytes, s->err, sizeof(s->err)) &&
+         sgx_vk_buffer_reserve(vk, &b[PX_ISP], frame_bytes, s->err, sizeof(s->err)) &&
+         sgx_vk_buffer_reserve(vk, &b[PX_PRIMS], (s->nsetups ? s->nsetups : 1) * sizeof(GpuPrim), s->err,
+                               sizeof(s->err)) &&
+         sgx_vk_buffer_reserve(vk, &b[PX_VERTS], (size_t)(r->nverts ? r->nverts : 1) * VSTRIDE * 4, s->err,
+                               sizeof(s->err)) &&
+         sgx_vk_buffer_reserve(vk, &b[PX_DRAWS], s->draws.n * 4, s->err, sizeof(s->err)) &&
+         sgx_vk_buffer_reserve(vk, &b[PX_BINS], s->bins.n * 4, s->err, sizeof(s->err)) &&
+         sgx_vk_buffer_reserve(vk, &b[PX_TEX], s->tex.n * 4, s->err, sizeof(s->err)) &&
+         sgx_vk_upload(vk, &b[PX_PRIMS], 0, prims, s->nsetups * sizeof(GpuPrim), s->err, sizeof(s->err)) &&
+         sgx_vk_upload(vk, &b[PX_VERTS], 0, verts, (size_t)r->nverts * VSTRIDE * 4, s->err, sizeof(s->err)) &&
+         sgx_vk_upload(vk, &b[PX_DRAWS], 0, s->draws.w, s->draws.n * 4, s->err, sizeof(s->err)) &&
+         sgx_vk_upload(vk, &b[PX_BINS], 0, s->bins.w, s->bins.n * 4, s->err, sizeof(s->err)) &&
+         sgx_vk_upload(vk, &b[PX_TEX], 0, s->tex.w, s->tex.n * 4, s->err, sizeof(s->err));
+    free(prims);
+    free(verts);
+    return ok;
+}
+
+static bool dispatch(Stage *s, const Segment *seg)
+{
+    SGXVkBuffer *bufs[PX_NBUFFERS];
+    RasterPush push = { .draw = seg->draw, .tiles = seg->tiles, .width = s->width, .height = s->height,
+                        .scale = s->r->scale };
+
+    if (!seg->gx) {
+        return true;
+    }
+    for (int i = 0; i < PX_NBUFFERS; i++) {
+        bufs[i] = &s->px->buf[i];
+    }
+    return sgx_vk_dispatch(s->px->vk, seg->pipe, bufs, &push, seg->gx, seg->gy, 1, s->err, sizeof(s->err));
+}
+
+/* the renderer's frame state of rows y0 to y1, kept so a failed gpu stage can start again on the cpu */
+typedef struct Saved {
+    uint32_t *pixels;
+    float *depth;
+    uint8_t *stencil, *mask;
+} Saved;
+
+static bool save_state(const Stage *s, Saved *sv)
+{
+    const Renderer *r = s->r;
+    size_t first = (size_t)s->y0 * s->width, n = (size_t)(s->y1 - s->y0) * s->width;
+
+    sv->pixels = malloc(n * 4);
+    sv->depth = malloc(n * 4);
+    sv->stencil = malloc(n);
+    sv->mask = malloc(n);
+    if (!sv->pixels || !sv->depth || !sv->stencil || !sv->mask) {
+        return false;
+    }
+    memcpy(sv->pixels, r->fb->pixels + first, n * 4);
+    memcpy(sv->depth, r->depth + first, n * 4);
+    memcpy(sv->stencil, r->stencil + first, n);
+    memcpy(sv->mask, r->mask + first, n);
+    return true;
+}
+
+static void restore_state(const Stage *s, const Saved *sv)
+{
+    Renderer *r = s->r;
+    size_t first = (size_t)s->y0 * s->width, n = (size_t)(s->y1 - s->y0) * s->width;
+
+    memcpy(r->fb->pixels + first, sv->pixels, n * 4);
+    memcpy(r->depth + first, sv->depth, n * 4);
+    memcpy(r->stencil + first, sv->stencil, n);
+    memcpy(r->mask + first, sv->mask, n);
+}
+
+static void free_saved(Saved *sv)
+{
+    free(sv->pixels);
+    free(sv->depth);
+    free(sv->stencil);
+    free(sv->mask);
+}
+
+static void free_stage(Stage *s)
+{
+    free(s->setups);
+    free(s->segs);
+    free(s->draw_pipe);
+    free(s->draws.w);
+    free(s->bins.w);
+    free(s->tex.w);
+    free(s->slots);
+    free(s->tile_count);
+    free(s->tile_at);
+    free(s->touched);
+}
+
+/* the segments in order, moving the frame state to whichever side draws next; false on a device error */
+static bool run_segments(Stage *s, uint32_t *bins_head, bool *gpu_ran)
+{
+    Renderer *r = s->r;
+    bool on_gpu = false, uploaded = false;
+    uint32_t prev_draw = UINT32_MAX;
+
+    for (uint32_t i = 0; i < s->nsegs; i++) {
+        const Segment *seg = &s->segs[i];
+        bool new_draw = seg->draw != prev_draw;
+
+        prev_draw = seg->draw;
+        if (seg->pipe) {
+            if (!uploaded) {
+                if (!upload_static(s)) {
+                    return false;
+                }
+                uploaded = true;
+            }
+            if (!on_gpu) {
+                if (!upload_state(s)) {
+                    return false;
+                }
+                on_gpu = true;
+            }
+            if (!dispatch(s, seg)) {
+                return false;
+            }
+            *gpu_ran = true;
+            r->stats->gpu_draws += new_draw;
+            continue;
+        }
+        if (on_gpu) {
+            if (!download_state(s, bins_head)) {
+                return false;
+            }
+            on_gpu = false;
+        }
+        render_cpu_setups(r, s->setups + seg->first, seg->count, s->y0, s->y1);
+        r->stats->cpu_fallback_draws += new_draw;
+    }
+    return !on_gpu || download_state(s, bins_head);
+}
+
+void sgx_vk_stage_run(Renderer *r, uint32_t y0, uint32_t y1)
+{
+    Stage s = { .r = r, .px = r->job->gpu, .y0 = y0, .y1 = y1, .width = r->fb->width, .height = r->fb->height };
+    Saved saved = { 0 };
+    uint32_t *bins_head = calloc((size_t)2 * (r->ndraws ? r->ndraws : 1), sizeof(uint32_t));
+    uint64_t start = now_us();
+    bool gpu_ran = false, rerun = false;
+
+    if (!bins_head || !plan(&s)) {
+        note_error(r, "gpu: out of memory planning the pixel stage");
+        rerun = true;
+    } else {
+        bool any_gpu = false;
+
+        for (uint32_t i = 0; i < s.nsegs; i++) {
+            any_gpu |= s.segs[i].pipe != NULL;
+        }
+        if (any_gpu && !save_state(&s, &saved)) {
+            note_error(r, "gpu: out of memory saving the frame state");
+            free_saved(&saved);
+            free_stage(&s);
+            free(bins_head);
+            render_cpu_setups(r, NULL, 0, y0, y1);
+            r->stats->gpu_us += now_us() - start;
+            return;
+        }
+        if (!run_segments(&s, bins_head, &gpu_ran)) {
+            /* the device failed: the frame state is void, so the cpu draws everything again */
+            note_error(r, "gpu: %s", s.err);
+            sgx_vk_flush(s.px->vk, NULL, 0);
+            rerun = true;
+        } else if (gpu_ran) {
+            for (uint32_t d = 0; d < r->ndraws; d++) {
+                r->stats->pixels += bins_head[2 * d + 1];
+                if (bins_head[2 * d]) {
+                    rerun = true;
+                }
+            }
+            rerun |= (s.px->test_flags & SGX_VK_TEST_RERUN) != 0;
+        }
+        if (rerun && any_gpu) {
+            restore_state(&s, &saved);
+        }
+    }
+    r->stats->gpu_us += now_us() - start;
+    if (rerun) {
+        r->stats->gpu_reruns++;
+        r->stats->pixels = 0;
+        r->stats->gpu_draws = 0;
+        r->stats->cpu_fallback_draws = 0;
+        render_cpu_setups(r, NULL, 0, y0, y1);
+    }
+    free_saved(&saved);
+    free_stage(&s);
+    free(bins_head);
+}

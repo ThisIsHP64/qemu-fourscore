@@ -321,6 +321,9 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet, int kind)
     }
     s->render_us += g_get_monotonic_time() - start;
     s->gpu_us += stats.gpu_us;
+    s->gpu_draws += stats.gpu_draws;
+    s->cpu_fallback_draws += stats.cpu_fallback_draws;
+    s->gpu_reruns += stats.gpu_reruns;
 }
 
 static void sgx_apply_records(S5L8930SGXState *s, uint32_t packet, const SGXRingLayout *layout)
@@ -554,6 +557,9 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->render_errors = 0;
     s->render_us = 0;
     s->gpu_us = 0;
+    s->gpu_draws = 0;
+    s->cpu_fallback_draws = 0;
+    s->gpu_reruns = 0;
 }
 
 static void sgx_reset_exit(Object *obj, ResetType type)
@@ -580,6 +586,9 @@ static void sgx_init(Object *obj)
     object_property_add_uint32_ptr(obj, "render-errors", &s->render_errors, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "render-us", &s->render_us, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "gpu-us", &s->gpu_us, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "gpu-draws", &s->gpu_draws, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "cpu-fallback-draws", &s->cpu_fallback_draws, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "gpu-reruns", &s->gpu_reruns, OBJ_PROP_FLAG_READ);
 }
 
 /* opens the gpu pixel stage when asked for; without a usable device the renders stay on the cpu */
@@ -654,7 +663,8 @@ static const Property sgx_properties[] = {
     DEFINE_PROP_BOOL("render", S5L8930SGXState, render, true),
     /* worker threads of the pixel stage, 0 = one per host cpu */
     DEFINE_PROP_UINT32("render-threads", S5L8930SGXState, render_threads, 0),
-    /* the vulkan pixel stage only carries the frame through the gpu so far, so the cpu stays the default */
+    /* cpu or vulkan: the gpu pixel stage, with draws whose pipeline is still compiling left to the cpu. the cpu
+     * stays the default until the gpu stage has been checked live */
     DEFINE_PROP_STRING("renderer", S5L8930SGXState, renderer),
     DEFINE_PROP_STRING("render-device", S5L8930SGXState, render_device),
     DEFINE_PROP_STRING("render-cache", S5L8930SGXState, render_cache),

@@ -62,6 +62,9 @@ void sgx_tex_cache_free(SGXTexCache *c);
  * with the reason in err */
 const SGXTexture *sgx_tex_get(SGXTexCache *c, const uint32_t words[4], char *err, size_t errlen);
 
+/* log2 of a positive finite x, bit for bit the same as the gpu pixel stage's */
+double sgx_tex_log2(double x);
+
 /* samples like the hardware's texture unit; out gets the result registers, count how many */
 bool sgx_tex_sample(const SGXTexture *t, const USSESampleRequest *req, uint32_t out[4], uint32_t *count);
 

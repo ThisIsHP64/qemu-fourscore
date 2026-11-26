@@ -142,6 +142,17 @@ if is_variable('sgx_vulkan_found') and sgx_vulkan_found
   tests += {
     'test-sgx-vk': ['../../hw/arm/s5l8930/sgx/vk/vk-context.c', '../../hw/arm/s5l8930/sgx/vk/vk-pixel.c',
                     sgx_vulkan],
+    'test-sgx-render-vk': ['../../hw/arm/s5l8930/sgx/render.c', '../../hw/arm/s5l8930/sgx/zls.c',
+                           '../../hw/arm/s5l8930/sgx/bif.c', '../../hw/arm/s5l8930/sgx/xfer.c',
+                           '../../hw/arm/s5l8930/sgx/job.c', '../../hw/arm/s5l8930/sgx/vdm.c',
+                           '../../hw/arm/s5l8930/sgx/vertex.c', '../../hw/arm/s5l8930/sgx/tsp.c',
+                           '../../hw/arm/s5l8930/sgx/isp.c', '../../hw/arm/s5l8930/sgx/tex.c',
+                           '../../hw/arm/s5l8930/sgx/pbe.c', '../../hw/arm/s5l8930/sgx/pds-exec.c',
+                           '../../hw/arm/s5l8930/sgx/usse-decode.c', '../../hw/arm/s5l8930/sgx/usse-alu.c',
+                           '../../hw/arm/s5l8930/sgx/usse-int.c', '../../hw/arm/s5l8930/sgx/usse-flow.c',
+                           '../../hw/arm/s5l8930/sgx/vk/vk-context.c', '../../hw/arm/s5l8930/sgx/vk/vk-pixel.c',
+                           '../../hw/arm/s5l8930/sgx/vk/vk-stage.c', '../../hw/arm/s5l8930/sgx/vk/usse-shader.c',
+                           sgx_glsl_h, sgx_vulkan],
     'test-sgx-usse-glsl': ['../../hw/arm/s5l8930/sgx/vk/vk-context.c', '../../hw/arm/s5l8930/sgx/vk/usse-shader.c',
                            '../../hw/arm/s5l8930/sgx/usse-decode.c', '../../hw/arm/s5l8930/sgx/usse-alu.c',
                            '../../hw/arm/s5l8930/sgx/usse-int.c', '../../hw/arm/s5l8930/sgx/usse-flow.c',
@@ -210,6 +221,8 @@ slow_tests = {
   'test-replication': 60,
   # the gpu usse interpreter's differential fuzz: about 90 s on the software vulkan device
   'test-sgx-usse-glsl': 300,
+  # every synthetic render on both pixel stages, the gpu's pipelines compiled on the software device
+  'test-sgx-render-vk': 300,
 }
 
 foreach test_name, extra: tests

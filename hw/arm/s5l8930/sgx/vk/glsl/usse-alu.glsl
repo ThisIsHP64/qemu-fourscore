@@ -611,13 +611,37 @@ double pck_unit(uint fmt)
     }
 }
 
+/*
+ * the host's nearbyint: to nearest, ties to even, a zero result keeping the sign of x. built from floor, since
+ * lavapipe's roundEven on doubles rounds some ties the wrong way once a shader is large. x - floor(x) is
+ * exact, and an integer f is even when half of it is an integer too
+ */
+double usse_round_even(double x)
+{
+    double f = floor(x), r;
+    precise double d = x - f;
+    precise double half_f = f * 0.5LF;
+
+    if (d > 0.5LF) {
+        r = f + 1.0LF;
+    } else if (d < 0.5LF) {
+        r = f;
+    } else {
+        r = half_f == floor(half_f) ? f : f + 1.0LF;
+    }
+    if (r == 0.0LF) {
+        return x < 0.0LF ? packDouble2x32(uvec2(0u, 0x80000000u)) : (x == 0.0LF ? x : 0.0LF);
+    }
+    return r;
+}
+
 double round_mode(double x, uint rnd)
 {
     switch (rnd) {
     case 1u: return floor(x);
     case 2u: return ceil(x);
     case 3u: return trunc(x);
-    default: return roundEven(x);
+    default: return usse_round_even(x);
     }
 }
 
@@ -637,7 +661,7 @@ uint pck_convert(double x, uint sfmt, uint dfmt, bool scale, uint rnd)
         if (scale || dfmt == FMT_C10) {
             y *= pck_unit(dfmt);
         }
-        y = roundEven(y);
+        y = usse_round_even(y);
     } else if (!sfloat && dfloat) {
         if (scale || sfmt == FMT_C10) {
             y /= pck_unit(sfmt);

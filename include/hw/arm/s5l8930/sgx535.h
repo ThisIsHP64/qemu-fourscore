@@ -55,6 +55,8 @@ struct S5L8930SGXState {
     char *render_cache;
     struct SGXVkPixel *gpu;
     uint64_t gpu_us;
+    /* draws the gpu pixel stage drew, left to the cpu, and stages it drew again on the cpu after an error */
+    uint32_t gpu_draws, cpu_fallback_draws, gpu_reruns;
     /* packet capture (sgx535-dump.c), off unless the dump property names a file */
     char *dump_path;
     uint32_t dump_depth;

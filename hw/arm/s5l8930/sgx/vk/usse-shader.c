@@ -434,6 +434,7 @@ char *sgx_usse_shader_source(const SGXUsseVariant *v, const char *prefix, const 
                  "#version 450\n"
                  "#extension GL_KHR_shader_subgroup_basic : require\n"
                  "#extension GL_KHR_shader_subgroup_quad : require\n"
+                 "#extension GL_KHR_shader_subgroup_arithmetic : require\n"
                  "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n"
                  "#define USSE_FILE %u\n"
                  "#define USSE_SCRATCH_N %u\n"

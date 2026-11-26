@@ -4,11 +4,20 @@
  * state entry loads the vertex constants with two dma blocks (sa0 to sa15 and sa16 to sa22), and the
  * second block holds the w row of the projection, so a renderer that drops the first block or reads a
  * control word's register field too wide ends with clip w 0 on every vertex.
+ *
+ * built a second time as test-sgx-render-vk (SGX_TEST_GPU): every render then also runs through the gpu pixel
+ * stage on the software vulkan device, from the same frame and memory, and must leave the same frame, memory
+ * and stats as the cpu one.
  */
 #include "qemu/osdep.h"
 #include "../../hw/arm/s5l8930/sgx/pbe.h"
 #include "../../hw/arm/s5l8930/sgx/render.h"
 #include "../../hw/arm/s5l8930/sgx/tex.h"
+#ifdef SGX_TEST_GPU
+#include "../../hw/arm/s5l8930/sgx/vk/vk-pixel.h"
+
+static SGXVkPixel *gpu;
+#endif
 
 #define TARGET 0xe0000000u
 #define TARGET_BYTES (60u * 0x10000u)
@@ -150,6 +159,135 @@ static bool fake_write(void *opaque, uint32_t dva, const void *buf, size_t len)
     return true;
 }
 
+/* memory a render may write, which the gpu build puts back before its second run */
+typedef struct Mutable {
+    uint8_t *p;
+    size_t len;
+} Mutable;
+
+#define MAX_MUTABLE 2
+
+#ifdef SGX_TEST_GPU
+static void assert_same(const char *what, const void *a, const void *b, size_t len)
+{
+    const uint8_t *x = a, *y = b;
+
+    for (size_t i = 0; i < len; i++) {
+        if (x[i] != y[i]) {
+            g_test_message("%s differs from byte %zu: cpu %02x gpu %02x", what, i, x[i], y[i]);
+            g_assert_not_reached();
+        }
+    }
+}
+
+/*
+ * runs fn (a cpu render or execute of job) and then the same on the gpu from the frame and memory it started
+ * with; both must agree. the gpu's draws must all reach it unless a test flag sends some to the cpu
+ */
+typedef bool (*RenderFn)(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SGXRenderStats *stats,
+                         void *ctx);
+
+static bool render_both(RenderFn fn, const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb,
+                        SGXRenderStats *stats, void *ctx, const Mutable *m, size_t nm)
+{
+    size_t npx = fb ? (size_t)fb->width * fb->height : 0;
+    uint32_t *start_px = fb ? g_memdup2(fb->pixels, npx * 4) : NULL, *cpu_px = NULL;
+    uint8_t *start_mem[MAX_MUTABLE], *cpu_mem[MAX_MUTABLE];
+    SGXRenderJob gj = *job;
+    SGXRenderStats gs;
+    bool ok_cpu, ok_gpu;
+
+    g_assert_cmpuint(nm, <=, MAX_MUTABLE);
+    for (size_t i = 0; i < nm; i++) {
+        start_mem[i] = g_memdup2(m[i].p, m[i].len);
+    }
+    gj.gpu = NULL;
+    ok_cpu = fn(&gj, mem, fb, stats, ctx);
+    if (fb) {
+        cpu_px = g_memdup2(fb->pixels, npx * 4);
+        memcpy(fb->pixels, start_px, npx * 4);
+    }
+    for (size_t i = 0; i < nm; i++) {
+        cpu_mem[i] = g_memdup2(m[i].p, m[i].len);
+        memcpy(m[i].p, start_mem[i], m[i].len);
+    }
+    gj.gpu = gpu;
+    ok_gpu = fn(&gj, mem, fb, &gs, ctx);
+    g_assert_cmpint(ok_gpu, ==, ok_cpu);
+    g_assert_cmpuint(gs.errors, ==, stats->errors);
+    g_assert_cmpuint(gs.skipped_draws, ==, stats->skipped_draws);
+    g_assert_cmpuint(gs.draws, ==, stats->draws);
+    g_assert_cmpuint(gs.pixels, ==, stats->pixels);
+    if (!gpu->test_flags) {
+        g_assert_cmpuint(gs.cpu_fallback_draws, ==, 0);
+        g_assert_cmpuint(gs.gpu_reruns, ==, 0);
+    }
+    if (fb) {
+        assert_same("frame", cpu_px, fb->pixels, npx * 4);
+        g_free(cpu_px);
+    }
+    for (size_t i = 0; i < nm; i++) {
+        assert_same("memory", cpu_mem[i], m[i].p, m[i].len);
+        g_free(cpu_mem[i]);
+        g_free(start_mem[i]);
+    }
+    g_free(start_px);
+    stats->gpu_draws = gs.gpu_draws;
+    stats->cpu_fallback_draws = gs.cpu_fallback_draws;
+    stats->gpu_reruns = gs.gpu_reruns;
+    return ok_gpu;
+}
+#endif
+
+static bool run_fn(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SGXRenderStats *stats, void *ctx)
+{
+    (void)ctx;
+    return sgx_render_run(job, mem, fb, stats);
+}
+
+/* sgx_render_run, on both pixel stages in the gpu build; m is the memory the render may write */
+static bool render(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SGXRenderStats *stats,
+                   const Mutable *m, size_t nm)
+{
+#ifdef SGX_TEST_GPU
+    if (gpu) {
+        return render_both(run_fn, job, mem, fb, stats, NULL, m, nm);
+    }
+#endif
+    (void)m;
+    (void)nm;
+    return run_fn(job, mem, fb, stats, NULL);
+}
+
+typedef struct ExecuteCtx {
+    bool *ended;
+    const char **why;
+} ExecuteCtx;
+
+static bool execute_fn(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SGXRenderStats *stats, void *ctx)
+{
+    ExecuteCtx *c = ctx;
+
+    (void)fb;
+    return sgx_job_execute(job, mem, stats, c->ended, c->why);
+}
+
+/* sgx_job_execute, on both pixel stages in the gpu build */
+static bool execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats *stats, bool *ended,
+                    const char **why, const Mutable *m, size_t nm)
+{
+    ExecuteCtx c = { .ended = ended, .why = why };
+
+#ifdef SGX_TEST_GPU
+    if (gpu) {
+        return render_both(execute_fn, job, mem, NULL, stats, &c, m, nm);
+    }
+#endif
+    (void)m;
+    (void)nm;
+    return execute_fn(job, mem, NULL, stats, &c);
+}
+
 static void test_black_quad_with_split_constants(void)
 {
     Fake fake = { .surface = g_malloc(TARGET_BYTES) };
@@ -162,7 +300,7 @@ static void test_black_quad_with_split_constants(void)
     memset(fake.surface, 0x55, TARGET_BYTES);
     fb.pixels = g_new(uint32_t, WIDTH * HEIGHT);
     g_assert_true(sgx_pbe_load(&mem, TARGET, WIDTH, HEIGHT, 0, HEIGHT, fb.pixels));
-    g_assert_true(sgx_render_run(&job, &mem, &fb, &stats));
+    g_assert_true(render(&job, &mem, &fb, &stats, (const Mutable[]){ { fake.surface, TARGET_BYTES } }, 1));
     g_assert_cmpuint(stats.errors, ==, 0);
     g_assert_cmpuint(stats.skipped_draws, ==, 0);
     g_assert_cmpuint(stats.draws, ==, 1);
@@ -430,7 +568,11 @@ static uint32_t *syn_run(Synth *s, SGXRenderStats *stats)
     for (uint32_t i = 0; i < WIDTH * HEIGHT; i++) {
         fb.pixels[i] = SYN_CLEAR;
     }
-    g_assert_true(sgx_render_run(&job, &mem, &fb, stats));
+    {
+        Mutable m[2] = { { s->surface, TARGET_BYTES }, { s->zls, SYN_ZLS_BYTES } };
+
+        g_assert_true(render(&job, &mem, &fb, stats, m, s->zls ? 2 : 1));
+    }
     if (stats->errors || stats->skipped_draws) {
         g_test_message("render error: %s", stats->last_error);
     }
@@ -804,7 +946,7 @@ static void test_synth_msaa_scale(void)
     for (size_t i = 0; i < (size_t)fb.width * fb.height; i++) {
         fb.pixels[i] = SYN_CLEAR;
     }
-    g_assert_true(sgx_render_run(&job, &mem, &fb, &stats));
+    g_assert_true(render(&job, &mem, &fb, &stats, (const Mutable[]){ { s->surface, TARGET_BYTES } }, 1));
     g_assert_cmpuint(stats.errors, ==, 0);
     g_assert_cmphex(fb.pixels[(size_t)200 * fb.width + 200], ==, RED);
     g_assert_cmphex(fb.pixels[(size_t)599 * fb.width + 599], ==, RED);
@@ -835,7 +977,7 @@ static void test_synth_execute_downscale(void)
     syn_rect(s, 101, 100, 300, 300, 0.5f, 0xff0000feu);
     syn_vdm(s, 0xc0000000u);
     g_assert_cmpuint(sgx_job_downscale(&job), ==, 2);
-    g_assert_true(sgx_job_execute(&job, &mem, &stats, &ended, &why));
+    g_assert_true(execute(&job, &mem, &stats, &ended, &why, (const Mutable[]){ { s->surface, TARGET_BYTES } }, 1));
     g_assert_true(ended);
     g_assert_null(why);
     g_assert_cmpuint(stats.errors, ==, 0);
@@ -927,9 +1069,101 @@ static void test_synth_zls_reload(void)
     g_free(zls);
 }
 
+#ifdef SGX_TEST_GPU
+/* five draws that hand depth, stencil and colour on to each other: a stencil mask, depth tests both ways */
+static uint32_t *syn_layered(uint32_t flags, SGXRenderStats *stats)
+{
+    Synth *s = syn_new();
+    uint32_t *f;
+
+    syn_state(s, Z_LESS << 22, 0xf0, 0, 0);
+    syn_rect(s, 0, 0, 640, 480, 0.5f, GREEN);
+    syn_state(s, Z_ALWAYS << 22 | ISPA_STENCIL | ISPA_NO_DEPTH_WRITE | 7, 0xf0, 7u << 25 | 2u << 16 | 0xff00 | 0xff, 0);
+    syn_rect(s, 100, 100, 300, 300, 0.25f, RED);
+    syn_state(s, Z_LESS << 22 | ISPA_STENCIL | 7, 0xf0, 2u << 25 | 0xff00, 0);
+    syn_rect(s, 0, 0, 640, 960, 0.4f, BLUE);
+    syn_state(s, Z_GREATER << 22, 0xf0, 0, 0);
+    syn_rect(s, 50, 50, 600, 900, 0.45f, RED);
+    syn_state(s, Z_LEQUAL << 22, 0x80, 0, 0);
+    syn_rect(s, 200, 0, 400, 960, 0.5f, 0xff123456u);
+    gpu->test_flags = flags;
+    f = syn_run(s, stats);
+    gpu->test_flags = 0;
+    syn_free(s);
+    return f;
+}
+
+/* the stage drawn again on the cpu after a gpu failure starts from the frame state the render began with */
+static void test_gpu_rerun(void)
+{
+    SGXRenderStats stats;
+    uint32_t *f;
+
+    if (!gpu) {
+        g_test_skip("no software vulkan device");
+        return;
+    }
+    f = syn_layered(SGX_VK_TEST_RERUN, &stats);
+    g_assert_cmpuint(stats.gpu_reruns, ==, 1);
+    /* the blue draw passed the stencil there, and the red one's greater test beat its depth */
+    g_assert_cmphex(AT(f, 200, 200), ==, RED);
+    g_free(f);
+}
+
+/* draws alternating between the gpu and the cpu move the frame, depth, stencil and visible bits each time */
+static void test_gpu_mixed(void)
+{
+    SGXRenderStats stats;
+    uint32_t *f;
+
+    if (!gpu) {
+        g_test_skip("no software vulkan device");
+        return;
+    }
+    f = syn_layered(SGX_VK_TEST_ODD_DRAWS_CPU, &stats);
+    g_assert_cmpuint(stats.gpu_draws, >, 0);
+    g_assert_cmpuint(stats.cpu_fallback_draws, >, 0);
+    g_assert_cmpuint(stats.gpu_reruns, ==, 0);
+    g_free(f);
+}
+
+/* every draw of the scene on the gpu, which must agree with the cpu */
+static void test_gpu_layered(void)
+{
+    SGXRenderStats stats;
+    uint32_t *f;
+
+    if (!gpu) {
+        g_test_skip("no software vulkan device");
+        return;
+    }
+    f = syn_layered(0, &stats);
+    g_assert_cmpuint(stats.gpu_draws, ==, stats.draws);
+    g_free(f);
+}
+#endif
+
 int main(int argc, char **argv)
 {
+    int status;
+
     g_test_init(&argc, &argv, NULL);
+#ifdef SGX_TEST_GPU
+    {
+        char err[256];
+
+        /* the software device: the results must not depend on a gpu being present */
+        gpu = sgx_vk_pixel_new("cpu", NULL, err, sizeof(err));
+        if (gpu) {
+            sgx_vk_pixel_set_wait(gpu, true);
+        } else {
+            g_printerr("# no gpu pixel stage, cpu only: %s\n", err);
+        }
+    }
+    g_test_add_func("/sgx/render/gpu/layered", test_gpu_layered);
+    g_test_add_func("/sgx/render/gpu/rerun", test_gpu_rerun);
+    g_test_add_func("/sgx/render/gpu/mixed", test_gpu_mixed);
+#endif
     g_test_add_func("/sgx/render/black-quad-split-constants", test_black_quad_with_split_constants);
     g_test_add_func("/sgx/render/twiddle-index", test_twiddle_index);
     g_test_add_func("/sgx/render/synth/depth-compare", test_synth_depth_compare);
@@ -948,5 +1182,9 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/synth/msaa-scale", test_synth_msaa_scale);
     g_test_add_func("/sgx/render/synth/execute-downscale", test_synth_execute_downscale);
     g_test_add_func("/sgx/render/synth/zls-reload", test_synth_zls_reload);
-    return g_test_run();
+    status = g_test_run();
+#ifdef SGX_TEST_GPU
+    sgx_vk_pixel_free(gpu);
+#endif
+    return status;
 }

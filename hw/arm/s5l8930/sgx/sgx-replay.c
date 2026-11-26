@@ -3,8 +3,14 @@
  *
  *   sgx-replay [--time] [--gpu[=DEVICE]] JOB OUT.ppm
  *       renders one job, writes the target as a ppm (OUT "-" is stdout) and a summary line to stderr
- *   sgx-replay --compare [--time] [--gpu=DEVICE] JOB...
- *       renders every job on the cpu and on the gpu from the same pages and counts the pixels that differ
+ *   sgx-replay --compare [--time] [--gpu=DEVICE] [--cache=PATH] [--no-wait] JOB...
+ *       renders every job on the cpu and on the gpu from the same pages and counts the pixels of the target
+ *       and the bytes of memory (depth and stencil stores included) that differ
+ *
+ * the gpu waits for each pipeline's compile, so every draw it can take runs on it; --no-wait leaves draws
+ * whose pipeline is still compiling to the cpu as a live render does. --cache keeps the pipeline cache in
+ * PATH and compiled spir-v in PATH-spv. --warm renders each job on the gpu once before the measured run, so
+ * --time shows the steady state of a live session (pipelines created, buffers grown)
  *
  * job files come from fourscore-tools sgx-export. --gpu needs a build with CONFIG_SGX_VULKAN; DEVICE is
  * "auto" (default), "cpu" (lavapipe) or part of a device name
@@ -41,6 +47,7 @@ typedef struct Run {
     bool ended, stored;
     const char *why;
     uint32_t *back;  /* the target read back through the bif, width * height */
+    uint8_t *mem;    /* every page after the render (compare runs only) */
 } Run;
 
 static const uint8_t *find_page(const Pages *p, uint32_t dva)
@@ -208,6 +215,14 @@ static bool run_job(Job *j, SGXVkPixel *gpu, Run *run)
     if (!run->back) {
         return false;
     }
+    if (j->pages.pristine) {
+        run->mem = malloc((size_t)j->pages.count * PAGE);
+        if (!run->mem) {
+            free(run->back);
+            return false;
+        }
+        memcpy(run->mem, j->pages.data, (size_t)j->pages.count * PAGE);
+    }
     /* the target as a later gpu access reads it back, through the bif like the store */
     if (!sgx_pbe_surface_load(sgx_bif_mem_init(&bif_mem, &j->mem, j->job.bif), j->job.pbe, width, height, 0,
                               height, run->back, &why)) {
@@ -277,15 +292,16 @@ static uint32_t pixel_delta(uint32_t a, uint32_t b)
 
 static int usage(const char *argv0)
 {
-    fprintf(stderr, "usage: %s [--time] [--gpu[=DEVICE]] JOB OUT.ppm\n"
-                    "       %s --compare [--time] [--gpu=DEVICE] JOB...\n", argv0, argv0);
+    fprintf(stderr, "usage: %s [--time] [--gpu[=DEVICE]] [--cache=PATH] [--no-wait] JOB OUT.ppm\n"
+                    "       %s --compare [--time] [--warm] [--gpu=DEVICE] [--cache=PATH] [--no-wait] JOB...\n",
+            argv0, argv0);
     return 2;
 }
 
 int main(int argc, char **argv)
 {
-    bool timing = false, compare = false, want_gpu = false;
-    const char *device = NULL;
+    bool timing = false, compare = false, want_gpu = false, wait = true, warm = false;
+    const char *device = NULL, *cache = NULL;
     SGXVkPixel *gpu = NULL;
     int first = 1, status = 0;
 
@@ -299,6 +315,12 @@ int main(int argc, char **argv)
         } else if (strncmp(argv[first], "--gpu=", 6) == 0) {
             want_gpu = true;
             device = argv[first] + 6;
+        } else if (strncmp(argv[first], "--cache=", 8) == 0) {
+            cache = argv[first] + 8;
+        } else if (strcmp(argv[first], "--no-wait") == 0) {
+            wait = false;
+        } else if (strcmp(argv[first], "--warm") == 0) {
+            warm = true;
         } else {
             return usage(argv[0]);
         }
@@ -310,11 +332,12 @@ int main(int argc, char **argv)
 #ifdef CONFIG_SGX_VULKAN
         char err[256];
 
-        gpu = sgx_vk_pixel_new(device, NULL, err, sizeof(err));
+        gpu = sgx_vk_pixel_new(device, cache, err, sizeof(err));
         if (!gpu) {
             fprintf(stderr, "gpu: %s\n", err);
             return 1;
         }
+        sgx_vk_pixel_set_wait(gpu, wait);
         fprintf(stderr, "gpu: %s\n", sgx_vk_pixel_device(gpu));
 #else
         fprintf(stderr, "%s: built without CONFIG_SGX_VULKAN (make VULKAN=1), no gpu %s\n", argv[0],
@@ -353,15 +376,23 @@ int main(int argc, char **argv)
                 free_job(&j);
                 continue;
             }
+            if (warm && run_job(&j, gpu, &b)) {
+                free(b.back);
+                free(b.mem);
+            }
             if (!run_job(&j, gpu, &b)) {
                 failed++;
                 free(a.back);
+                free(a.mem);
                 free_job(&j);
                 continue;
             }
-            size_t n = (size_t)sgx_job_width(&j.job) * sgx_job_height(&j.job), bad = 0;
+            size_t n = (size_t)sgx_job_width(&j.job) * sgx_job_height(&j.job), bad = 0, bytes = 0;
             uint32_t worst = 0;
 
+            for (size_t k = 0; k < (size_t)j.pages.count * PAGE; k++) {
+                bytes += a.mem[k] != b.mem[k];
+            }
             for (size_t k = 0; k < n; k++) {
                 if (a.back[k] != b.back[k]) {
                     uint32_t d = pixel_delta(a.back[k], b.back[k]);
@@ -371,11 +402,11 @@ int main(int argc, char **argv)
                 }
             }
             jobs++;
-            if (bad || b.stats.errors != a.stats.errors) {
+            if (bad || bytes || b.stats.errors != a.stats.errors) {
                 differ++;
-                fprintf(stderr, "%s: %zu pixels differ (max delta %u), errors cpu %u gpu %u%s%s\n", argv[i], bad,
-                        worst, a.stats.errors, b.stats.errors, b.stats.errors ? "; gpu last: " : "",
-                        b.stats.last_error);
+                fprintf(stderr, "%s: %zu pixels differ (max delta %u), %zu memory bytes, errors cpu %u gpu %u%s%s\n",
+                        argv[i], bad, worst, bytes, a.stats.errors, b.stats.errors,
+                        b.stats.errors ? "; gpu last: " : "", b.stats.last_error);
             }
             if (timing) {
                 fprintf(stderr, "%s: cpu pixel %llu us, gpu pixel %llu us (gpu %llu), front %llu us\n", argv[i],
@@ -389,11 +420,18 @@ int main(int argc, char **argv)
             gpu_total.pixel_us += b.stats.pixel_us;
             gpu_total.gpu_us += b.stats.gpu_us;
             gpu_total.io_us += b.stats.io_us;
+            gpu_total.gpu_draws += b.stats.gpu_draws;
+            gpu_total.cpu_fallback_draws += b.stats.cpu_fallback_draws;
+            gpu_total.gpu_reruns += b.stats.gpu_reruns;
             free(a.back);
             free(b.back);
+            free(a.mem);
+            free(b.mem);
             free_job(&j);
         }
-        fprintf(stderr, "compare: %u jobs, %u differ, %u could not be rendered\n", jobs, differ, failed);
+        fprintf(stderr, "compare: %u jobs, %u differ, %u could not be rendered; gpu drew %u draws, %u fell back to "
+                "the cpu, %u stages drawn again on the cpu\n", jobs, differ, failed, gpu_total.gpu_draws,
+                gpu_total.cpu_fallback_draws, gpu_total.gpu_reruns);
         if (timing) {
             print_time("cpu", &cpu_total);
             print_time("gpu", &gpu_total);

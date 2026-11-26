@@ -111,56 +111,96 @@ static void fail_draw(Renderer *r, DrawState *ds)
     }
 }
 
-void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pixels)
+bool isp_setup(const Renderer *r, const Prim *prim, PrimSetup *ps)
 {
-    DrawState *ds = &r->draws[prim->draw];
-    Prim p = *prim;
-    const Vertex *v0 = &r->verts[p.v[0]], *v1 = &r->verts[p.v[1]], *v2 = &r->verts[p.v[2]];
+    const DrawState *ds = &r->draws[prim->draw];
+    const Vertex *v0 = &r->verts[prim->v[0]], *v1 = &r->verts[prim->v[1]], *v2 = &r->verts[prim->v[2]];
     double area = ((double)v1->x - v0->x) * ((double)v2->y - v0->y) -
                   ((double)v2->x - v0->x) * ((double)v1->y - v0->y);
-    uint32_t width = r->fb->width;
-    int x0, x1, y0, y1, group = 0;
-    uint32_t facing = area < 0.0;  /* g16 b0: counter clockwise in memory, the driver's sa5 says which is front */
+    int x0, x1, y0, y1;
 
     if (area == 0.0) {
-        return;
+        return false;
     }
+    ps->v[0] = prim->v[0];
+    ps->v[1] = prim->v[1];
+    ps->v[2] = prim->v[2];
+    ps->provoking = prim->provoking;
+    ps->draw = prim->draw;
+    ps->always_front = prim->always_front;
+    ps->point = prim->point;
+    ps->facing = area < 0.0;  /* g16 b0: counter clockwise in memory, the driver's sa5 says which is front */
+    ps->group = 0;
     /* a positive area is clockwise as the target sits in memory (y down) */
-    if (!p.always_front) {
+    if (!prim->always_front) {
         if ((ds->cull == 1 && area > 0.0) || (ds->cull == 2 && area < 0.0)) {
-            return;
+            return false;
         }
         /* the first group holds the faces wound counter clockwise in memory */
-        group = ds->two_sided && area > 0.0 ? 1 : 0;
+        ps->group = ds->two_sided && area > 0.0 ? 1 : 0;
     }
     if (area < 0.0) {
-        uint32_t t = p.v[1];
-
-        p.v[1] = p.v[2];
-        p.v[2] = t;
-        v1 = &r->verts[p.v[1]];
-        v2 = &r->verts[p.v[2]];
+        ps->v[1] = prim->v[2];
+        ps->v[2] = prim->v[1];
+        v1 = &r->verts[ps->v[1]];
+        v2 = &r->verts[ps->v[2]];
         area = -area;
     }
     x0 = (int)floorf(fminf(v0->x, fminf(v1->x, v2->x)));
     x1 = (int)ceilf(fmaxf(v0->x, fmaxf(v1->x, v2->x)));
     y0 = (int)floorf(fminf(v0->y, fminf(v1->y, v2->y)));
     y1 = (int)ceilf(fmaxf(v0->y, fmaxf(v1->y, v2->y)));
-    x0 = x0 > ds->clip[0] ? x0 : ds->clip[0];
-    y0 = y0 > ds->clip[1] ? y0 : ds->clip[1];
-    x1 = x1 < ds->clip[2] ? x1 : ds->clip[2];
-    y1 = y1 < ds->clip[3] ? y1 : ds->clip[3];
-    y0 = y0 > row0 ? y0 : row0;
-    y1 = y1 < row1 ? y1 : row1;
-    if (y0 >= y1 || x0 >= x1) {
-        return;
+    ps->x0 = x0 > ds->clip[0] ? x0 : ds->clip[0];
+    ps->y0 = y0 > ds->clip[1] ? y0 : ds->clip[1];
+    ps->x1 = x1 < ds->clip[2] ? x1 : ds->clip[2];
+    ps->y1 = y1 < ds->clip[3] ? y1 : ds->clip[3];
+    if (ps->y0 >= ps->y1 || ps->x0 >= ps->x1) {
+        return false;
     }
 
     /* edge function e_i(x, y) >= 0 inside; top-left edges include their boundary */
     const Vertex *vs[3] = { v0, v1, v2 };
-    double ea[3], eb[3], ec[3];
-    bool top_left[3];
-    uint32_t ispa = ds->isp[group][0], ispb = ds->isp[group][1], ispc = ds->isp[group][2];
+
+    ps->area = area;
+    for (int i = 0; i < 3; i++) {
+        const Vertex *a = vs[(i + 1) % 3], *b = vs[(i + 2) % 3];
+
+        ps->ea[i] = (double)a->y - b->y;
+        ps->eb[i] = (double)b->x - a->x;
+        ps->ec[i] = (double)a->x * b->y - (double)a->y * b->x;
+        ps->top_left[i] = ps->ea[i] > 0.0 || (ps->ea[i] == 0.0 && ps->eb[i] > 0.0);
+    }
+    ps->bias = 0.0;
+    if (!prim->always_front) {
+        /* polygon offset applies to filled triangles only, not to expanded lines and points */
+        const double zs[3] = { v0->z, v1->z, v2->z };
+
+        ps->bias = depth_bias(ds->isp[ps->group][1], ps->ea, ps->eb, zs, area);
+    }
+    return true;
+}
+
+void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pixels)
+{
+    PrimSetup ps;
+
+    if (isp_setup(r, prim, &ps)) {
+        isp_raster_setup(r, &ps, row0, row1, pixels);
+    }
+}
+
+void isp_raster_setup(Renderer *r, const PrimSetup *ps, int row0, int row1, uint32_t *pixels)
+{
+    DrawState *ds = &r->draws[ps->draw];
+    const Prim p = { .v = { ps->v[0], ps->v[1], ps->v[2] }, .provoking = ps->provoking, .draw = ps->draw,
+                     .always_front = ps->always_front, .point = ps->point };
+    const Vertex *v0 = &r->verts[p.v[0]], *v1 = &r->verts[p.v[1]], *v2 = &r->verts[p.v[2]];
+    const double *ea = ps->ea, *eb = ps->eb, *ec = ps->ec;
+    const bool *top_left = ps->top_left;
+    double area = ps->area, bias = ps->bias;
+    uint32_t width = r->fb->width, facing = ps->facing;
+    int x0 = ps->x0, x1 = ps->x1, y0 = ps->y0 > row0 ? ps->y0 : row0, y1 = ps->y1 < row1 ? ps->y1 : row1;
+    uint32_t ispa = ds->isp[ps->group][0], ispb = ds->isp[ps->group][1], ispc = ds->isp[ps->group][2];
     bool stencil_on = ispa >> 8 & 1, depth_write = !(ispa >> 20 & 1);
     uint32_t depth_func = ispa >> 22 & 7, ref = ispa & 0xff;
     uint32_t s_wmask = ispc & 0xff, s_cmask = ispc >> 8 & 0xff, s_func = ispc >> 25 & 7;
@@ -168,21 +208,9 @@ void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pix
     bool colour = ds->pass != PASS_DEPTH_ONLY && !(ispa >> 21 & 1);
     uint32_t wmask = colour_mask(ispa, ispb);
     bool shade = ds->pass != PASS_VIEWPORT && (colour || can_kill);
-    double bias = 0.0;
 
-    for (int i = 0; i < 3; i++) {
-        const Vertex *a = vs[(i + 1) % 3], *b = vs[(i + 2) % 3];
-
-        ea[i] = (double)a->y - b->y;
-        eb[i] = (double)b->x - a->x;
-        ec[i] = (double)a->x * b->y - (double)a->y * b->x;
-        top_left[i] = ea[i] > 0.0 || (ea[i] == 0.0 && eb[i] > 0.0);
-    }
-    if (!p.always_front) {
-        /* polygon offset applies to filled triangles only, not to expanded lines and points */
-        const double zs[3] = { v0->z, v1->z, v2->z };
-
-        bias = depth_bias(ispb, ea, eb, zs, area);
+    if (y0 >= y1) {
+        return;
     }
     for (int qy = y0 & ~1; qy < y1; qy += 2) {
         for (int qx = x0 & ~1; qx < x1; qx += 2) {
