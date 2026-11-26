@@ -551,6 +551,35 @@ static void test_pmgr_timer_stop_with_ack(void)
     qtest_quit(qts);
 }
 
+/*
+ * the kernel keeps the timer enabled: it acknowledges with enable and ack, writes enable again, and starts
+ * each deadline by writing the count alone. an expired timer must not count its last value down again, or
+ * a short deadline turns into an interrupt every few ticks
+ */
+static void test_pmgr_timer_kernel_rearm(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    pmgr_write(qts, PMGR_TMR_CTRL(0), TMR_ENABLE);
+    pmgr_write(qts, PMGR_TMR_COUNT(0), 10);
+    qtest_clock_step(qts, US_TO_NS(1));
+    g_assert_true(vic_line_raw(qts, TIMER0_IRQ));
+    pmgr_write(qts, PMGR_TMR_CTRL(0), TMR_ENABLE | TMR_ACK);
+    pmgr_write(qts, PMGR_TMR_CTRL(0), TMR_ENABLE);
+    g_assert_false(vic_line_raw(qts, TIMER0_IRQ));
+    qtest_clock_step(qts, US_TO_NS(1000));
+    g_assert_false(vic_line_raw(qts, TIMER0_IRQ));
+    g_assert_cmpuint(pmgr_read(qts, PMGR_TMR_COUNT(0)), ==, 0);
+
+    /* the next deadline: the count alone starts it, since the timer stayed enabled */
+    pmgr_write(qts, PMGR_TMR_COUNT(0), 2400);
+    qtest_clock_step(qts, US_TO_NS(99));
+    g_assert_false(vic_line_raw(qts, TIMER0_IRQ));
+    qtest_clock_step(qts, US_TO_NS(2));
+    g_assert_true(vic_line_raw(qts, TIMER0_IRQ));
+    qtest_quit(qts);
+}
+
 static void test_pmgr_timer1(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -3836,6 +3865,7 @@ int main(int argc, char **argv)
                    test_pmgr_timer_disable);
     qtest_add_func("/fourscore-n90/pmgr/timer-stop-with-ack",
                    test_pmgr_timer_stop_with_ack);
+    qtest_add_func("/fourscore-n90/pmgr/timer-kernel-rearm", test_pmgr_timer_kernel_rearm);
     qtest_add_func("/fourscore-n90/pmgr/timer1", test_pmgr_timer1);
     qtest_add_func("/fourscore-n90/pmgr/perf-state", test_pmgr_perf_state);
 

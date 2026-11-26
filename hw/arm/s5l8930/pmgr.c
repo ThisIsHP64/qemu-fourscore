@@ -61,20 +61,47 @@ static void pmgr_tmr_update_irq(S5L8930PMGRState *s, int n)
     qemu_set_irq(s->tmr_irq[n], s->tmr_pending[n]);
 }
 
-static void pmgr_tmr_arm(S5L8930PMGRState *s, int n)
+static void pmgr_tmr_start(S5L8930PMGRState *s, int n)
 {
-    if (!(s->regs[PMGR_TMR_CTRL(n) / 4] & PMGR_TMR_ENABLE)) {
-        timer_del(s->tmr[n]);
-        return;
-    }
     s->tmr_deadline_ns[n] = pmgr_now_ns() +
         muldiv64(s->regs[PMGR_TMR_COUNT(n) / 4], NANOSECONDS_PER_SECOND,
                  S5L8930_TIMEBASE_HZ);
     timer_mod(s->tmr[n], s->tmr_deadline_ns[n]);
 }
 
+/*
+ * a count is loaded when it is nonzero and not counting yet. an enabled timer starts a count as it is
+ * written, enabling starts a loaded one, and expiry or a disable leave the count at zero: rewriting enable
+ * (the kernel acknowledges with 3, then writes 1) never restarts a timer that already fired, which would
+ * otherwise interrupt again every few ticks for as long as the last count was short
+ */
+static void pmgr_tmr_write(S5L8930PMGRState *s, int n, bool is_ctrl, uint32_t v)
+{
+    bool running = timer_pending(s->tmr[n]);
+
+    if (!is_ctrl) {
+        s->regs[PMGR_TMR_COUNT(n) / 4] = v;
+        if (s->regs[PMGR_TMR_CTRL(n) / 4] & PMGR_TMR_ENABLE) {
+            pmgr_tmr_start(s, n);
+        }
+        return;
+    }
+    s->regs[PMGR_TMR_CTRL(n) / 4] = v;
+    if (v & PMGR_TMR_ACK) {
+        s->tmr_pending[n] = false;
+        pmgr_tmr_update_irq(s, n);
+    }
+    if (!(v & PMGR_TMR_ENABLE)) {
+        timer_del(s->tmr[n]);
+        s->regs[PMGR_TMR_COUNT(n) / 4] = 0;
+    } else if (!running && s->regs[PMGR_TMR_COUNT(n) / 4]) {
+        pmgr_tmr_start(s, n);
+    }
+}
+
 static void pmgr_tmr_fire(S5L8930PMGRState *s, int n)
 {
+    s->regs[PMGR_TMR_COUNT(n) / 4] = 0;
     s->tmr_pending[n] = true;
     pmgr_tmr_update_irq(s, n);
 }
@@ -149,12 +176,7 @@ static void pmgr_write(void *opaque, hwaddr offset, uint64_t value,
     int n = pmgr_tmr_index(offset, &is_ctrl);
 
     if (n >= 0) {
-        s->regs[offset / 4] = v;
-        if (is_ctrl && (v & PMGR_TMR_ACK)) {
-            s->tmr_pending[n] = false;
-            pmgr_tmr_update_irq(s, n);
-        }
-        pmgr_tmr_arm(s, n);
+        pmgr_tmr_write(s, n, is_ctrl, v);
         return;
     }
     if (offset >= PMGR_GATE_BASE && offset < PMGR_GATE_END) {
