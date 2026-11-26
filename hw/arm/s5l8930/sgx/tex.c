@@ -342,6 +342,25 @@ static bool read_bytes(const SGXMem *mem, uint32_t addr, void *buf, size_t len)
     return sgx_mem_read(mem, addr, buf, len);
 }
 
+/*
+ * a linear texture with a stride wider than its rows reads each row on its own: the padding need not be mapped.
+ * a tiled swap buffer sampled through the bif has a 1024 texel stride over a 640 texel image, and only the
+ * pages under the image are mapped in each band
+ */
+static bool read_rows(const SGXMem *mem, uint32_t addr, uint8_t *buf, size_t stride, size_t row, uint32_t h)
+{
+    if (row == stride) {
+        return read_bytes(mem, addr, buf, stride * h);
+    }
+    memset(buf, 0, stride * (h - 1) + row);
+    for (uint32_t y = 0; y < h; y++) {
+        if (!read_bytes(mem, addr + (uint32_t)(y * stride), buf + y * stride, row)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* decodes one face's level of size w x h from addr into out */
 static bool decode_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, uint32_t w, uint32_t h,
                          uint32_t *out, char *err, size_t errlen)
@@ -365,7 +384,8 @@ static bool decode_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, 
         }
     }
     raw = malloc(bytes);
-    if (!raw || !read_bytes(mem, addr, raw, bytes)) {
+    if (!raw || !(t->layout == TEXLAYOUT_LINEAR ? read_rows(mem, addr, raw, (size_t)t->pitch * bpp, (size_t)w * bpp, h)
+                                                : read_bytes(mem, addr, raw, bytes))) {
         snprintf(err, errlen, "texture at %#x (%zu bytes) unmapped", addr, bytes);
         free(raw);
         return false;

@@ -108,13 +108,14 @@ bool prim_add(Renderer *r, uint32_t a, uint32_t b, uint32_t c, uint32_t provokin
 }
 
 /* one vertex through the vertex pds program and its usse tasks */
-static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t index, Vertex *out)
+static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t data_words, uint32_t index,
+                       Vertex *out)
 {
     PDSResult res;
     USSEState st;
     uint32_t tasks[PDS_MAX_EVENTS][2], ntasks = 0;
 
-    if (!pds_run(r->mem, vpds, VDM_DATA_WORDS, index, 0, &res)) {
+    if (!pds_run(r->mem, vpds, data_words, index, 0, &res)) {
         note_error(r, "vertex program %#x did not run", vpds);
         return false;
     }
@@ -396,7 +397,7 @@ bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6])
             Vertex v;
             uint32_t slot;
 
-            if (!run_vertex(r, ds, vpds, idx, &v) || (slot = vertex_add(r, &v)) == UINT32_MAX) {
+            if (!run_vertex(r, ds, vpds, vdm_vertex_data_words(w[5]), idx, &v) || (slot = vertex_add(r, &v)) == UINT32_MAX) {
                 free(indices);
                 free(slots);
                 return false;

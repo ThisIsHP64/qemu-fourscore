@@ -11,7 +11,7 @@
 
 uint32_t usse_task_address(const SGXRenderJob *job, uint32_t w0)
 {
-    return job->code_base[w0 & 0xf] + (w0 >> 4 & 0x1fff);
+    return job->code_base[w0 & 0xf] + sgx_doutu_offset(w0);
 }
 
 /* phase_va 0 for a task without a second phase */
@@ -54,7 +54,7 @@ const USSEProgram *load_program(Renderer *r, uint32_t w0, uint32_t w1)
     uint32_t phase_va = 0;
 
     if (w1 & 1) {
-        phase_va = r->job->code_base[w0 & 0xf] + ((w1 >> 1 & 0xfff) << 4);
+        phase_va = r->job->code_base[w0 & 0xf] + sgx_doutu_phase_offset(w0, w1);
     }
     return load_phases(r, w0, phase_va);
 }
@@ -169,14 +169,14 @@ static void run_constants_task(Renderer *r, const USSEProgram *task)
     }
 }
 
-static void handle_state_entry(Renderer *r, uint32_t word)
+static void handle_state_entry(Renderer *r, uint32_t word, uint32_t info)
 {
     PDSResult res;
     const USSEProgram *task = NULL;
     uint32_t task_w0 = 0, task_w1 = 0;
     bool have_dma = false, have_task = false;
 
-    if (!pds_run(r->mem, (word & 0x0fffffffu) << 4, VDM_DATA_WORDS, 0, 0, &res)) {
+    if (!pds_run(r->mem, (word & 0x0fffffffu) << 4, vdm_state_data_words(info), 0, 0, &res)) {
         note_error(r, "state program at %#x did not run", (word & 0x0fffffffu) << 4);
         return;
     }
@@ -307,8 +307,13 @@ bool vdm_walk(Renderer *r)
             return true;
         }
         if (word >> 28 == 4 || word >> 28 == 6) {
+            uint32_t info;
+
             if (word >> 28 == 4) {
-                handle_state_entry(r, word);
+                if (!sgx_mem_read32(r->mem, pos + 4, &info)) {
+                    break;
+                }
+                handle_state_entry(r, word, info);
             }
             pos += 8;
         } else if (word >> 31) {

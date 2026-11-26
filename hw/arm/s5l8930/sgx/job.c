@@ -40,7 +40,7 @@ bool sgx_job_pixel_event(const SGXMem *mem, const uint32_t code_base[SGX_CODE_BA
     /* the task with the most emitted words is the end of tile program, as in the python tools */
     for (uint32_t i = 0; i < pds.count; i++) {
         uint32_t base = code_base[pds.ev[i].w[0] & 0xf];
-        uint32_t n = end_of_tile_words(mem, base, base + (pds.ev[i].w[0] >> 4 & 0x1fff), words);
+        uint32_t n = end_of_tile_words(mem, base, base + sgx_doutu_offset(pds.ev[i].w[0]), words);
 
         if (n > best) {
             best = n;

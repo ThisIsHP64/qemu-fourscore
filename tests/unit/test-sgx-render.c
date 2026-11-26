@@ -25,24 +25,28 @@ static const uint32_t region0[] = {
     0x00086102, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000020, 0x1fc0000f, 0x00000000, 0x00000000, 0x07000365, 0x070418a2, 0xaf000000, 0xaf000000, 0x9808c224, 0x00000004, 0x00206202, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000020, 0x00000000, 0x00000000, 0x00000000, 0x07030223, 0x07040345, 0xaf000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
 };
 
+/*
+ * the vdm state entries. the capture predates the renderer reading an entry's info word, so each gets info 0: no
+ * row count, which selects the default 12 word pds data segment these programs use
+ */
 static const uint32_t region1[] = {
-    0x49808c1e,
+    0x49808c1e, 0x00000000,
 };
 
 static const uint32_t region2[] = {
-    0x49808c1e,
+    0x49808c1e, 0x00000000,
 };
 
 static const uint32_t region3[] = {
-    0x49808c2a,
+    0x49808c2a, 0x00000000,
 };
 
 static const uint32_t region4[] = {
-    0x81c00006, 0x9809e000, 0xa0000000, 0x003fffff, 0x79808c2e, 0x05800703, 0x49808c14,
+    0x81c00006, 0x9809e000, 0xa0000000, 0x003fffff, 0x79808c2e, 0x05800703, 0x49808c14, 0x00000000,
 };
 
 static const uint32_t region5[] = {
-    0x49808c14,
+    0x49808c14, 0x00000000,
 };
 
 static const uint32_t region6[] = {
@@ -212,7 +216,7 @@ static void test_twiddle_index(void)
  * program, with ta state blocks, vertex data and index lists built per test. a pass through vertex
  * program (mov o0, pa0 [rpt=8]; emit) takes clip space positions and a float colour straight from the
  * vertex data, so the tests choose depth, winding and clipping freely. the colour block's four components
- * land in the frame as c3 << 24 | c2 << 16 | c1 << 8 | c0, so the helpers take a bgra word
+ * are r, g, b, a and land in the frame as c3 << 24 | c0 << 16 | c1 << 8 | c2, so the helpers take a bgra word
  */
 #define SYN_HEAP 0x98100000u
 #define SYN_HEAP_BYTES 0x40000u
@@ -372,8 +376,11 @@ static void syn_draw(Synth *s, uint32_t prim, bool fan, const SynVertex *v, uint
         w[1] = fbits(v[i].y);
         w[2] = fbits(v[i].z);
         w[3] = fbits(v[i].w);
+        /* components r, g, b, a as a gl colour; the bgra word holds them in bytes 2, 1, 0, 3 */
         for (int c = 0; c < 4; c++) {
-            w[4 + c] = fbits((float)(v[i].bgra >> (8 * c) & 0xff) / 255.0f);
+            static const int byte_of[4] = { 2, 1, 0, 3 };
+
+            w[4 + c] = fbits((float)(v[i].bgra >> (8 * byte_of[c]) & 0xff) / 255.0f);
         }
         idx[i] = (uint16_t)i;
     }

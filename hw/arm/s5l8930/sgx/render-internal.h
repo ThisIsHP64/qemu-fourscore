@@ -16,7 +16,24 @@
 #include "tex.h"
 #include "usse-exec.h"
 
+/* pds data segments are sized in 16 byte rows by the vdm info word after the program pointer: bits 0-6 for a
+ * vertex fetch (5 rows once a draw has four streams), bits 26-31 for a state program. 3 rows is the common size
+ * and stands in for a zero field */
 #define VDM_DATA_WORDS 12
+
+static inline uint32_t vdm_vertex_data_words(uint32_t info)
+{
+    uint32_t rows = info & 0x7f;
+
+    return rows ? rows * 4 : VDM_DATA_WORDS;
+}
+
+static inline uint32_t vdm_state_data_words(uint32_t info)
+{
+    uint32_t rows = info >> 26;
+
+    return rows ? rows * 4 : VDM_DATA_WORDS;
+}
 /* the destination register of a doutd control word; bits 21 to 24 are flags (a 16 dword constants block sets all four) */
 #define DOUTD_REG_MASK 0x1fffu
 #define MAX_OUTPUTS 64                    /* vertex output dwords, position included */

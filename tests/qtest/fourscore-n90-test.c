@@ -3291,6 +3291,9 @@ static void test_sgx_jobs_complete(void)
 #define SGX_R_VDM           (SGX_DEV + 0x30000)
 #define SGX_R_CODE          (SGX_DEV + 0x38000)
 #define SGX_USE_CODE_BASE2  0xa14
+#define SGX_BIF_TILE1       0xc10
+/* the range ios 5 programs at boot: 0xe0000000 to 0xefffffff tiled with a 4 kb row stride */
+#define SGX_BIF_IOS5_TILE1  0x0beffe00u
 #define SGX_R_TARGET        0xe0000000u
 #define SGX_R_TARGET_PHYS   0x48100000ULL
 #define SGX_R_BANDS         60
@@ -3360,6 +3363,8 @@ static void sgx_r_queue_render(QTestState *qts, uint32_t vdm)
     sgx_mem_write_words(qts, SGX_R_CODE + 0x560, sgx_r_task_eot, ARRAY_SIZE(sgx_r_task_eot));
     sgx_mem_write_words(qts, SGX_R_CODE + 0x4f0, sgx_r_task_b, ARRAY_SIZE(sgx_r_task_b));
     qtest_writel(qts, SGX_BASE + SGX_USE_CODE_BASE2, SGX_R_CODE >> 7);
+    /* the pbe words describe the swap chain as linear rows of 1024 pixels; the bif turns them into tiles */
+    qtest_writel(qts, SGX_BASE + SGX_BIF_TILE1, SGX_BIF_IOS5_TILE1);
     sgx_mem_write(qts, SGX_RENDER_INDEX, 0x2c0);
     sgx_queue(qts, 0xf0, SGX_RENDER_JOB);
     sgx_kick(qts);

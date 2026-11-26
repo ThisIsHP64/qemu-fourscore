@@ -12,6 +12,25 @@
 #define SGX_CODE_BASES 16
 
 /*
+ * byte offset of a doutu task word's usse code from the code base its low nibble picks, in 16 byte units: bits
+ * 8-18 hold unit bits 0-10 and bits 4-7 (always clear for a 16 byte aligned offset) hold unit bits 11-14. bit 19 and
+ * up are flags (pixel words 0x0018xxxx). safari's code heap outgrows 32 kb, so all of them are real
+ */
+static inline uint32_t sgx_doutu_offset(uint32_t w0)
+{
+    return (w0 >> 8 & 0x7ffu) << 4 | (w0 >> 4 & 0xfu) << 15;
+}
+
+/*
+ * byte offset of a task's second phase (doutu w1 b0 set): w1 b1-11 hold its 16 byte unit bits 0-10 and the top
+ * bits are the entry's (w0 b4-7), so a phase stays in the same 32 kb stretch as its entry
+ */
+static inline uint32_t sgx_doutu_phase_offset(uint32_t w0, uint32_t w1)
+{
+    return (w1 >> 1 & 0x7ffu) << 4 | (w0 >> 4 & 0xfu) << 15;
+}
+
+/*
  * words of the render's 3d command block (packet word 0x4c) the renderer reads; they are the sgx545's render
  * details +0x04 to +0x40 shifted down by one word
  */

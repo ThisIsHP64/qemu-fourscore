@@ -4,7 +4,10 @@
 #include <string.h>
 #include "pds-exec.h"
 
-#define DS0_WORDS 8
+/* the data segment alternates eight ds0 words and eight ds1 words: a 12 word segment is ds0[0..7] then ds1[0..3],
+ * a 20 word one (four vertex streams) puts ds0[8..11] after ds1[0..7] */
+#define DS_CHUNK_WORDS 8
+#define MAX_DATA_WORDS 0x80  /* both banks full */
 #define MAX_CODE_WORDS (PDS_CODE_BYTES / 4)
 #define STEP_LIMIT 4096
 
@@ -71,10 +74,13 @@ static uint32_t pds_load(const SGXMem *mem, uint32_t addr, uint32_t data_words, 
                          uint32_t code[MAX_CODE_WORDS])
 {
     uint32_t code_off = (data_words * 4 + 15) & ~15u;
-    uint8_t raw[0x200];
+    uint8_t raw[MAX_DATA_WORDS * 4 + PDS_CODE_BYTES];
     size_t size;
 
     memset(st, 0, sizeof(*st));
+    if (data_words > MAX_DATA_WORDS) {
+        return 0;
+    }
     /* take as much code as is mapped after the data segment */
     for (size = code_off + PDS_CODE_BYTES; size > code_off; size -= 16) {
         if (size <= sizeof(raw) && sgx_mem_read(mem, addr, raw, size)) {
@@ -85,13 +91,13 @@ static uint32_t pds_load(const SGXMem *mem, uint32_t addr, uint32_t data_words, 
         return 0;
     }
     for (uint32_t i = 0; i < data_words; i++) {
-        uint32_t v;
+        uint32_t v, n = i / (2 * DS_CHUNK_WORDS) * DS_CHUNK_WORDS + i % DS_CHUNK_WORDS;
 
         memcpy(&v, raw + 4 * i, 4);
-        if (i < DS0_WORDS) {
-            st->ds0[i] = v;
-        } else if (i - DS0_WORDS < 0x40) {
-            st->ds1[i - DS0_WORDS] = v;
+        if (i / DS_CHUNK_WORDS % 2) {
+            st->ds1[n] = v;
+        } else {
+            st->ds0[n] = v;
         }
     }
     for (uint32_t i = 0; i < (size - code_off) / 4; i++) {

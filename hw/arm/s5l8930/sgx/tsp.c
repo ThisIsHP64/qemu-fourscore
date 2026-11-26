@@ -370,8 +370,10 @@ static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const 
         return put(st, reg, u8(val[2]) | u8(val[1]) << 8 | u8(val[0]) << 16 |
                             (e->comps > 3 ? u8(val[3]) : 255u) << 24);
     case ITER_C10:
-        if (!put(st, reg, c10(val[0]) | (e->comps > 1 ? c10(val[1]) << 10 : 0) |
-                          (e->comps > 2 ? c10(val[2]) << 20 : 0))) {
+        /* the c10 colour order is the u8 one: z y x in channels 0 1 2 (the driver uploads lowp uniforms the
+         * same way), so a vertex colour's red lands in channel 2 and the pbe stores it in byte 2 */
+        if (!put(st, reg, (e->comps > 2 ? c10(val[2]) : 0) | (e->comps > 1 ? c10(val[1]) << 10 : 0) |
+                          c10(val[0]) << 20)) {
             return false;
         }
         return e->comps < 4 || put(st, reg, c10(val[3]));
