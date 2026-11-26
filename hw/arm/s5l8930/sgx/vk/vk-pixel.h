@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "tex-arena.h"
 #include "vk-context.h"
 
 typedef struct SGXVkPixel SGXVkPixel;
@@ -23,6 +24,7 @@ struct SGXVkPixel {
     SGXVkBuffer frame, scratch;
     SGXVkBuffer buf[PX_NBUFFERS];
     SGXVkProgCache *progs;
+    SGXVkTexArena tex;   /* the textures PX_TEX holds between renders, set up by the first render */
     bool wait;           /* lookups wait for a compile instead of leaving the draw to the cpu */
     uint32_t test_flags; /* SGX_VK_TEST_x, for the unit tests of the stage's cpu paths */
 };

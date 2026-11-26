@@ -67,5 +67,6 @@ if sgx_vulkan_libs[0].found() and sgx_vulkan_libs[1].found()
     'sgx/vk/vk-pixel.c',
     'sgx/vk/vk-stage.c',
     'sgx/vk/usse-shader.c',
+    'sgx/vk/tex-arena.c',
   ), sgx_glsl_h, sgx_vulkan])
 endif

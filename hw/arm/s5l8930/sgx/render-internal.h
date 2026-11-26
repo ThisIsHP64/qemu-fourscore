@@ -194,25 +194,38 @@ bool xfer_objects(Renderer *r);
 /* tsp.c */
 void tsp_resolve(Renderer *r, DrawState *ds);
 void tsp_layout(const TaState *ta, OutputLayout *out);
-/* fills the pa registers of a quad's lanes; bary holds each lane's perspective weights of the prim's
- * vertices (already divided by w and normalised); a null lane is skipped but still feeds the gradients */
-bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double bary[USSE_QUAD][3],
-                   USSEState *lanes[USSE_QUAD]);
-bool tsp_sample(void *opaque, const USSESampleRequest *req, uint32_t out[4], uint32_t *count);
-
-/* a primitive ready to rasterise: wound clockwise in memory, its edge functions, depth bias and the box of
- * pixels it can cover inside its draw's clip (half open). the cpu and gpu pixel stages share it, so the
- * coverage both compute comes from the same doubles */
+/*
+ * a primitive ready to rasterise: wound clockwise in memory, its edge functions, depth bias and the box of
+ * pixels it can cover inside its draw's clip (half open). the cpu and gpu pixel stages share it and compute
+ * every pixel from it with the same single precision operations in the same order (no fused multiply adds,
+ * divisions correctly rounded), so they agree bit for bit
+ *
+ * the edge functions are exact integers over window positions snapped to 1/256 pixel (the guard band clip of
+ * vertex.c bounds them), and a pixel's screen weights are its edge values times 1 / area
+ */
+#define SUBPIXEL 256
 typedef struct PrimSetup {
-    double ea[3], eb[3], ec[3];  /* e_i(x, y) = ea x + eb y + ec, >= 0 inside */
-    double area, bias;
+    int64_t ec[3];
+    int32_t ea[3], eb[3];        /* e_i = ea X + eb Y + ec at X, Y in 1/256 pixel, >= 0 inside */
+    int64_t area;                /* e_0 + e_1 + e_2, positive */
+    float inv_area;              /* 1 / area */
+    float bias;                  /* added to the interpolated depth */
+    float rw[3];                 /* 1 / w of each vertex, for perspective correct inputs */
     int x0, y0, x1, y1;
     uint32_t v[3], provoking, draw;
     uint32_t group;              /* isp word group: 1 for the back face of a two sided draw */
     uint32_t facing;             /* g16 b0 */
     bool top_left[3];            /* the edge includes its boundary */
     bool always_front, point;
+    bool flat_z;                 /* the three depths are equal: the depth is that one plus the bias */
+    bool affine;                 /* the three w are equal: inputs interpolate without the divide */
 } PrimSetup;
+
+/* fills the pa registers of a quad's lanes; bary holds each lane's screen weights of the prim's vertices; a
+ * null lane is skipped but still feeds the gradients */
+bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const PrimSetup *ps,
+                   const float bary[USSE_QUAD][3], USSEState *lanes[USSE_QUAD]);
+bool tsp_sample(void *opaque, const USSESampleRequest *req, uint32_t out[4], uint32_t *count);
 
 /* isp.c */
 /* false when the primitive is culled, has no area or covers no pixel of its clip */

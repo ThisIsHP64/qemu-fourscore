@@ -141,29 +141,33 @@ void usse_exec_float(uvec2 w, uint op)
     if (op == 0x02u) {
         float acc0 = 0.0, acc1 = 0.0;
         uint last = 0u;
+        bool go = true;
 
         for (uint n = 0u; n < rep.count; n++) {
             float a = 0.0, b, c;
 
-            if ((rep.mask >> n & 1u) == 0u) {
-                continue;
+            if (go && (rep.mask >> n & 1u) != 0u) {
+                last = n;
+                if (!usse_read_float(s1, usse_repeat_offset(rep, 2, n), b) ||
+                    !usse_read_float(s2, usse_repeat_offset(rep, 3, n), c) ||
+                    (fddp && !usse_read_float(s0, usse_repeat_offset(rep, 1, n), a))) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                } else {
+                    b = apply_mods(b, neg1, abs1);
+                    c = apply_mods(c, neg2, abs2);
+                    if (fddp) {
+                        a = apply_mods(a, false, mod0);
+                        acc0 = usse_mad(a, b, acc0);
+                        acc1 = usse_mad(a, c, acc1);
+                    } else {
+                        acc0 = usse_mad(b, c, acc0);
+                    }
+                }
             }
-            last = n;
-            if (!usse_read_float(s1, usse_repeat_offset(rep, 2, n), b) ||
-                !usse_read_float(s2, usse_repeat_offset(rep, 3, n), c) ||
-                (fddp && !usse_read_float(s0, usse_repeat_offset(rep, 1, n), a))) {
-                usse_fail(USSE_ERR_REGISTER);
-                return;
-            }
-            b = apply_mods(b, neg1, abs1);
-            c = apply_mods(c, neg2, abs2);
-            if (fddp) {
-                a = apply_mods(a, false, mod0);
-                acc0 = usse_mad(a, b, acc0);
-                acc1 = usse_mad(a, c, acc1);
-            } else {
-                acc0 = usse_mad(b, c, acc0);
-            }
+        }
+        if (!go) {
+            return;
         }
         if (!usse_write(dst, usse_repeat_offset(rep, 0, last), write_f32(acc0))) {
             usse_fail(USSE_ERR_REGISTER);
@@ -181,47 +185,49 @@ void usse_exec_float(uvec2 w, uint op)
         return;
     }
 
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         float x = 0.0, y, z;
         precise float res;
 
-        if ((rep.mask >> n & 1u) == 0u) {
-            continue;
-        }
-        if ((has_src0 && !usse_read_float(s0, usse_repeat_offset(rep, 1, n), x)) ||
-            !usse_read_float(s1, usse_repeat_offset(rep, 2, n), y) ||
-            !usse_read_float(s2, usse_repeat_offset(rep, 3, n), z)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        x = apply_mods(x, mod0, false);
-        y = apply_mods(y, neg1, abs1);
-        z = apply_mods(z, neg2, abs2);
-        if (op == 0x03u) {
-            res = sub != 0u ? usse_fmax(y, z) : usse_fmin(y, z);
-        } else {
-            switch (sub) {
-            case 0u:
-                res = usse_mad(x, y, z);
-                break;
-            case 1u: {
-                precise float s = x + y;
-                res = s * z;
-                break;
+        if (go && (rep.mask >> n & 1u) != 0u) {
+            if ((has_src0 && !usse_read_float(s0, usse_repeat_offset(rep, 1, n), x)) ||
+                !usse_read_float(s1, usse_repeat_offset(rep, 2, n), y) ||
+                !usse_read_float(s2, usse_repeat_offset(rep, 3, n), z)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            } else {
+                x = apply_mods(x, mod0, false);
+                y = apply_mods(y, neg1, abs1);
+                z = apply_mods(z, neg2, abs2);
+                if (op == 0x03u) {
+                    res = sub != 0u ? usse_fmax(y, z) : usse_fmin(y, z);
+                } else {
+                    switch (sub) {
+                    case 0u:
+                        res = usse_mad(x, y, z);
+                        break;
+                    case 1u: {
+                        precise float s = x + y;
+                        res = s * z;
+                        break;
+                    }
+                    case 2u: {
+                        precise float xx = x * x;
+                        res = usse_mad(y, z, 0.0) + xx;
+                        break;
+                    }
+                    default:
+                        res = y - floor(z);
+                        break;
+                    }
+                }
+                if (!usse_write(dst, usse_repeat_offset(rep, 0, n), write_f32(res))) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
             }
-            case 2u: {
-                precise float xx = x * x;
-                res = usse_mad(y, z, 0.0) + xx;
-                break;
-            }
-            default:
-                res = y - floor(z);
-                break;
-            }
-        }
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), write_f32(res))) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
         }
     }
 }
@@ -254,34 +260,36 @@ void usse_exec_scalar(uvec2 w)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         uint v;
         float x, res;
 
-        if ((rep.mask >> n & 1u) == 0u) {
-            continue;
-        }
-        if (!usse_read(src, usse_repeat_offset(rep, 2, n), v)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        if (f16_src) {
-            x = usse_f16_to_f32(v >> (16u * (chan & 1u)) & 0xffffu);
-        } else if (c10_src) {
-            x = c10_channel(v, chan);
-        } else {
-            x = read_f32(v);
-        }
-        x = apply_mods(x, h1(w, 5), h1(w, 6));
-        res = usse_scalar_op(op, x);
-        if (f16_dst && f16_src) {
-            v = usse_f32_to_f16(res, true) << (16u * (chan & 1u));
-        } else {
-            v = write_f32(res);
-        }
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), v)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
+        if (go && (rep.mask >> n & 1u) != 0u) {
+            if (!usse_read(src, usse_repeat_offset(rep, 2, n), v)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            } else {
+                if (f16_src) {
+                    x = usse_f16_to_f32(v >> (16u * (chan & 1u)) & 0xffffu);
+                } else if (c10_src) {
+                    x = c10_channel(v, chan);
+                } else {
+                    x = read_f32(v);
+                }
+                x = apply_mods(x, h1(w, 5), h1(w, 6));
+                res = usse_scalar_op(op, x);
+                if (f16_dst && f16_src) {
+                    v = usse_f32_to_f16(res, true) << (16u * (chan & 1u));
+                } else {
+                    v = write_f32(res);
+                }
+                if (!usse_write(dst, usse_repeat_offset(rep, 0, n), v)) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
+            }
         }
     }
 }
@@ -317,32 +325,35 @@ void usse_exec_fmad16(uvec2 w)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         vec2 v[3];
         uint res = 0u;
 
-        if ((rep.mask >> n & 1u) == 0u) {
-            continue;
-        }
-        for (int i = 0; i < 3; i++) {
-            uint raw;
+        if (go && (rep.mask >> n & 1u) != 0u) {
+            for (int i = 0; i < 3; i++) {
+                uint raw = 0u;
 
-            if (!usse_read(s[i], usse_repeat_offset(rep, i + 1, n), raw)) {
-                usse_fail(USSE_ERR_REGISTER);
-                return;
+                if (go && !usse_read(s[i], usse_repeat_offset(rep, i + 1, n), raw)) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
+                v[i] = f16_swizzle(raw, i == 0 ? swz0 : 0u);
             }
-            v[i] = f16_swizzle(raw, i == 0 ? swz0 : 0u);
-        }
-        for (int lane = 0; lane < 2; lane++) {
-            float a = apply_mods(v[0][lane], h1(w, 7), false);
-            float b = apply_mods(v[1][lane], h1(w, 5), h1(w, 6));
-            float c = apply_mods(v[2][lane], h1(w, 3), h1(w, 4));
+            if (go) {
+                for (int lane = 0; lane < 2; lane++) {
+                    float a = apply_mods(v[0][lane], h1(w, 7), false);
+                    float b = apply_mods(v[1][lane], h1(w, 5), h1(w, 6));
+                    float c = apply_mods(v[2][lane], h1(w, 3), h1(w, 4));
 
-            res |= usse_f32_to_f16(usse_mad(a, b, c), true) << (16 * lane);
-        }
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), res)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
+                    res |= usse_f32_to_f16(usse_mad(a, b, c), true) << (16 * lane);
+                }
+                if (!usse_write(dst, usse_repeat_offset(rep, 0, n), res)) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
+            }
         }
     }
 }
@@ -419,31 +430,29 @@ void usse_exec_move(uvec2 w)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         uint v, t, b;
+        bool ok;
 
-        if ((rep.mask >> n & 1u) == 0u) {
-            continue;
-        }
-        if (form == 0u) {
-            int off = s1.bank == BANK_C || s1.bank == BANK_IMM ? 0 : usse_repeat_offset(rep, 2, n);
+        if (go && (rep.mask >> n & 1u) != 0u) {
+            if (form == 0u) {
+                int off = s1.bank == BANK_C || s1.bank == BANK_IMM ? 0 : usse_repeat_offset(rep, 2, n);
 
-            if (!usse_read(s1, off, v)) {
-                usse_fail(USSE_ERR_REGISTER);
-                return;
+                ok = usse_read(s1, off, v);
+            } else {
+                ok = usse_read(s0, usse_repeat_offset(rep, 1, n), t) &&
+                     usse_read(s1, usse_repeat_offset(rep, 2, n), v) &&
+                     usse_read(s2, usse_repeat_offset(rep, 3, n), b);
+                if (ok) {
+                    v = movc_select(form, hi_bits(w, 7, 7) | hi_bits(w, 22, 22) << 1, t, v, b);
+                }
             }
-        } else {
-            if (!usse_read(s0, usse_repeat_offset(rep, 1, n), t) ||
-                !usse_read(s1, usse_repeat_offset(rep, 2, n), v) ||
-                !usse_read(s2, usse_repeat_offset(rep, 3, n), b)) {
+            if (!ok || !usse_write(dst, usse_repeat_offset(rep, 0, n), v)) {
                 usse_fail(USSE_ERR_REGISTER);
-                return;
+                go = false;
             }
-            v = movc_select(form, hi_bits(w, 7, 7) | hi_bits(w, 22, 22) << 1, t, v, b);
-        }
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), v)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
         }
     }
 }
@@ -522,54 +531,63 @@ void usse_exec_fdual(uvec2 w)
             break;
         }
     }
+    bool go = true;
+
     for (uint n = 0u; n < count; n++) {
         float a, b, c;
         precise float res;
 
-        if (!usse_read_float(s0, int(n), a) || !usse_read_float(s1, int(n), b) || !usse_read_float(s2, int(n), c)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
+        if (go) {
+            if (!usse_read_float(s0, int(n), a) || !usse_read_float(s1, int(n), b) ||
+                !usse_read_float(s2, int(n), c)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            } else {
+                b = h1(w, 4) ? -b : b;
+                c = h1(w, 3) ? -c : c;
+                switch (pri) {
+                case 0u:
+                    res = usse_mad(a, b, c);
+                    break;
+                case 1u:
+                    res = b;
+                    break;
+                case 2u: {
+                    precise float s = a + b;
+                    res = s * c;
+                    break;
+                }
+                case 3u: {
+                    precise float aa = a * a;
+                    precise float bc = b * c;
+                    res = aa + bc;
+                    break;
+                }
+                case 4u: {
+                    precise float ac = a * c;
+                    res = a * b;
+                    usse_regs[USSE_I + 0] = write_f32(ac);
+                    break;
+                }
+                case 5u:
+                    res = usse_fmin(usse_fmax(a, b), c);
+                    break;
+                default: {
+                    precise float bb = b * b;
+                    precise float cc = c * c;
+                    res = bb + cc;
+                    break;
+                }
+                }
+                if (!usse_write(dst, int(n), write_f32(res))) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
+            }
         }
-        b = h1(w, 4) ? -b : b;
-        c = h1(w, 3) ? -c : c;
-        switch (pri) {
-        case 0u:
-            res = usse_mad(a, b, c);
-            break;
-        case 1u:
-            res = b;
-            break;
-        case 2u: {
-            precise float s = a + b;
-            res = s * c;
-            break;
-        }
-        case 3u: {
-            precise float aa = a * a;
-            precise float bc = b * c;
-            res = aa + bc;
-            break;
-        }
-        case 4u: {
-            precise float ac = a * c;
-            res = a * b;
-            usse_regs[USSE_I + 0] = write_f32(ac);
-            break;
-        }
-        case 5u:
-            res = usse_fmin(usse_fmax(a, b), c);
-            break;
-        default: {
-            precise float bb = b * b;
-            precise float cc = c * c;
-            res = bb + cc;
-            break;
-        }
-        }
-        if (!usse_write(dst, int(n), write_f32(res))) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
+    }
+    if (!go) {
+        return;
     }
     usse_regs[USSE_I + (sd == 3u ? 0u : sd)] = write_f32(secv);
 }
@@ -707,85 +725,86 @@ void usse_exec_pck(uvec2 w)
     if (!h1(w, 21) && rep.mask == 0u) {
         rep.mask = 1u;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         uint raw[2], res, taken = 0u;
         int nelem, width;
         bool colour = sfmt == FMT_C10 && dfmt == FMT_C10 && dmask == 0xfu && scale;
         int src2_alpha_slot = -1;
 
-        if ((rep.mask >> n & 1u) == 0u) {
-            continue;
-        }
-        if (colour) {
-            src2_alpha_slot = usse_c10_alpha_slot(src[1], usse_repeat_offset(rep, 3, n));
-        }
-        if (!usse_read(src[0], usse_repeat_offset(rep, 2, n), raw[0]) ||
-            !usse_read(src[1], usse_repeat_offset(rep, 3, n), raw[1]) ||
-            !usse_read(dst, usse_repeat_offset(rep, 0, n), res)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        switch (dfmt) {
-        case FMT_U8: case FMT_S8: case FMT_O8:
-            nelem = 4;
-            width = 8;
-            break;
-        case FMT_U16: case FMT_S16: case FMT_F16:
-            nelem = 2;
-            width = 16;
-            break;
-        case FMT_F32:
-            nelem = 1;
-            width = 32;
-            break;
-        default:
-            nelem = 4;
-            width = 10;
-            break;
-        }
-        for (int e = 0; e < nelem; e++) {
-            uint enabled, shift, field_mask, bits;
-
-            if (nelem == 4) {
-                enabled = dmask >> e & 1u;
-            } else if (nelem == 2) {
-                enabled = (dmask >> (2 * e) & 3u) != 0u ? 1u : 0u;
-            } else {
-                enabled = dmask != 0u ? 1u : 0u;
-            }
-            if (enabled == 0u) {
-                continue;
-            }
-            uint which = taken & 1u, chan;
-            double x;
-
-            taken++;
-            chan = lane[which];
+        if (go && (rep.mask >> n & 1u) != 0u) {
             if (colour) {
-                which = e == 3 ? 1u : 0u;
-                chan = e == 3 ? lane[1] : uint(e);
+                src2_alpha_slot = usse_c10_alpha_slot(src[1], usse_repeat_offset(rep, 3, n));
             }
-            x = colour && e == 3 && src2_alpha_slot >= 0 ? double(usse_c10_alpha[src2_alpha_slot])
-                                                         : pck_extract(raw[which], sfmt, chan);
-            bits = pck_convert(x, sfmt, dfmt, scale, rnd);
-            if (dfmt == FMT_C10 && e == 3) {
-                int slot = usse_c10_alpha_slot(dst, usse_repeat_offset(rep, 0, n));
-
-                if (slot >= 0) {
-                    usse_c10_alpha[slot] = sign_extend_bits(bits & 0x3ffu, 10);
-                }
-                shift = 30u;
-                field_mask = 3u;
-                bits = bits >> 8 & 3u;
+            if (!usse_read(src[0], usse_repeat_offset(rep, 2, n), raw[0]) ||
+                !usse_read(src[1], usse_repeat_offset(rep, 3, n), raw[1]) ||
+                !usse_read(dst, usse_repeat_offset(rep, 0, n), res)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
             } else {
-                shift = uint(e * width);
-                field_mask = width == 32 ? 0xffffffffu : (1u << width) - 1u;
+                switch (dfmt) {
+                case FMT_U8: case FMT_S8: case FMT_O8:
+                    nelem = 4;
+                    width = 8;
+                    break;
+                case FMT_U16: case FMT_S16: case FMT_F16:
+                    nelem = 2;
+                    width = 16;
+                    break;
+                case FMT_F32:
+                    nelem = 1;
+                    width = 32;
+                    break;
+                default:
+                    nelem = 4;
+                    width = 10;
+                    break;
+                }
+                for (int e = 0; e < nelem; e++) {
+                    uint enabled, shift, field_mask, bits;
+
+                    if (nelem == 4) {
+                        enabled = dmask >> e & 1u;
+                    } else if (nelem == 2) {
+                        enabled = (dmask >> (2 * e) & 3u) != 0u ? 1u : 0u;
+                    } else {
+                        enabled = dmask != 0u ? 1u : 0u;
+                    }
+                    if (enabled != 0u) {
+                        uint which = taken & 1u, chan;
+                        double x;
+
+                        taken++;
+                        chan = lane[which];
+                        if (colour) {
+                            which = e == 3 ? 1u : 0u;
+                            chan = e == 3 ? lane[1] : uint(e);
+                        }
+                        x = colour && e == 3 && src2_alpha_slot >= 0 ? double(usse_c10_alpha[src2_alpha_slot])
+                                                                     : pck_extract(raw[which], sfmt, chan);
+                        bits = pck_convert(x, sfmt, dfmt, scale, rnd);
+                        if (dfmt == FMT_C10 && e == 3) {
+                            int slot = usse_c10_alpha_slot(dst, usse_repeat_offset(rep, 0, n));
+
+                            if (slot >= 0) {
+                                usse_c10_alpha[slot] = sign_extend_bits(bits & 0x3ffu, 10);
+                            }
+                            shift = 30u;
+                            field_mask = 3u;
+                            bits = bits >> 8 & 3u;
+                        } else {
+                            shift = uint(e * width);
+                            field_mask = width == 32 ? 0xffffffffu : (1u << width) - 1u;
+                        }
+                        res = (res & ~(field_mask << shift)) | (bits & field_mask) << shift;
+                    }
+                }
+                if (!usse_write(dst, usse_repeat_offset(rep, 0, n), res)) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
             }
-            res = (res & ~(field_mask << shift)) | (bits & field_mask) << shift;
-        }
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), res)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
         }
     }
 }
@@ -954,43 +973,42 @@ void usse_exec_test(uvec2 w, bool mask_form)
     }
     mask = mask != 0u ? mask : 1u;
     rep.mask = mask;
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         uint bits;
         float res[4];
         int chans;
 
-        if ((mask >> n & 1u) == 0u) {
-            continue;
-        }
-        if (!test_alu(alu, a, b, usse_repeat_offset(rep, 2, n), usse_repeat_offset(rep, 3, n), bits, res,
-                      chans)) {
-            usse_fail(USSE_ERR_UNSUPPORTED);
-            return;
-        }
-        if (mask_form) {
-            uint type = hi_bits(w, 4, 5), res_bits = 0u;
-            uint width = type == 0u ? 0xffu : (type == 1u ? 0xffffu : 0xffffffffu);
+        if (go && (mask >> n & 1u) != 0u) {
+            if (!test_alu(alu, a, b, usse_repeat_offset(rep, 2, n), usse_repeat_offset(rep, 3, n), bits, res,
+                          chans)) {
+                usse_fail(USSE_ERR_UNSUPPORTED);
+                go = false;
+            } else if (mask_form) {
+                uint type = hi_bits(w, 4, 5), res_bits = 0u;
+                uint width = type == 0u ? 0xffu : (type == 1u ? 0xffffu : 0xffffffffu);
 
-            if (chans > 1 && type == 0u) {
-                for (int c = 0; c < chans; c++) {
-                    res_bits |= test_cond(w, res[c]) ? 0xffu << (8 * c) : 0u;
+                if (chans > 1 && type == 0u) {
+                    for (int c = 0; c < chans; c++) {
+                        res_bits |= test_cond(w, res[c]) ? 0xffu << (8 * c) : 0u;
+                    }
+                } else {
+                    res_bits = test_chan(w, res, chans, 0u) ? width : 0u;
                 }
-            } else {
-                res_bits = test_chan(w, res, chans, 0u) ? width : 0u;
-            }
-            if (!usse_write(dst, usse_repeat_offset(rep, 0, n), res_bits)) {
+                if (!usse_write(dst, usse_repeat_offset(rep, 0, n), res_bits)) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
+            } else if (has_dst && !usse_write(dst, usse_repeat_offset(rep, 0, n), bits)) {
                 usse_fail(USSE_ERR_REGISTER);
-                return;
-            }
-            continue;
-        }
-        if (has_dst && !usse_write(dst, usse_repeat_offset(rep, 0, n), bits)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        uint pdst = mask > 1u ? n : hi_bits(w, 2, 3);
+                go = false;
+            } else {
+                uint pdst = mask > 1u ? n : hi_bits(w, 2, 3);
 
-        usse_p[pdst & 3u] = test_chan(w, res, chans, mask > 1u ? 0u : hi_bits(w, 4, 6));
+                usse_p[pdst & 3u] = test_chan(w, res, chans, mask > 1u ? 0u : hi_bits(w, 4, 6));
+            }
+        }
     }
 }
 
@@ -1012,58 +1030,59 @@ void usse_exec_bitwise(uvec2 w, uint op)
     if (!h1(w, 21) && rep.mask == 0u) {
         rep.mask = 1u;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         uint x, y = 0u, r;
+        bool ok;
 
-        if ((rep.mask >> n & 1u) == 0u) {
-            continue;
-        }
-        if (!usse_read(a, usse_repeat_offset(rep, 2, n), x)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        if (op != 0x0eu) {
-            if (imm) {
-                y = lo_bits(w, 0, 6) | lo_bits(w, 14, 20) << 7 | hi_bits(w, 4, 5) << 14;
-                y = rot != 0u ? y << rot | y >> (32u - rot) : y;
-            } else if (!usse_read(b, usse_repeat_offset(rep, 3, n), y)) {
+        if (go && (rep.mask >> n & 1u) != 0u) {
+            ok = usse_read(a, usse_repeat_offset(rep, 2, n), x);
+            if (ok && op != 0x0eu) {
+                if (imm) {
+                    y = lo_bits(w, 0, 6) | lo_bits(w, 14, 20) << 7 | hi_bits(w, 4, 5) << 14;
+                    y = rot != 0u ? y << rot | y >> (32u - rot) : y;
+                } else {
+                    ok = usse_read(b, usse_repeat_offset(rep, 3, n), y);
+                }
+                y = inv ? ~y : y;
+            }
+            if (ok) {
+                switch (op) {
+                case 0x0au:
+                    r = sub != 0u ? x | y : x & y;
+                    break;
+                case 0x0bu:
+                    r = x ^ y;
+                    break;
+                case 0x0cu:
+                    if (sub != 0u) {
+                        r = (y & 31u) != 0u ? x << (y & 31u) | x >> (32u - (y & 31u)) : x;
+                    } else {
+                        r = y >= 32u ? 0u : x << y;
+                    }
+                    break;
+                case 0x0du:
+                    if (sub != 0u) {
+                        r = uint(int(x) >> (y >= 32u ? 31u : y));
+                    } else {
+                        r = y >= 32u ? 0u : x >> y;
+                    }
+                    break;
+                default: {
+                    uint p = lo_bits(w, 14, 15);
+
+                    r = x << 1 | (usse_p[p] ? 1u : 0u);
+                    usse_p[p] = (x >> 31) != 0u;
+                    break;
+                }
+                }
+                ok = usse_write(dst, usse_repeat_offset(rep, 0, n), r);
+            }
+            if (!ok) {
                 usse_fail(USSE_ERR_REGISTER);
-                return;
+                go = false;
             }
-            y = inv ? ~y : y;
-        }
-        switch (op) {
-        case 0x0au:
-            r = sub != 0u ? x | y : x & y;
-            break;
-        case 0x0bu:
-            r = x ^ y;
-            break;
-        case 0x0cu:
-            if (sub != 0u) {
-                r = (y & 31u) != 0u ? x << (y & 31u) | x >> (32u - (y & 31u)) : x;
-            } else {
-                r = y >= 32u ? 0u : x << y;
-            }
-            break;
-        case 0x0du:
-            if (sub != 0u) {
-                r = uint(int(x) >> (y >= 32u ? 31u : y));
-            } else {
-                r = y >= 32u ? 0u : x >> y;
-            }
-            break;
-        default: {
-            uint p = lo_bits(w, 14, 15);
-
-            r = x << 1 | (usse_p[p] ? 1u : 0u);
-            usse_p[p] = (x >> 31) != 0u;
-            break;
-        }
-        }
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), r)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
         }
     }
 }

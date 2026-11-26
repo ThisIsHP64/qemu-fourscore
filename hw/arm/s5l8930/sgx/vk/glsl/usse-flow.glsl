@@ -383,16 +383,19 @@ void usse_exec_ld(uvec2 w)
     if (h1(w, 8)) {
         o++;
     }
+    bool go = true;
+
     for (uint n = 0u; n < count; n++) {
         uint v;
 
-        if (!mem_load(am, base + unit * (o + n + 1u), unit, v)) {
-            usse_fail(USSE_ERR_FETCH);
-            return;
-        }
-        if (!usse_write(dst, int(n), v)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
+        if (go) {
+            if (!mem_load(am, base + unit * (o + n + 1u), unit, v)) {
+                usse_fail(USSE_ERR_FETCH);
+                go = false;
+            } else if (!usse_write(dst, int(n), v)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            }
         }
     }
 }
@@ -417,16 +420,19 @@ void usse_exec_st(uvec2 w)
     if (h1(w, 8)) {
         o++;
     }
+    bool go = true;
+
     for (uint n = 0u; n < count; n++) {
         uint v;
 
-        if (!usse_read(data, int(n), v)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        if (!mem_store(am, base + unit * (o + n + 1u), unit, v)) {
-            usse_fail(USSE_ERR_FETCH);
-            return;
+        if (go) {
+            if (!usse_read(data, int(n), v)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            } else if (!mem_store(am, base + unit * (o + n + 1u), unit, v)) {
+                usse_fail(USSE_ERR_FETCH);
+                go = false;
+            }
         }
     }
 }
@@ -454,42 +460,41 @@ void usse_exec_deriv(uvec2 w, bool runs_here)
         return;
     }
     for (uint n = 0u; n < 4u; n++) {
-        if (n >= rep.count || (rep.mask >> n & 1u) == 0u) {
-            continue;
-        }
-        float v;
-        int off = usse_repeat_offset(rep, 2, n);
-        bool ok = usse_read_float(src, off, v);
+        if (n < rep.count && (rep.mask >> n & 1u) != 0u) {
+            float v;
+            int off = usse_repeat_offset(rep, 2, n);
+            bool ok = usse_read_float(src, off, v);
 
-        v = h1(w, 6) ? abs(v) : v;
+            v = h1(w, 6) ? abs(v) : v;
 #ifdef USSE_QUAD_MODE
-        {
-            uint lane = usse_lane();
-            float other = dy ? quad_vf(v) : quad_hf(v);
-            uint okn = dy ? quad_v(ok ? 1u : 0u) : quad_h(ok ? 1u : 0u);
-            bool first = dy ? (lane & 2u) == 0u : (lane & 1u) == 0u;
-            float va = first ? v : other, vb = first ? other : v;
-            precise float d = vb - va;
+            {
+                uint lane = usse_lane();
+                float other = dy ? quad_vf(v) : quad_hf(v);
+                uint okn = dy ? quad_v(ok ? 1u : 0u) : quad_h(ok ? 1u : 0u);
+                bool first = dy ? (lane & 2u) == 0u : (lane & 1u) == 0u;
+                float va = first ? v : other, vb = first ? other : v;
+                precise float d = vb - va;
 
-            if (runs && (!ok || okn == 0u)) {
-                usse_fail(USSE_ERR_REGISTER);
+                if (runs && (!ok || okn == 0u)) {
+                    usse_fail(USSE_ERR_REGISTER);
+                }
+                res[n] = h1(w, 5) ? -d : d;
             }
-            res[n] = h1(w, 5) ? -d : d;
-        }
 #else
-        res[n] = 0.0;
+            res[n] = 0.0;
 #endif
+        }
     }
     if (!runs || usse_status != USSE_OK) {
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
-        if ((rep.mask >> n & 1u) == 0u) {
-            continue;
-        }
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), write_f32(res[n]))) {
+        if (go && (rep.mask >> n & 1u) != 0u &&
+            !usse_write(dst, usse_repeat_offset(rep, 0, n), write_f32(res[n]))) {
             usse_fail(USSE_ERR_REGISTER);
-            return;
+            go = false;
         }
     }
 }
@@ -499,29 +504,27 @@ bool smp_coord(uvec2 w, uint ncomp, out vec3 res)
     uint b = hi_bits(w, 2, 2) | hi_bits(w, 18, 18) << 1;
     Operand op = usse_reg(b == 0u ? BANK_R : (b == 1u ? BANK_PA : (b == 2u ? BANK_O : BANK_SA)), lo_bits(w, 14, 20));
 
+    bool ok = true;
+
     res = vec3(0.0);
     for (uint i = 0u; i < ncomp; i++) {
         uint v;
 
-        if (h1(w, 3)) {
-            if (!usse_read(op, int(i / 2u), v)) {
-                return false;
-            }
+        if (!ok) {
+            v = 0u;
+        } else if (h1(w, 3)) {
+            ok = usse_read(op, int(i / 2u), v);
             res[i] = usse_f16_to_f32(v >> (16u * (i & 1u)) & 0xffffu);
         } else if (h1(w, 4)) {
-            if (!usse_read(op, 0, v)) {
-                return false;
-            }
+            ok = usse_read(op, 0, v);
             float c = usse_c10_unit(sign_extend_bits(v >> (10u * i) & 0x3ffu, 10));
             res[i] = c;
         } else {
-            if (!usse_read(op, int(i), v)) {
-                return false;
-            }
+            ok = usse_read(op, int(i), v);
             res[i] = read_f32(v);
         }
     }
-    return true;
+    return ok;
 }
 
 /* hw 1c: smp. with no lod source the level comes from the quad's coordinates */
@@ -578,11 +581,17 @@ void usse_exec_smp(uvec2 w, bool runs_here)
     uint words[4];
     float lodv = 0.0;
 
+    bool go = true;
+
     for (int i = 0; i < 4; i++) {
-        if (!usse_read(state, i, words[i])) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
+        words[i] = 0u;
+        if (go && !usse_read(state, i, words[i])) {
+            go = false;
         }
+    }
+    if (!go) {
+        usse_fail(USSE_ERR_REGISTER);
+        return;
     }
     if (lod_mode == 1u || lod_mode == 2u) {
         if (!usse_read_float(lod, 0, lodv)) {
@@ -596,10 +605,13 @@ void usse_exec_smp(uvec2 w, bool runs_here)
             g[i] = 0.0;
         }
         for (uint i = 0u; i < 2u * ncomp; i++) {
-            if (!usse_read_float(lod, int(i), g[i])) {
-                usse_fail(USSE_ERR_REGISTER);
-                return;
+            if (go && !usse_read_float(lod, int(i), g[i])) {
+                go = false;
             }
+        }
+        if (!go) {
+            usse_fail(USSE_ERR_REGISTER);
+            return;
         }
         for (uint c = 0u; c < ncomp; c++) {
             grad[c] = g[2u * c];
@@ -614,10 +626,12 @@ void usse_exec_smp(uvec2 w, bool runs_here)
         usse_fail(USSE_ERR_SAMPLE);
         return;
     }
-    for (uint i = 0u; i < count; i++) {
-        if (!usse_write(dst, int(i), res[i])) {
+    /* a constant bound: count is only known at run time, and a loop the compiler cannot unroll would index
+     * the register files and move them to scratch memory */
+    for (uint i = 0u; i < 4u; i++) {
+        if (go && i < count && !usse_write(dst, int(i), res[i])) {
             usse_fail(USSE_ERR_REGISTER);
-            return;
+            go = false;
         }
     }
 }

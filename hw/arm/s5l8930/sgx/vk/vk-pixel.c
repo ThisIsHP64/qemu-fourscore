@@ -475,6 +475,7 @@ void sgx_vk_pixel_free(SGXVkPixel *px)
         }
         sgx_vk_free(px->vk);
     }
+    sgx_vk_tex_arena_destroy(&px->tex);
     free(px);
 }
 

@@ -16,7 +16,7 @@
 
 enum { CMP_NEVER, CMP_LESS, CMP_EQUAL, CMP_LEQUAL, CMP_GREATER, CMP_NOTEQUAL, CMP_GEQUAL, CMP_ALWAYS };
 
-static bool compare(uint32_t func, double a, double b)
+static bool compare(uint32_t func, float a, float b)
 {
     switch (func) {
     case CMP_NEVER:
@@ -90,18 +90,35 @@ static int sext5(uint32_t v)
     return (int)(v & 0x1f) - (int)(v & 0x10) * 2;
 }
 
-/* gl's polygon offset for a triangle: factor times the larger depth slope plus units of the depth step */
-static double depth_bias(uint32_t ispb, const double ea[3], const double eb[3], const double z[3], double area)
+/* gl's polygon offset for a triangle: factor times the larger depth slope plus units of the depth step. the
+ * edge coefficients count 1/256 pixel steps, so the slope per pixel is SUBPIXEL times theirs */
+static float depth_bias(uint32_t ispb, const int32_t ea[3], const int32_t eb[3], const double z[3], int64_t area)
 {
     int units = sext5(ispb >> 15), factor = sext5(ispb >> 20);
     double dzdx, dzdy;
 
     if (!units && !factor) {
-        return 0.0;
+        return 0.0f;
     }
-    dzdx = (ea[0] * z[0] + ea[1] * z[1] + ea[2] * z[2]) / area;
-    dzdy = (eb[0] * z[0] + eb[1] * z[1] + eb[2] * z[2]) / area;
-    return factor * fmax(fabs(dzdx), fabs(dzdy)) + units * DEPTH_BIAS_UNIT;
+    dzdx = (ea[0] * z[0] + ea[1] * z[1] + ea[2] * z[2]) * SUBPIXEL / (double)area;
+    dzdy = (eb[0] * z[0] + eb[1] * z[1] + eb[2] * z[2]) * SUBPIXEL / (double)area;
+    return (float)(factor * fmax(fabs(dzdx), fabs(dzdy)) + units * DEPTH_BIAS_UNIT);
+}
+
+/* the largest snapped coordinate: twice the guard band (vertex.c), so lines and points widened past it still
+ * fit; edge values then stay far inside int64 */
+#define SNAP_LIMIT (32768 * SUBPIXEL)
+
+/* a window coordinate in 1/256 pixel, rounded to nearest even; a coordinate that never went through the
+ * guard band (window space objects) is clamped */
+static int32_t snap(float v)
+{
+    float s = nearbyintf(v * (float)SUBPIXEL);
+
+    if (!(s == s)) {
+        return 0;
+    }
+    return s > (float)SNAP_LIMIT ? SNAP_LIMIT : (s < -(float)SNAP_LIMIT ? -SNAP_LIMIT : (int32_t)s);
 }
 
 static void fail_draw(Renderer *r, DrawState *ds)
@@ -111,15 +128,16 @@ static void fail_draw(Renderer *r, DrawState *ds)
     }
 }
 
+__attribute__((optimize("fp-contract=off")))
 bool isp_setup(const Renderer *r, const Prim *prim, PrimSetup *ps)
 {
     const DrawState *ds = &r->draws[prim->draw];
     const Vertex *v0 = &r->verts[prim->v[0]], *v1 = &r->verts[prim->v[1]], *v2 = &r->verts[prim->v[2]];
-    double area = ((double)v1->x - v0->x) * ((double)v2->y - v0->y) -
-                  ((double)v2->x - v0->x) * ((double)v1->y - v0->y);
+    int64_t sx[3] = { snap(v0->x), snap(v1->x), snap(v2->x) }, sy[3] = { snap(v0->y), snap(v1->y), snap(v2->y) };
+    int64_t area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
     int x0, x1, y0, y1;
 
-    if (area == 0.0) {
+    if (area == 0) {
         return false;
     }
     ps->v[0] = prim->v[0];
@@ -129,21 +147,25 @@ bool isp_setup(const Renderer *r, const Prim *prim, PrimSetup *ps)
     ps->draw = prim->draw;
     ps->always_front = prim->always_front;
     ps->point = prim->point;
-    ps->facing = area < 0.0;  /* g16 b0: counter clockwise in memory, the driver's sa5 says which is front */
+    ps->facing = area < 0;  /* g16 b0: counter clockwise in memory, the driver's sa5 says which is front */
     ps->group = 0;
     /* a positive area is clockwise as the target sits in memory (y down) */
     if (!prim->always_front) {
-        if ((ds->cull == 1 && area > 0.0) || (ds->cull == 2 && area < 0.0)) {
+        if ((ds->cull == 1 && area > 0) || (ds->cull == 2 && area < 0)) {
             return false;
         }
         /* the first group holds the faces wound counter clockwise in memory */
-        ps->group = ds->two_sided && area > 0.0 ? 1 : 0;
+        ps->group = ds->two_sided && area > 0 ? 1 : 0;
     }
-    if (area < 0.0) {
+    if (area < 0) {
+        int64_t t;
+
         ps->v[1] = prim->v[2];
         ps->v[2] = prim->v[1];
         v1 = &r->verts[ps->v[1]];
         v2 = &r->verts[ps->v[2]];
+        t = sx[1], sx[1] = sx[2], sx[2] = t;
+        t = sy[1], sy[1] = sy[2], sy[2] = t;
         area = -area;
     }
     x0 = (int)floorf(fminf(v0->x, fminf(v1->x, v2->x)));
@@ -158,19 +180,23 @@ bool isp_setup(const Renderer *r, const Prim *prim, PrimSetup *ps)
         return false;
     }
 
-    /* edge function e_i(x, y) >= 0 inside; top-left edges include their boundary */
+    /* edge function e_i >= 0 inside; top-left edges include their boundary */
     const Vertex *vs[3] = { v0, v1, v2 };
 
     ps->area = area;
+    ps->inv_area = 1.0f / (float)area;
     for (int i = 0; i < 3; i++) {
-        const Vertex *a = vs[(i + 1) % 3], *b = vs[(i + 2) % 3];
+        int a = (i + 1) % 3, b = (i + 2) % 3;
 
-        ps->ea[i] = (double)a->y - b->y;
-        ps->eb[i] = (double)b->x - a->x;
-        ps->ec[i] = (double)a->x * b->y - (double)a->y * b->x;
-        ps->top_left[i] = ps->ea[i] > 0.0 || (ps->ea[i] == 0.0 && ps->eb[i] > 0.0);
+        ps->ea[i] = (int32_t)(sy[a] - sy[b]);
+        ps->eb[i] = (int32_t)(sx[b] - sx[a]);
+        ps->ec[i] = sx[a] * sy[b] - sy[a] * sx[b];
+        ps->top_left[i] = ps->ea[i] > 0 || (ps->ea[i] == 0 && ps->eb[i] > 0);
+        ps->rw[i] = 1.0f / vs[i]->w;
     }
-    ps->bias = 0.0;
+    ps->flat_z = v0->z == v1->z && v1->z == v2->z;
+    ps->affine = v0->w == v1->w && v1->w == v2->w;
+    ps->bias = 0.0f;
     if (!prim->always_front) {
         /* polygon offset applies to filled triangles only, not to expanded lines and points */
         const double zs[3] = { v0->z, v1->z, v2->z };
@@ -189,15 +215,17 @@ void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pix
     }
 }
 
+__attribute__((optimize("fp-contract=off")))
 void isp_raster_setup(Renderer *r, const PrimSetup *ps, int row0, int row1, uint32_t *pixels)
 {
     DrawState *ds = &r->draws[ps->draw];
     const Prim p = { .v = { ps->v[0], ps->v[1], ps->v[2] }, .provoking = ps->provoking, .draw = ps->draw,
                      .always_front = ps->always_front, .point = ps->point };
     const Vertex *v0 = &r->verts[p.v[0]], *v1 = &r->verts[p.v[1]], *v2 = &r->verts[p.v[2]];
-    const double *ea = ps->ea, *eb = ps->eb, *ec = ps->ec;
+    const int32_t *ea = ps->ea, *eb = ps->eb;
+    const int64_t *ec = ps->ec;
     const bool *top_left = ps->top_left;
-    double area = ps->area, bias = ps->bias;
+    float inv_area = ps->inv_area, bias = ps->bias;
     uint32_t width = r->fb->width, facing = ps->facing;
     int x0 = ps->x0, x1 = ps->x1, y0 = ps->y0 > row0 ? ps->y0 : row0, y1 = ps->y1 < row1 ? ps->y1 : row1;
     uint32_t ispa = ds->isp[ps->group][0], ispb = ds->isp[ps->group][1], ispc = ds->isp[ps->group][2];
@@ -214,22 +242,24 @@ void isp_raster_setup(Renderer *r, const PrimSetup *ps, int row0, int row1, uint
     }
     for (int qy = y0 & ~1; qy < y1; qy += 2) {
         for (int qx = x0 & ~1; qx < x1; qx += 2) {
-            double bary[USSE_QUAD][3];
+            float bary[USSE_QUAD][3];
             bool live[USSE_QUAD] = { false };
             float z[USSE_QUAD];
             uint32_t nlive = 0;
 
             for (uint32_t l = 0; l < USSE_QUAD; l++) {
                 int x = qx + (int)(l & 1), y = qy + (int)(l >> 1);
-                double px = x + 0.5, py = y + 0.5, e[3];
+                /* the pixel centre in 1/256 pixel */
+                int64_t px = (int64_t)x * SUBPIXEL + SUBPIXEL / 2, py = (int64_t)y * SUBPIXEL + SUBPIXEL / 2;
                 bool inside = x >= x0 && x < x1 && y >= y0 && y < y1;
 
                 for (int i = 0; i < 3; i++) {
-                    e[i] = ea[i] * px + eb[i] * py + ec[i];
-                    if (e[i] < 0.0 || (e[i] == 0.0 && !top_left[i])) {
+                    int64_t e = ea[i] * px + eb[i] * py + ec[i];
+
+                    if (e < 0 || (e == 0 && !top_left[i])) {
                         inside = false;
                     }
-                    bary[l][i] = e[i] / area;
+                    bary[l][i] = (float)e * inv_area;
                 }
                 if (!inside) {
                     continue;
@@ -244,9 +274,10 @@ void isp_raster_setup(Renderer *r, const PrimSetup *ps, int row0, int row1, uint
                 if (!r->mask[pix]) {
                     continue;
                 }
-                double zz = bary[l][0] * v0->z + bary[l][1] * v1->z + bary[l][2] * v2->z + bias;
+                float zz = ps->flat_z ? v0->z + bias
+                                      : bary[l][0] * v0->z + bary[l][1] * v1->z + bary[l][2] * v2->z + bias;
 
-                z[l] = (float)(zz < 0.0 ? 0.0 : (zz > 1.0 ? 1.0 : zz));
+                z[l] = zz < 0.0f ? 0.0f : (zz > 1.0f ? 1.0f : zz);
                 if (stencil_on && !compare(s_func, ref & s_cmask, r->stencil[pix] & s_cmask)) {
                     stencil_op(&r->stencil[pix], ispc >> 22 & 7, ref, s_wmask);
                     continue;
@@ -294,7 +325,7 @@ void isp_raster_setup(Renderer *r, const PrimSetup *ps, int row0, int row1, uint
                         memcpy(st[l].quad, lanes, sizeof(st[l].quad));
                     }
                 }
-                if (!tsp_fill_quad(r, ds, &p, (const double (*)[3])bary, lanes)) {
+                if (!tsp_fill_quad(r, ds, &p, ps, (const float (*)[3])bary, lanes)) {
                     fail_draw(r, ds);
                     return;
                 }

@@ -3,6 +3,10 @@
  * line port of usse-decode.c. a translated program is a list of exec calls with constant instruction words,
  * so the compiler folds all of the decoding below away. errors do not stop the program: the first one is
  * kept in usse_status and the host treats the result as void
+ *
+ * a loop whose index reaches a register number has no break, continue or return: an error clears a go flag
+ * that skips the remaining iterations instead. the compiler only unrolls loops with a single exit, and one
+ * register index it cannot resolve to a constant moves every register file to scratch memory
  */
 
 const uint USSE_REGS = 128u;
@@ -96,9 +100,13 @@ void usse_fail(uint status)
 
 void usse_state_init()
 {
+#ifdef USSE_REGS_ZERO
+    usse_regs = USSE_REGS_ZERO;
+#else
     for (uint i = 0u; i < USSE_I + 4u; i++) {
         usse_regs[i] = 0u;
     }
+#endif
     for (int i = 0; i < 4; i++) {
         usse_c10_alpha[i] = 0;
         usse_p[i] = false;

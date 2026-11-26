@@ -11,6 +11,7 @@
  * them in the background); the draw state that does not change the code (isp words, output layout, texture
  * slots, sa) is data in the draws buffer
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,18 +38,30 @@
 #define MAX_SMP 16u
 #define TEXD 88u
 #define GRID_X 4096u
+/* the PX_TEX buffer: the render's texture descriptors from word 0, then the texels of resident textures */
+#define TEX_DESC_WORDS ((uint64_t)TEX_CACHE_MAX * TEXD)
+/* the least size of PX_TEX, so renders that keep bringing new textures do not regrow it every time */
+#define TEX_ARENA_MIN ((uint64_t)64 << 20)
+/* slots of the residency table; it starts again when three quarters are taken */
+#define TEX_RES_CAP 4096u
 
 typedef struct GpuPrim {
-    double ea[3], eb[3], ec[3];
-    double area, bias, pad;
+    int64_t ec[3];
+    int32_t ea[3], eb[3];
+    float inv_area, bias, rw[3];
     int32_t x0, y0, x1, y1;
     uint32_t v[3], provoking;
-    uint32_t flags;  /* b0-2 top left edges, b3 group, b4 facing, b5 always front, b6 point */
+    uint32_t flags;  /* b0-2 top left edges, b3 group, b4 facing, b5 always front, b6 point, b7 flat depth,
+                      * b8 affine */
     uint32_t draw;
-    uint32_t pad2[6];
+    uint32_t pad;
 } GpuPrim;
 
-_Static_assert(sizeof(GpuPrim) == 160, "GpuPrim must match raster-head.glsl PrimRec");
+/* std430: the int64 array first, every other member 4 byte aligned, the size a multiple of 8 */
+_Static_assert(sizeof(GpuPrim) == 112, "GpuPrim must match raster-head.glsl PrimRec");
+_Static_assert(offsetof(GpuPrim, ea) == 24 && offsetof(GpuPrim, inv_area) == 48 && offsetof(GpuPrim, rw) == 56 &&
+               offsetof(GpuPrim, x0) == 68 && offsetof(GpuPrim, v) == 84 && offsetof(GpuPrim, flags) == 100,
+               "GpuPrim must match raster-head.glsl PrimRec");
 
 typedef struct RasterPush {
     uint32_t draw, tiles, width, height;
@@ -96,7 +109,7 @@ typedef struct Stage {
     uint32_t nsegs;
     const SGXVkPipeline **draw_pipe;  /* per draw, NULL for the cpu */
     bool *draw_unsup;                 /* per draw, the gpu path cannot take it */
-    Words draws, bins, tex;
+    Words draws, bins;
     const SGXTexture **slots;
     uint32_t nslots;
     uint32_t *tile_count, *tile_at;   /* per tile of the frame while binning a segment */
@@ -442,11 +455,13 @@ static void pack_prim(const PrimSetup *ps, GpuPrim *g)
         g->ea[i] = ps->ea[i];
         g->eb[i] = ps->eb[i];
         g->ec[i] = ps->ec[i];
+        g->rw[i] = ps->rw[i];
         g->v[i] = ps->v[i];
         g->flags |= ps->top_left[i] ? 1u << i : 0;
     }
-    g->area = ps->area;
+    g->inv_area = ps->inv_area;
     g->bias = ps->bias;
+    g->flags |= (ps->flat_z ? 1u << 7 : 0) | (ps->affine ? 1u << 8 : 0);
     g->x0 = ps->x0;
     g->y0 = ps->y0;
     g->x1 = ps->x1;
@@ -456,47 +471,100 @@ static void pack_prim(const PrimSetup *ps, GpuPrim *g)
     g->draw = ps->draw;
 }
 
-/* every decoded level of the slots' textures after their descriptors */
-static bool pack_textures(Stage *s)
+/* texel words of every face and level of a texture */
+static uint64_t texture_words(const SGXTexture *t)
 {
-    size_t at;
+    uint64_t n = 0;
 
-    if (!words_grow(&s->tex, (size_t)(s->nslots ? s->nslots : 1) * TEXD, &at)) {
+    for (uint32_t f = 0; f < t->faces && f < TEX_MAX_FACES; f++) {
+        for (uint32_t l = 0; l < t->levels && l < TEX_MAX_LEVELS; l++) {
+            uint64_t w = t->width >> l ? t->width >> l : 1, h = t->height >> l ? t->height >> l : 1;
+
+            n += w * h;
+        }
+    }
+    return n;
+}
+
+/*
+ * the slots' descriptors, and the texels of every slot texture the device does not hold yet (tex-arena.h).
+ * a texture becomes resident only once its upload is recorded, and any failure forgets them all
+ */
+static bool upload_textures(Stage *s)
+{
+    SGXVkPixel *px = s->px;
+    SGXVk *vk = px->vk;
+    SGXVkBuffer *b = &px->buf[PX_TEX];
+    uint64_t serials[TEX_CACHE_MAX], words[TEX_CACHE_MAX], end;
+    uint32_t base[TEX_CACHE_MAX], *desc;
+    bool fresh[TEX_CACHE_MAX], ok = true;
+
+    if (!px->tex.res && !sgx_vk_tex_arena_init(&px->tex, TEX_DESC_WORDS, TEX_RES_CAP)) {
+        snprintf(s->err, sizeof(s->err), "out of memory");
         return false;
     }
     for (uint32_t i = 0; i < s->nslots; i++) {
+        serials[i] = s->slots[i]->serial;
+        words[i] = texture_words(s->slots[i]);
+    }
+    if (sgx_vk_tex_arena_place(&px->tex, s->nslots, serials, words, b->size / 4, base, fresh, &end)) {
+        /* nothing is resident any more, so a larger buffer loses nothing */
+        uint64_t bytes = end * 4 > TEX_ARENA_MIN ? end * 4 : TEX_ARENA_MIN;
+
+        ok = sgx_vk_buffer_reserve(vk, b, bytes, s->err, sizeof(s->err));
+    }
+    if (ok && end > UINT32_MAX) {
+        snprintf(s->err, sizeof(s->err), "textures of %llu words do not fit the texel offsets",
+                 (unsigned long long)end);
+        ok = false;
+    }
+    desc = ok ? calloc((size_t)(s->nslots ? s->nslots : 1) * TEXD, sizeof(uint32_t)) : NULL;
+    if (ok && !desc) {
+        snprintf(s->err, sizeof(s->err), "out of memory");
+        ok = false;
+    }
+    for (uint32_t i = 0; ok && i < s->nslots; i++) {
         const SGXTexture *t = s->slots[i];
-        uint32_t d = i * TEXD;
+        uint32_t *d = desc + (size_t)i * TEXD, at = base[i];
         uint32_t flags = (t->filterable ? 1u : 0) | (t->min_linear ? 2u : 0) | (t->mag_linear ? 4u : 0) |
                          (t->mip_linear ? 8u : 0) | (t->mipmapped ? 16u : 0) |
                          (t->layout == TEXLAYOUT_CUBE ? 32u : 0);
-        uint32_t bias;
 
-        memcpy(&bias, &t->lod_bias, sizeof(bias));
-        s->tex.w[d] = t->width;
-        s->tex.w[d + 1] = t->height;
-        s->tex.w[d + 2] = t->levels;
-        s->tex.w[d + 3] = flags;
-        s->tex.w[d + 4] = t->wrap_s;
-        s->tex.w[d + 5] = t->wrap_t;
-        s->tex.w[d + 6] = bias;
-        for (uint32_t f = 0; f < t->faces && f < TEX_MAX_FACES; f++) {
-            for (uint32_t l = 0; l < t->levels && l < TEX_MAX_LEVELS; l++) {
+        d[0] = t->width;
+        d[1] = t->height;
+        d[2] = t->levels;
+        d[3] = flags;
+        d[4] = t->wrap_s;
+        d[5] = t->wrap_t;
+        memcpy(&d[6], &t->lod_bias, sizeof(d[6]));
+        /* faces and levels in the order texture_words counts them */
+        for (uint32_t f = 0; ok && f < t->faces && f < TEX_MAX_FACES; f++) {
+            for (uint32_t l = 0; ok && l < t->levels && l < TEX_MAX_LEVELS; l++) {
                 uint32_t w = t->width >> l ? t->width >> l : 1, h = t->height >> l ? t->height >> l : 1;
 
-                if (!t->data[f][l] || !words_grow(&s->tex, (size_t)w * h, &at)) {
-                    return false;
+                if (!t->data[f][l]) {
+                    snprintf(s->err, sizeof(s->err), "texture level %u of face %u has no texels", l, f);
+                    ok = false;
+                    break;
                 }
-                if (at > UINT32_MAX) {
-                    return false;
+                d[8 + f * TEX_MAX_LEVELS + l] = at;
+                if (fresh[i]) {
+                    ok = sgx_vk_upload(vk, b, (VkDeviceSize)at * 4, t->data[f][l], (size_t)w * h * 4, s->err,
+                                       sizeof(s->err));
                 }
-                /* words_grow may move the array, so the descriptor is written through it afterwards */
-                s->tex.w[d + 8 + f * TEX_MAX_LEVELS + l] = (uint32_t)at;
-                memcpy(s->tex.w + at, t->data[f][l], (size_t)w * h * sizeof(uint32_t));
+                at += w * h;
             }
         }
+        if (ok && fresh[i]) {
+            sgx_vk_tex_arena_commit(&px->tex, t->serial, base[i]);
+        }
     }
-    return true;
+    ok = ok && sgx_vk_upload(vk, b, 0, desc, (size_t)s->nslots * TEXD * 4, s->err, sizeof(s->err));
+    free(desc);
+    if (!ok) {
+        sgx_vk_tex_arena_reset(&px->tex);
+    }
+    return ok;
 }
 
 /* a gpu segment's tiles with their primitive lists, counting sorted from the setups' boxes */
@@ -605,7 +673,7 @@ static bool plan(Stage *s)
             return false;
         }
     }
-    return pack_textures(s);
+    return true;
 }
 
 /* the frame rows, depth and isp state of rows y0 to y1 onto the device */
@@ -748,12 +816,11 @@ static bool upload_static(Stage *s)
                                sizeof(s->err)) &&
          sgx_vk_buffer_reserve(vk, &b[PX_DRAWS], s->draws.n * 4, s->err, sizeof(s->err)) &&
          sgx_vk_buffer_reserve(vk, &b[PX_BINS], s->bins.n * 4, s->err, sizeof(s->err)) &&
-         sgx_vk_buffer_reserve(vk, &b[PX_TEX], s->tex.n * 4, s->err, sizeof(s->err)) &&
          sgx_vk_upload(vk, &b[PX_PRIMS], 0, prims, s->nsetups * sizeof(GpuPrim), s->err, sizeof(s->err)) &&
          sgx_vk_upload(vk, &b[PX_VERTS], 0, verts, (size_t)r->nverts * VSTRIDE * 4, s->err, sizeof(s->err)) &&
          sgx_vk_upload(vk, &b[PX_DRAWS], 0, s->draws.w, s->draws.n * 4, s->err, sizeof(s->err)) &&
          sgx_vk_upload(vk, &b[PX_BINS], 0, s->bins.w, s->bins.n * 4, s->err, sizeof(s->err)) &&
-         sgx_vk_upload(vk, &b[PX_TEX], 0, s->tex.w, s->tex.n * 4, s->err, sizeof(s->err));
+         upload_textures(s);
     free(prims);
     free(verts);
     return ok;
@@ -827,7 +894,6 @@ static void free_stage(Stage *s)
     free(s->draw_unsup);
     free(s->draws.w);
     free(s->bins.w);
-    free(s->tex.w);
     free(s->slots);
     free(s->tile_count);
     free(s->tile_at);
@@ -920,9 +986,11 @@ void sgx_vk_stage_run(Renderer *r, uint32_t y0, uint32_t y1)
             return;
         }
         if (!run_segments(&s, bins_head, &gpu_ran)) {
-            /* the device failed: the frame state is void, so the cpu draws everything again */
+            /* the device failed: the frame state and the resident textures are void, so the cpu draws
+             * everything again */
             note_error(r, "gpu: %s", s.err);
             sgx_vk_flush(s.px->vk, NULL, 0);
+            sgx_vk_tex_arena_reset(&s.px->tex);
             rerun = true;
         } else if (gpu_ran) {
             for (uint32_t d = 0; d < r->ndraws; d++) {

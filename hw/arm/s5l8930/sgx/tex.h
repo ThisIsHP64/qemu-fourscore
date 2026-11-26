@@ -41,6 +41,7 @@ typedef struct SGXTexture {
     uint32_t wrap_s, wrap_t, wrap_r;  /* 0 repeat, 1 mirrored repeat, 2 clamp to edge, 3 mirror once */
     float lod_bias;
     uint32_t *data[TEX_MAX_FACES][TEX_MAX_LEVELS];  /* decoded texels, one word each */
+    uint64_t serial;  /* unique to this decode for the life of the process, unlike the address of the struct */
 } SGXTexture;
 
 #define TEX_CACHE_MAX 1024
@@ -77,7 +78,7 @@ void sgx_tex_cache_free(SGXTexCache *c);
 const SGXTexture *sgx_tex_get(SGXTexCache *c, const uint32_t words[4], char *err, size_t errlen);
 
 /* log2 of a positive finite x, bit for bit the same as the gpu pixel stage's */
-double sgx_tex_log2(double x);
+float sgx_tex_log2f(float x);
 
 /* samples like the hardware's texture unit; out gets the result registers, count how many */
 bool sgx_tex_sample(const SGXTexture *t, const USSESampleRequest *req, uint32_t out[4], uint32_t *count);

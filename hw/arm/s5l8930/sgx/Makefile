@@ -9,8 +9,8 @@ GLSL = vk/glsl/usse-core.glsl vk/glsl/usse-alu.glsl vk/glsl/usse-int.glsl vk/gls
 # the embedded glsl lands where qemu's build puts it, so the include path is the same
 GLSL_H = gen/hw/arm/s5l8930/sgx-glsl.h
 ifeq ($(VULKAN),1)
-SRCS += vk/vk-context.c vk/vk-pixel.c vk/vk-stage.c vk/usse-shader.c
-HDRS += vk/vk-context.h vk/vk-pixel.h vk/vk-stage.h vk/usse-shader.h $(GLSL_H)
+SRCS += vk/vk-context.c vk/vk-pixel.c vk/vk-stage.c vk/usse-shader.c vk/tex-arena.c
+HDRS += vk/vk-context.h vk/vk-pixel.h vk/vk-stage.h vk/usse-shader.h vk/tex-arena.h $(GLSL_H)
 CFLAGS += -DCONFIG_SGX_VULKAN -Igen $(shell pkg-config --cflags vulkan shaderc)
 LIBS += $(shell pkg-config --libs vulkan shaderc)
 endif

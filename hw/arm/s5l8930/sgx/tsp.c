@@ -258,7 +258,7 @@ void tsp_resolve(Renderer *r, DrawState *ds)
 }
 
 /* component k of an entry's source at vertex v */
-static double source(const DrawState *ds, const TspEntry *e, const Vertex *v, uint32_t k)
+static float source(const DrawState *ds, const TspEntry *e, const Vertex *v, uint32_t k)
 {
     uint32_t off, size;
 
@@ -273,42 +273,68 @@ static double source(const DrawState *ds, const TspEntry *e, const Vertex *v, ui
         size = ds->layout.set_size[e->src];
     }
     if (k >= size || off + k - 4 >= MAX_VARYINGS) {
-        return k == 3 ? 1.0 : 0.0;
+        return k == 3 ? 1.0f : 0.0f;
     }
     return v->var[off + k - 4];
 }
 
-/* the perspective correct value at screen weights l, or the provoking vertex's for a flat input */
-static double interp(const DrawState *ds, const TspEntry *e, const Vertex *const v[3], const Vertex *flat,
-                     const double l[3], uint32_t k)
+/*
+ * the screen weights of one pixel with what perspective correction needs: iw is the interpolated 1 / w and
+ * inv_iw its inverse, both only for a primitive whose w differ. the gpu (raster-tsp.glsl) computes the same
+ * values with the same operations
+ */
+typedef struct Weights {
+    float l[3];
+    float iw, inv_iw;
+} Weights;
+
+__attribute__((optimize("fp-contract=off")))
+static void weights(const PrimSetup *ps, const float l[3], Weights *w)
 {
-    double iw, sum;
+    memcpy(w->l, l, sizeof(w->l));
+    w->iw = l[0] * ps->rw[0] + l[1] * ps->rw[1] + l[2] * ps->rw[2];
+    w->inv_iw = ps->affine || w->iw == 0.0f ? 0.0f : 1.0f / w->iw;
+}
+
+/* the value at the pixel: affine when the vertices' w are equal, perspective correct otherwise, or the
+ * provoking vertex's for a flat input */
+__attribute__((optimize("fp-contract=off")))
+static float interp(const DrawState *ds, const TspEntry *e, const Vertex *const v[3], const Vertex *flat,
+                    const PrimSetup *ps, const Weights *w, uint32_t k)
+{
+    const float *l = w->l;
+    float a0, a1, a2;
 
     if (e->flat) {
         return source(ds, e, flat, k);
     }
-    iw = l[0] / v[0]->w + l[1] / v[1]->w + l[2] / v[2]->w;
-    if (iw == 0.0) {
-        return 0.0;
+    a0 = source(ds, e, v[0], k);
+    a1 = source(ds, e, v[1], k);
+    a2 = source(ds, e, v[2], k);
+    if (ps->affine) {
+        return l[0] * a0 + l[1] * a1 + l[2] * a2;
     }
-    sum = l[0] * source(ds, e, v[0], k) / v[0]->w + l[1] * source(ds, e, v[1], k) / v[1]->w +
-          l[2] * source(ds, e, v[2], k) / v[2]->w;
-    return sum / iw;
+    if (w->iw == 0.0f) {
+        return 0.0f;
+    }
+    return (l[0] * (a0 * ps->rw[0]) + l[1] * (a1 * ps->rw[1]) + l[2] * (a2 * ps->rw[2])) * w->inv_iw;
 }
 
-static uint32_t c10(double v)
+__attribute__((optimize("fp-contract=off")))
+static uint32_t c10(float v)
 {
-    double val = v * 255.0 + 0.5;
+    float val = v * 255.0f + 0.5f;
 
     /* 255 is 1.0; the iterator saturates at the top of the 10 bit range's positive half */
-    return val < 0.0 ? 0 : (val > 510.0 ? 510 : (uint32_t)val);
+    return val < 0.0f ? 0 : (val > 510.0f ? 510 : (uint32_t)val);
 }
 
-static uint32_t u8(double v)
+__attribute__((optimize("fp-contract=off")))
+static uint32_t u8(float v)
 {
-    double val = v * 255.0 + 0.5;
+    float val = v * 255.0f + 0.5f;
 
-    return val < 0.0 ? 0 : (val > 255.0 ? 255 : (uint32_t)val);
+    return val < 0.0f ? 0 : (val > 255.0f ? 255 : (uint32_t)val);
 }
 
 static bool put(USSEState *st, uint32_t *reg, uint32_t value)
@@ -321,40 +347,44 @@ static bool put(USSEState *st, uint32_t *reg, uint32_t value)
 }
 
 /* the plane through the triangle's window depths: a, b and c of z = a x + b y + c */
-static void depth_plane(const Vertex *const v[3], double out[4])
+__attribute__((optimize("fp-contract=off")))
+static void depth_plane(const Vertex *const v[3], float out[4])
 {
-    double x1 = (double)v[1]->x - v[0]->x, y1 = (double)v[1]->y - v[0]->y, z1 = (double)v[1]->z - v[0]->z;
-    double x2 = (double)v[2]->x - v[0]->x, y2 = (double)v[2]->y - v[0]->y, z2 = (double)v[2]->z - v[0]->z;
-    double det = x1 * y2 - x2 * y1;
+    float x1 = v[1]->x - v[0]->x, y1 = v[1]->y - v[0]->y, z1 = v[1]->z - v[0]->z;
+    float x2 = v[2]->x - v[0]->x, y2 = v[2]->y - v[0]->y, z2 = v[2]->z - v[0]->z;
+    float det = x1 * y2 - x2 * y1;
 
-    out[0] = det != 0.0 ? (z1 * y2 - z2 * y1) / det : 0.0;
-    out[1] = det != 0.0 ? (x1 * z2 - x2 * z1) / det : 0.0;
+    out[0] = det != 0.0f ? (z1 * y2 - z2 * y1) / det : 0.0f;
+    out[1] = det != 0.0f ? (x1 * z2 - x2 * z1) / det : 0.0f;
     out[2] = v[0]->z - out[0] * v[0]->x - out[1] * v[0]->y;
-    out[3] = 1.0;
+    out[3] = 1.0f;
 }
 
 /* the window position at screen weights l (taken at the pixel centre), as the pixel's corner in viewport pixels */
-static void position(const Vertex *const v[3], const double l[3], double scale, double out[4])
+__attribute__((optimize("fp-contract=off")))
+static void position(const Vertex *const v[3], const Weights *w, float scale, float out[4])
 {
-    out[0] = floor((l[0] * v[0]->x + l[1] * v[1]->x + l[2] * v[2]->x) / scale);
-    out[1] = floor((l[0] * v[0]->y + l[1] * v[1]->y + l[2] * v[2]->y) / scale);
+    const float *l = w->l;
+
+    out[0] = floorf((l[0] * v[0]->x + l[1] * v[1]->x + l[2] * v[2]->x) / scale);
+    out[1] = floorf((l[0] * v[0]->y + l[1] * v[1]->y + l[2] * v[2]->y) / scale);
     out[2] = l[0] * v[0]->z + l[1] * v[1]->z + l[2] * v[2]->z;
-    out[3] = l[0] / v[0]->w + l[1] / v[1]->w + l[2] / v[2]->w;
+    out[3] = w->iw;
 }
 
 static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const v[3], const Vertex *flat,
-                    const double l[3], double scale, USSEState *st, uint32_t *reg)
+                    const PrimSetup *ps, const Weights *w, float scale, USSEState *st, uint32_t *reg)
 {
-    double val[4] = { 0 };
+    float val[4] = { 0 };
 
     if (e->src == SRC_DEPTH_PLANE || e->src == SRC_POSITION) {
         if (e->src == SRC_DEPTH_PLANE) {
             depth_plane(v, val);
         } else {
-            position(v, l, scale, val);
+            position(v, w, scale, val);
         }
         for (uint32_t k = 0; k < e->comps; k++) {
-            if (!put(st, reg, float_bits((float)val[k]))) {
+            if (!put(st, reg, float_bits(val[k]))) {
                 return false;
             }
         }
@@ -362,7 +392,7 @@ static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const 
     }
 
     for (uint32_t k = 0; k < e->comps; k++) {
-        val[k] = interp(ds, e, v, flat, l, k);
+        val[k] = interp(ds, e, v, flat, ps, w, k);
     }
     switch (e->fmt) {
     case ITER_U8:
@@ -379,8 +409,8 @@ static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const 
         return e->comps < 4 || put(st, reg, c10(val[3]));
     case ITER_F16:
         for (uint32_t k = 0; k < e->comps; k += 2) {
-            uint32_t lo = usse_f32_to_f16((float)val[k], true);
-            uint32_t hi = k + 1 < e->comps ? usse_f32_to_f16((float)val[k + 1], true) : 0;
+            uint32_t lo = usse_f32_to_f16(val[k], true);
+            uint32_t hi = k + 1 < e->comps ? usse_f32_to_f16(val[k + 1], true) : 0;
 
             if (!put(st, reg, lo | hi << 16)) {
                 return false;
@@ -389,7 +419,7 @@ static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const 
         return true;
     default:
         for (uint32_t k = 0; k < e->comps; k++) {
-            if (!put(st, reg, float_bits((float)val[k]))) {
+            if (!put(st, reg, float_bits(val[k]))) {
                 return false;
             }
         }
@@ -397,12 +427,18 @@ static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const 
     }
 }
 
-bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double bary[USSE_QUAD][3],
-                   USSEState *lanes[USSE_QUAD])
+__attribute__((optimize("fp-contract=off")))
+bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const PrimSetup *ps,
+                   const float bary[USSE_QUAD][3], USSEState *lanes[USSE_QUAD])
 {
     const Vertex *v[3] = { &r->verts[p->v[0]], &r->verts[p->v[1]], &r->verts[p->v[2]] };
     const Vertex *flat = &r->verts[p->provoking];
     uint32_t reg[USSE_QUAD] = { 0 };
+    Weights w[USSE_QUAD];
+
+    for (uint32_t l = 0; l < USSE_QUAD; l++) {
+        weights(ps, bary[l], &w[l]);
+    }
 
     bool sprite_set0 = p->point && ds->layout.psize >= 0;
 
@@ -421,7 +457,7 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double
         }
         if (!e->sample) {
             for (uint32_t l = 0; l < USSE_QUAD; l++) {
-                if (lanes[l] && !iterate(ds, e, v, flat, bary[l], r->scale, lanes[l], &reg[l])) {
+                if (lanes[l] && !iterate(ds, e, v, flat, ps, &w[l], r->scale, lanes[l], &reg[l])) {
                     note_error(r, "pixel inputs overflow the primary attributes");
                     return false;
                 }
@@ -434,20 +470,20 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double
         float coord[USSE_QUAD][3] = { { 0 } };
 
         for (uint32_t l = 0; l < USSE_QUAD; l++) {
-            double c[4] = { 0, 0, 0, 1 };
+            float c[4] = { 0, 0, 0, 1 };
 
             for (uint32_t k = 0; k < ce.comps; k++) {
-                c[k] = interp(ds, &ce, v, flat, bary[l], k);
+                c[k] = interp(ds, &ce, v, flat, ps, &w[l], k);
             }
             if (e->projected && ce.comps > 1) {
-                double q = c[ce.comps - 1];
+                float q = c[ce.comps - 1];
 
                 for (uint32_t k = 0; k + 1 < ce.comps; k++) {
-                    c[k] = q != 0.0 ? c[k] / q : 0.0;
+                    c[k] = q != 0.0f ? c[k] / q : 0.0f;
                 }
             }
             for (uint32_t k = 0; k < 3; k++) {
-                coord[l][k] = (float)c[k];
+                coord[l][k] = c[k];
             }
         }
         for (uint32_t l = 0; l < USSE_QUAD; l++) {

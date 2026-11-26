@@ -312,6 +312,10 @@ static void test_store_reuse(void)
     g_assert_true(a == b);
     put32(0, 0xff445566);
     g_assert_cmphex(stored_texel(store, &c), ==, 0xff445566);
+    /* the gpu stage keeps textures on the device by serial: a hit keeps it, a rewrite gets a new one */
+    g_assert_cmpuint(a->serial, !=, 0);
+    g_assert_cmpuint(b->serial, ==, a->serial);
+    g_assert_cmpuint(c->serial, !=, a->serial);
     sgx_tex_store_counts(store, &hits, &misses);
     g_assert_cmpuint(hits, ==, 1);
     g_assert_cmpuint(misses, ==, 2);

@@ -7,8 +7,8 @@
  * of a draw: each workgroup takes a tile and walks the primitives binned to it in submission order.
  *
  * every value that decides a pixel is computed with the same ieee operations as the c code: precise keeps the
- * compiler from fusing or reordering them, doubles carry the edge, depth and attribute maths, and the one
- * float division of the texture unit goes through usse_div
+ * compiler from fusing or reordering them, the edge functions are exact 64 bit integers, everything else is
+ * single precision, and every float division goes through usse_div
  */
 
 layout(local_size_x = 256) in;
@@ -23,17 +23,17 @@ layout(std430, binding = 2) buffer Isp { uint ispbuf[]; };
 
 /* a primitive as isp_setup leaves it (render-internal.h PrimSetup), packed by vk-stage.c */
 struct PrimRec {
-    double ea[3];
-    double eb[3];
-    double ec[3];
-    double area;
-    double bias;
-    double pad;
+    int64_t ec[3];
+    int ea[3];       /* e_i = ea X + eb Y + ec at X, Y in 1/256 pixel */
+    int eb[3];
+    float inv_area;
+    float bias;
+    float rw[3];     /* 1 / w of each vertex */
     int x0, y0, x1, y1;
     uint v0, v1, v2, provoking;
-    uint flags;  /* b0-2 top left edges, b3 group, b4 facing, b5 always front, b6 point */
+    uint flags;  /* b0-2 top left edges, b3 group, b4 facing, b5 always front, b6 point, b7 flat depth, b8 affine */
     uint draw;
-    uint pad2[6];
+    uint pad;
 };
 layout(std430, binding = 3) readonly buffer Prims { PrimRec prims[]; };
 
@@ -80,6 +80,39 @@ layout(push_constant) uniform Push {
 
 /* from the usse library, which comes after this part */
 float usse_div(float a, float b);
+
+/*
+ * an int64 to float rounded to nearest even, as the host's conversion does; spelled out in integers so the
+ * result does not depend on how a driver lowers the 64 bit conversion. |v| stays below 2^62 here
+ */
+float i64_to_f32(int64_t v)
+{
+    if (v == 0l) {
+        return 0.0;
+    }
+    uint sign = v < 0l ? 0x80000000u : 0u;
+    uint64_t m = uint64_t(v < 0l ? -v : v);
+    uint hi = uint(m >> 32), lo = uint(m);
+    int msb = hi != 0u ? 32 + findMSB(hi) : findMSB(lo);
+    uint sig;
+
+    if (msb <= 23) {
+        sig = lo << uint(23 - msb);
+    } else {
+        int sh = msb - 23;
+        uint64_t q = m >> sh, rem = m & ((uint64_t(1) << sh) - uint64_t(1)), half_ = uint64_t(1) << (sh - 1);
+
+        if (rem > half_ || (rem == half_ && (q & uint64_t(1)) != uint64_t(0))) {
+            q++;
+        }
+        if (q == uint64_t(1u << 24)) {
+            q >>= 1;
+            msb++;
+        }
+        sig = uint(q);
+    }
+    return uintBitsToFloat(sign | uint(msb + 127) << 23 | (sig & 0x7fffffu));
+}
 
 /* a float to int as the host's conversion gives it: out of range and nan become INT_MIN (x86 cvttss2si) */
 int host_f2i(float f)
@@ -191,38 +224,43 @@ uint cube_face(vec3 dir, out float s, out float t, out float major)
     return face;
 }
 
-/* tex.c sgx_tex_log2, operation for operation with the same constants */
-const double LN1P_COEF[12] = double[12](
-    1.0LF, -0.5LF, 0.33333333333333331LF, -0.25LF,
-    0.20000000000000001LF, -0.16666666666666666LF, 0.14285714285714285LF, -0.125LF,
-    0.1111111111111111LF, -0.10000000000000001LF, 0.090909090909090912LF, -0.083333333333333329LF);
-const double LOG2_INVC[16] = double[16](
-    0.96969696969696972LF, 0.91428571428571426LF, 0.86486486486486491LF, 0.82051282051282048LF,
-    0.78048780487804881LF, 0.7441860465116279LF, 0.71111111111111114LF, 0.68085106382978722LF,
-    0.65306122448979587LF, 0.62745098039215685LF, 0.60377358490566035LF, 0.58181818181818179LF,
-    0.56140350877192979LF, 0.5423728813559322LF, 0.52459016393442626LF, 0.50793650793650791LF);
-const double LOG2_LOGC[16] = double[16](
-    0.03077165866675366LF, 0.089612158689687166LF, 0.14518200984449783LF, 0.19782574332991992LF,
-    0.24783616390458121LF, 0.2954642128938359LF, 0.34092658697059319LF, 0.38441169891033206LF,
-    0.42608439531090014LF, 0.46608972992459924LF, 0.50455601075239531LF, 0.54159728243274441LF,
-    0.57731536503482361LF, 0.61180154110599294LF, 0.6451379613735847LF, 0.67739882359180614LF);
+/* tex.c sgx_tex_log2f, operation for operation with the same constants as float bits */
+const uint LOG2_INVC[16] = uint[16](
+    0x3f783e10u, 0x3f6a0ea1u, 0x3f5d67c9u, 0x3f520d21u, 0x3f47ce0cu, 0x3f3e82fau, 0x3f360b61u, 0x3f2e4c41u,
+    0x3f272f05u, 0x3f20a0a1u, 0x3f1a90e8u, 0x3f14f209u, 0x3f0fb824u, 0x3f0ad8f3u, 0x3f064b8au, 0x3f020821u);
+const uint LOG2_LOGC[16] = uint[16](
+    0x3cfc14c8u, 0x3db78694u, 0x3e14aa96u, 0x3e4a92d4u, 0x3e7dc8c6u, 0x3e974716u, 0x3eae8dedu, 0x3ec4d19du,
+    0x3eda27bdu, 0x3eeea34fu, 0x3f012a95u, 0x3f0aa61fu, 0x3f13caf0u, 0x3f1c9f07u, 0x3f2527c4u, 0x3f2d6a01u);
+const uint LOG2_LN2INV = 0x3fb8aa3bu;
+const uint LN1P_COEF[5] = uint[5](0x3f800000u, 0xbf000000u, 0x3eaaaaabu, 0xbe800000u, 0x3e4ccccdu);
 
-double tex_log2(double x)
+float tex_log2f(float x)
 {
+    uint b = floatBitsToUint(x);
     int e;
-    precise double m = frexp(x, e) * 2.0LF;
-    precise double p = 0.0LF;
 
-    e--;
-    if (m == 1.0LF) {
-        return double(e);
+    if ((b >> 23) == 0u) {
+        precise float n = x * 8388608.0;
+
+        b = floatBitsToUint(n);
+        e = int(b >> 23) - 150;
+    } else {
+        e = int(b >> 23) - 127;
     }
-    int j = int((m - 1.0LF) * 16.0LF);
-    precise double z = m * LOG2_INVC[j] - 1.0LF;
-    for (int n = 11; n >= 0; n--) {
-        p = p * z + LN1P_COEF[n];
+    uint frac = b & 0x7fffffu;
+
+    if (frac == 0u) {
+        return float(e);
     }
-    precise double r = double(e) + (LOG2_LOGC[j] + p * z) * 1.4426950408889634LF;
+    uint j = frac >> 19;
+    float m = uintBitsToFloat(frac | 0x3f800000u);
+    precise float z = m * uintBitsToFloat(LOG2_INVC[j]) - 1.0;
+    precise float p = uintBitsToFloat(LN1P_COEF[4]);
+
+    for (int n = 3; n >= 0; n--) {
+        p = p * z + uintBitsToFloat(LN1P_COEF[n]);
+    }
+    precise float r = float(e) + (uintBitsToFloat(LOG2_LOGC[j]) + p * z) * uintBitsToFloat(LOG2_LN2INV);
     return r;
 }
 
@@ -245,24 +283,27 @@ bool tex_sample(uint slot, uint dim, vec3 coord, int lod_mode, float lod, float 
         face = cube_face(coord, s, tt, major);
         scale = usse_div(0.5, major);
     }
+    bool lod_matters = ((flags & TF_MIPMAPPED) != 0u && levels > 1u) ||
+                       ((flags & TF_MIN_LINEAR) != 0u) != ((flags & TF_MAG_LINEAR) != 0u);
+
     if (lod_mode == 2) {
         lambda = lod;
-    } else if (has_grad) {
+    } else if (has_grad && lod_matters) {
         precise float ax = grad[0] * scale * float(tex[d]);
         precise float ay = grad[1] * scale * float(tex[d + 1u]);
         precise float bx = grad[3] * scale * float(tex[d]);
         precise float by = grad[4] * scale * float(tex[d + 1u]);
-        precise double dx2 = double(ax) * double(ax) + double(ay) * double(ay);
-        precise double dy2 = double(bx) * double(bx) + double(by) * double(by);
-        double rho2 = dx2 > dy2 ? dx2 : dy2;
+        precise float dx2 = ax * ax + ay * ay;
+        precise float dy2 = bx * bx + by * by;
+        float rho2 = dx2 > dy2 ? dx2 : dy2;
 
-        if (!(rho2 > 0.0LF)) {
+        if (!(rho2 > 0.0)) {
             lambda = -1000.0;
         } else if (isinf(rho2)) {
             lambda = 1000.0;
         } else {
-            precise double half_log = 0.5LF * tex_log2(rho2);
-            lambda = float(half_log);
+            precise float half_log = 0.5 * tex_log2f(rho2);
+            lambda = half_log;
         }
     }
     precise float extra = uintBitsToFloat(tex[d + 6u]) + (lod_mode == 1 ? lod : 0.0);

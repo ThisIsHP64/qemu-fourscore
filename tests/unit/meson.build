@@ -44,6 +44,7 @@ tests = {
   'test-sgx-usse': ['../../hw/arm/s5l8930/sgx/usse-decode.c', '../../hw/arm/s5l8930/sgx/usse-alu.c', '../../hw/arm/s5l8930/sgx/usse-int.c', '../../hw/arm/s5l8930/sgx/usse-flow.c'],
   'test-sgx-pds': ['../../hw/arm/s5l8930/sgx/pds-exec.c'],
   'test-sgx-pbe': ['../../hw/arm/s5l8930/sgx/pbe.c', '../../hw/arm/s5l8930/sgx/bif.c'],
+  'test-sgx-tex-arena': ['../../hw/arm/s5l8930/sgx/vk/tex-arena.c'],
   'test-sgx-tex': ['../../hw/arm/s5l8930/sgx/tex.c', '../../hw/arm/s5l8930/sgx/usse-decode.c', '../../hw/arm/s5l8930/sgx/usse-alu.c', '../../hw/arm/s5l8930/sgx/usse-int.c', '../../hw/arm/s5l8930/sgx/usse-flow.c'],
   'test-sgx-render': ['../../hw/arm/s5l8930/sgx/render.c', '../../hw/arm/s5l8930/sgx/zls.c', '../../hw/arm/s5l8930/sgx/bif.c', '../../hw/arm/s5l8930/sgx/xfer.c', '../../hw/arm/s5l8930/sgx/job.c', '../../hw/arm/s5l8930/sgx/vdm.c',
                       '../../hw/arm/s5l8930/sgx/vertex.c', '../../hw/arm/s5l8930/sgx/tsp.c',
@@ -141,7 +142,7 @@ endif
 if is_variable('sgx_vulkan_found') and sgx_vulkan_found
   tests += {
     'test-sgx-vk': ['../../hw/arm/s5l8930/sgx/vk/vk-context.c', '../../hw/arm/s5l8930/sgx/vk/vk-pixel.c',
-                    sgx_vulkan],
+                    '../../hw/arm/s5l8930/sgx/vk/tex-arena.c', sgx_vulkan],
     'test-sgx-render-vk': ['../../hw/arm/s5l8930/sgx/render.c', '../../hw/arm/s5l8930/sgx/zls.c',
                            '../../hw/arm/s5l8930/sgx/bif.c', '../../hw/arm/s5l8930/sgx/xfer.c',
                            '../../hw/arm/s5l8930/sgx/job.c', '../../hw/arm/s5l8930/sgx/vdm.c',
@@ -152,7 +153,7 @@ if is_variable('sgx_vulkan_found') and sgx_vulkan_found
                            '../../hw/arm/s5l8930/sgx/usse-int.c', '../../hw/arm/s5l8930/sgx/usse-flow.c',
                            '../../hw/arm/s5l8930/sgx/vk/vk-context.c', '../../hw/arm/s5l8930/sgx/vk/vk-pixel.c',
                            '../../hw/arm/s5l8930/sgx/vk/vk-stage.c', '../../hw/arm/s5l8930/sgx/vk/usse-shader.c',
-                           sgx_glsl_h, sgx_vulkan],
+                           '../../hw/arm/s5l8930/sgx/vk/tex-arena.c', sgx_glsl_h, sgx_vulkan],
     'test-sgx-usse-glsl': ['../../hw/arm/s5l8930/sgx/vk/vk-context.c', '../../hw/arm/s5l8930/sgx/vk/usse-shader.c',
                            '../../hw/arm/s5l8930/sgx/usse-decode.c', '../../hw/arm/s5l8930/sgx/usse-alu.c',
                            '../../hw/arm/s5l8930/sgx/usse-int.c', '../../hw/arm/s5l8930/sgx/usse-flow.c',

@@ -127,33 +127,39 @@ void usse_exec_sop2(uvec2 w)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         int s1[4], s2[4], res[4];
 
-        if (!fetch_color(src1, usse_repeat_offset(rep, 2, n), s1) ||
-            !fetch_color(src2, usse_repeat_offset(rep, 3, n), s2)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
+        if (go) {
+            if (!fetch_color(src1, usse_repeat_offset(rep, 2, n), s1) ||
+                !fetch_color(src2, usse_repeat_offset(rep, 3, n), s2)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            }
         }
-        if (l1(w, 20)) {
+        if (go) {
+            if (l1(w, 20)) {
+                for (int i = 0; i < 3; i++) {
+                    s1[i] = 255 - s1[i];
+                }
+            }
+            if (l1(w, 15)) {
+                s1[3] = 255 - s1[3];
+            }
             for (int i = 0; i < 3; i++) {
-                s1[i] = 255 - s1[i];
-            }
-        }
-        if (l1(w, 15)) {
-            s1[3] = 255 - s1[3];
-        }
-        for (int i = 0; i < 3; i++) {
-            int f1, f2;
+                int f1 = 0, f2 = 0;
 
-            if (!sop2_factor(c1 & 7u, (c1 >> 3) != 0u, s1[i], s2[i], s1[3], s2[3], f1) ||
-                !sop2_factor(c2 & 7u, (c2 >> 3) != 0u, s1[i], s2[i], s1[3], s2[3], f2)) {
-                usse_fail(USSE_ERR_UNSUPPORTED);
-                return;
+                if (go && (!sop2_factor(c1 & 7u, (c1 >> 3) != 0u, s1[i], s2[i], s1[3], s2[3], f1) ||
+                           !sop2_factor(c2 & 7u, (c2 >> 3) != 0u, s1[i], s2[i], s1[3], s2[3], f2))) {
+                    usse_fail(USSE_ERR_UNSUPPORTED);
+                    go = false;
+                }
+                res[i] = sop_apply(cop, s1[i], f1, s2[i], f2);
             }
-            res[i] = sop_apply(cop, s1[i], f1, s2[i], f2);
         }
-        {
+        if (go) {
             int f1, f2;
 
             sop2_factor(amap[a1 & 3u], (a1 >> 2) != 0u, 0, 0, s1[3], s2[3], f1);
@@ -162,10 +168,10 @@ void usse_exec_sop2(uvec2 w)
             if (l1(w, 14)) {
                 res[3] = -res[3];
             }
-        }
-        if (!store_color(dst, usse_repeat_offset(rep, 0, n), res, 0xfu)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
+            if (!store_color(dst, usse_repeat_offset(rep, 0, n), res, 0xfu)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            }
         }
     }
 }
@@ -330,46 +336,51 @@ void usse_exec_ima8(uvec2 w)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         int s0[4], s1[4], s2[4], res[4];
 
-        if (!fetch_ima8(src0, usse_repeat_offset(rep, 1, n), s0) ||
-            !fetch_ima8(src1, usse_repeat_offset(rep, 2, n), s1) ||
-            !fetch_ima8(src2, usse_repeat_offset(rep, 3, n), s2)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        if (h1(w, 3)) {
-            for (int i = 0; i < 4; i++) {
-                s0[i] = -s0[i];
-            }
-        }
-        for (int i = 0; i < 3; i++) {
-            uint c0sel = hi_bits(w, 20, 21);
-            int c0 = c0sel == 0u ? s0[i] : (c0sel == 1u ? s1[i] : (c0sel == 2u ? s0[3] : s1[3]));
-            int c1 = h1(w, 5) ? s1[3] : s1[i], c2 = h1(w, 4) ? s2[3] : s2[i];
+        if (go) {
+            if (!fetch_ima8(src0, usse_repeat_offset(rep, 1, n), s0) ||
+                !fetch_ima8(src1, usse_repeat_offset(rep, 2, n), s1) ||
+                !fetch_ima8(src2, usse_repeat_offset(rep, 3, n), s2)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            } else {
+                if (h1(w, 3)) {
+                    for (int i = 0; i < 4; i++) {
+                        s0[i] = -s0[i];
+                    }
+                }
+                for (int i = 0; i < 3; i++) {
+                    uint c0sel = hi_bits(w, 20, 21);
+                    int c0 = c0sel == 0u ? s0[i] : (c0sel == 1u ? s1[i] : (c0sel == 2u ? s0[3] : s1[3]));
+                    int c1 = h1(w, 5) ? s1[3] : s1[i], c2 = h1(w, 4) ? s2[3] : s2[i];
 
-            c0 = h1(w, 10) ? 255 - c0 : c0;
-            c1 = h1(w, 24) ? 255 - c1 : c1;
-            c2 = h1(w, 15) ? 255 - c2 : c2;
-            res[i] = fpma ? mul255(c1, c2) + c0 : c0 * c1 + c2;
-        }
-        {
-            int a0 = h1(w, 9) ? s1[3] : s0[3], a1 = s1[3], a2 = s2[3];
+                    c0 = h1(w, 10) ? 255 - c0 : c0;
+                    c1 = h1(w, 24) ? 255 - c1 : c1;
+                    c2 = h1(w, 15) ? 255 - c2 : c2;
+                    res[i] = fpma ? mul255(c1, c2) + c0 : c0 * c1 + c2;
+                }
+                {
+                    int a0 = h1(w, 9) ? s1[3] : s0[3], a1 = s1[3], a2 = s2[3];
 
-            a0 = h1(w, 6) ? 255 - a0 : a0;
-            a1 = h1(w, 7) ? 255 - a1 : a1;
-            a2 = h1(w, 8) ? 255 - a2 : a2;
-            res[3] = fpma ? mul255(a1, a2) + a0 : a0 * a1 + a2;
-        }
-        if (!h1(w, 11) && !dst.c10) {
-            for (int i = 0; i < 4; i++) {
-                res[i] &= 0xff;
+                    a0 = h1(w, 6) ? 255 - a0 : a0;
+                    a1 = h1(w, 7) ? 255 - a1 : a1;
+                    a2 = h1(w, 8) ? 255 - a2 : a2;
+                    res[3] = fpma ? mul255(a1, a2) + a0 : a0 * a1 + a2;
+                }
+                if (!h1(w, 11) && !dst.c10) {
+                    for (int i = 0; i < 4; i++) {
+                        res[i] &= 0xff;
+                    }
+                }
+                if (!store_color(dst, usse_repeat_offset(rep, 0, n), res, 0xfu)) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
             }
-        }
-        if (!store_color(dst, usse_repeat_offset(rep, 0, n), res, 0xfu)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
         }
     }
 }
@@ -404,28 +415,33 @@ void usse_exec_ima16(uvec2 w)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         uint a, b, c;
         int r;
 
-        if (!usse_read(src0, usse_repeat_offset(rep, 1, n), a) ||
-            !usse_read(src1, usse_repeat_offset(rep, 2, n), b) ||
-            !usse_read(src2, usse_repeat_offset(rep, 3, n), c)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        int x = sgn ? sign_extend_bits(a & 0xffffu, 16) : int(a & 0xffffu);
-        int y = ima16_value(b, hi_bits(w, 6, 7), h1(w, 20), sgn, src1.bank == BANK_IMM);
-        int z = ima16_value(c, hi_bits(w, 8, 9), h1(w, 5), sgn, src2.bank == BANK_IMM);
+        if (go) {
+            if (!usse_read(src0, usse_repeat_offset(rep, 1, n), a) ||
+                !usse_read(src1, usse_repeat_offset(rep, 2, n), b) ||
+                !usse_read(src2, usse_repeat_offset(rep, 3, n), c)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            } else {
+                int x = sgn ? sign_extend_bits(a & 0xffffu, 16) : int(a & 0xffffu);
+                int y = ima16_value(b, hi_bits(w, 6, 7), h1(w, 20), sgn, src1.bank == BANK_IMM);
+                int z = ima16_value(c, hi_bits(w, 8, 9), h1(w, 5), sgn, src2.bank == BANK_IMM);
 
-        r = x * y + (h1(w, 21) ? -z : z);
-        if (sat) {
-            r = sgn ? clampi(r, -32768, 32767) : clampi(r, 0, 65535);
-        }
-        r = sgn ? sign_extend_bits(uint(r) & 0xffffu, 16) : (r & 0xffff);
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), uint(r))) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
+                r = x * y + (h1(w, 21) ? -z : z);
+                if (sat) {
+                    r = sgn ? clampi(r, -32768, 32767) : clampi(r, 0, 65535);
+                }
+                r = sgn ? sign_extend_bits(uint(r) & 0xffffu, 16) : (r & 0xffff);
+                if (!usse_write(dst, usse_repeat_offset(rep, 0, n), uint(r))) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
+            }
         }
     }
 }
@@ -446,46 +462,51 @@ void usse_exec_imae(uvec2 w)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         uint a, b, c;
         int64_t x, y, z, r;
 
-        if (!usse_read(src0, usse_repeat_offset(rep, 1, n), a) ||
-            !usse_read(src1, usse_repeat_offset(rep, 2, n), b) ||
-            !usse_read(src2, usse_repeat_offset(rep, 3, n), c)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        a = h1(w, 24) ? a >> 16 : a & 0xffffu;
-        x = sgn ? int64_t(sign_extend_bits(a, 16)) : int64_t(a);
-        if (src1.bank == BANK_IMM) {
-            y = sgn ? int64_t(sign_extend_bits(b & 0x7fu, 7)) : int64_t(b & 0x7fu);
-        } else {
-            b = h1(w, 21) ? b >> 16 : b & 0xffffu;
-            y = sgn ? int64_t(sign_extend_bits(b, 16)) : int64_t(b);
-        }
-        if (src2.bank == BANK_IMM) {
-            z = t2 != 0u ? int64_t(sign_extend_bits(c & 0x7fu, 7)) : int64_t(c & 0x7fu);
-        } else if (t2 == 2u) {
-            z = sgn ? int64_t(int(c)) : int64_t(c);
-        } else {
-            c = h1(w, 20) ? c >> 16 : c & 0xffffu;
-            z = t2 == 1u ? int64_t(sign_extend_bits(c, 16)) : int64_t(c);
-        }
-        r = x * y + z + (h1(w, 9) ? int64_t(usse_regs[USSE_I + ci] & 1u) : int64_t(0));
-        if (h1(w, 8)) {
-            usse_regs[USSE_I + ci] = uint(uint64_t(r) >> 32) & 1u;
-        }
-        if (sat) {
-            if (sgn) {
-                r = r < int64_t(-2147483648l) ? int64_t(-2147483648l) : (r > int64_t(2147483647l) ? int64_t(2147483647l) : r);
+        if (go) {
+            if (!usse_read(src0, usse_repeat_offset(rep, 1, n), a) ||
+                !usse_read(src1, usse_repeat_offset(rep, 2, n), b) ||
+                !usse_read(src2, usse_repeat_offset(rep, 3, n), c)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
             } else {
-                r = r < int64_t(0) ? int64_t(0) : (r > int64_t(4294967295l) ? int64_t(4294967295l) : r);
+                a = h1(w, 24) ? a >> 16 : a & 0xffffu;
+                x = sgn ? int64_t(sign_extend_bits(a, 16)) : int64_t(a);
+                if (src1.bank == BANK_IMM) {
+                    y = sgn ? int64_t(sign_extend_bits(b & 0x7fu, 7)) : int64_t(b & 0x7fu);
+                } else {
+                    b = h1(w, 21) ? b >> 16 : b & 0xffffu;
+                    y = sgn ? int64_t(sign_extend_bits(b, 16)) : int64_t(b);
+                }
+                if (src2.bank == BANK_IMM) {
+                    z = t2 != 0u ? int64_t(sign_extend_bits(c & 0x7fu, 7)) : int64_t(c & 0x7fu);
+                } else if (t2 == 2u) {
+                    z = sgn ? int64_t(int(c)) : int64_t(c);
+                } else {
+                    c = h1(w, 20) ? c >> 16 : c & 0xffffu;
+                    z = t2 == 1u ? int64_t(sign_extend_bits(c, 16)) : int64_t(c);
+                }
+                r = x * y + z + (h1(w, 9) ? int64_t(usse_regs[USSE_I + ci] & 1u) : int64_t(0));
+                if (h1(w, 8)) {
+                    usse_regs[USSE_I + ci] = uint(uint64_t(r) >> 32) & 1u;
+                }
+                if (sat) {
+                    if (sgn) {
+                        r = r < int64_t(-2147483648l) ? int64_t(-2147483648l) : (r > int64_t(2147483647l) ? int64_t(2147483647l) : r);
+                    } else {
+                        r = r < int64_t(0) ? int64_t(0) : (r > int64_t(4294967295l) ? int64_t(4294967295l) : r);
+                    }
+                }
+                if (!usse_write(dst, usse_repeat_offset(rep, 0, n), uint(uint64_t(r)))) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
             }
-        }
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), uint(uint64_t(r)))) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
         }
     }
 }
@@ -507,34 +528,39 @@ void usse_exec_dot(uvec2 w)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         int s1[4], s2[4], res[4], d = 0;
 
-        if (!fetch_color(src1, usse_repeat_offset(rep, 2, n), s1) ||
-            !fetch_color(src2, usse_repeat_offset(rep, 3, n), s2)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        for (int i = 0; i < (dot4 ? 4 : 3); i++) {
-            int x = h1(w, 11) ? 255 - s1[i] : s1[i], y = h1(w, 15) ? 255 - s2[i] : s2[i];
+        if (go) {
+            if (!fetch_color(src1, usse_repeat_offset(rep, 2, n), s1) ||
+                !fetch_color(src2, usse_repeat_offset(rep, 3, n), s2)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            } else {
+                for (int i = 0; i < (dot4 ? 4 : 3); i++) {
+                    int x = h1(w, 11) ? 255 - s1[i] : s1[i], y = h1(w, 15) ? 255 - s2[i] : s2[i];
 
-            d += mul255(x, y);
-        }
-        d <<= hi_bits(w, 7, 8);
-        for (int i = 0; i < 3; i++) {
-            res[i] = d;
-        }
-        if (dot4 || (a1 == 0u && a2 == 3u)) {
-            res[3] = d;
-        } else {
-            int sel[3] = int[3](0, s1[3], s2[3]);
-            int f1 = a1 == 3u ? d : sel[a1], f2 = a2 == 3u ? d : sel[a2];
+                    d += mul255(x, y);
+                }
+                d <<= hi_bits(w, 7, 8);
+                for (int i = 0; i < 3; i++) {
+                    res[i] = d;
+                }
+                if (dot4 || (a1 == 0u && a2 == 3u)) {
+                    res[3] = d;
+                } else {
+                    int sel[3] = int[3](0, s1[3], s2[3]);
+                    int f1 = a1 == 3u ? d : sel[a1], f2 = a2 == 3u ? d : sel[a2];
 
-            res[3] = mul255(s1[3], f1) + mul255(s2[3], f2);
-        }
-        if (!store_color(dst, usse_repeat_offset(rep, 0, n), res, 0xfu)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
+                    res[3] = mul255(s1[3], f1) + mul255(s2[3], f2);
+                }
+                if (!store_color(dst, usse_repeat_offset(rep, 0, n), res, 0xfu)) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
+            }
         }
     }
 }
@@ -559,36 +585,41 @@ void usse_exec_ima32(uvec2 w)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         uint a, b, c;
 
-        if (!usse_read(src0, usse_repeat_offset(rep, 1, n), a) ||
-            !usse_read(src1, usse_repeat_offset(rep, 2, n), b) ||
-            !usse_read(src2, usse_repeat_offset(rep, 3, n), c)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        if (src1.bank == BANK_IMM && sgn) {
-            b = uint(sign_extend_bits(b & 0x7fu, 7));
-        }
-        if (src2.bank == BANK_IMM && sgn) {
-            c = uint(sign_extend_bits(c & 0x7fu, 7));
-        }
-        uint64_t prod = sgn ? uint64_t(int64_t(int(a)) * int64_t(int(b))) : uint64_t(a) * uint64_t(b);
+        if (go) {
+            if (!usse_read(src0, usse_repeat_offset(rep, 1, n), a) ||
+                !usse_read(src1, usse_repeat_offset(rep, 2, n), b) ||
+                !usse_read(src2, usse_repeat_offset(rep, 3, n), c)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            } else {
+                if (src1.bank == BANK_IMM && sgn) {
+                    b = uint(sign_extend_bits(b & 0x7fu, 7));
+                }
+                if (src2.bank == BANK_IMM && sgn) {
+                    c = uint(sign_extend_bits(c & 0x7fu, 7));
+                }
+                uint64_t prod = sgn ? uint64_t(int64_t(int(a)) * int64_t(int(b))) : uint64_t(a) * uint64_t(b);
 
-        prod = h1(w, 8) ? uint64_t(0) - prod : prod;
-        uint64_t addend = sgn ? uint64_t(int64_t(int(c))) : uint64_t(c);
-        uint64_t sum = h1(w, 7) ? prod - addend : prod + addend;
+                prod = h1(w, 8) ? uint64_t(0) - prod : prod;
+                uint64_t addend = sgn ? uint64_t(int64_t(int(c))) : uint64_t(c);
+                uint64_t sum = h1(w, 7) ? prod - addend : prod + addend;
 
-        if (cin != 0u) {
-            sum += uint64_t(usse_regs[USSE_I + cin - 1u] & 1u);
-        }
-        if (hi >= 4u && hi <= 6u) {
-            usse_regs[USSE_I + hi - 4u] = uint(prod >> 32);
-        }
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), uint(sum))) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
+                if (cin != 0u) {
+                    sum += uint64_t(usse_regs[USSE_I + cin - 1u] & 1u);
+                }
+                if (hi >= 4u && hi <= 6u) {
+                    usse_regs[USSE_I + hi - 4u] = uint(prod >> 32);
+                }
+                if (!usse_write(dst, usse_repeat_offset(rep, 0, n), uint(sum))) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                }
+            }
         }
     }
 }
@@ -617,55 +648,61 @@ void usse_exec_efo(uvec2 w)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+    bool go = true;
+
     for (uint n = 0u; n < rep.count; n++) {
         float s0, s1, s2, i0, i1, dv;
         precise float m0, m1, a0, a1;
 
-        if (!usse_read_float(t0, usse_repeat_offset(rep, 1, n), s2) ||
-            !usse_read_float(t1, usse_repeat_offset(rep, 2, n), s0) ||
-            !usse_read_float(t2, usse_repeat_offset(rep, 3, n), s1)) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        s2 = h1(w, 5) ? -s2 : s2;
-        s0 = h1(w, 4) ? -s0 : s0;
-        s1 = h1(w, 3) ? -s1 : s1;
-        i0 = read_f32(usse_regs[USSE_I + 0]);
-        i1 = read_f32(usse_regs[USSE_I + 1u]);
+        if (go) {
+            if (!usse_read_float(t0, usse_repeat_offset(rep, 1, n), s2) ||
+                !usse_read_float(t1, usse_repeat_offset(rep, 2, n), s0) ||
+                !usse_read_float(t2, usse_repeat_offset(rep, 3, n), s1)) {
+                usse_fail(USSE_ERR_REGISTER);
+                go = false;
+            } else {
+                s2 = h1(w, 5) ? -s2 : s2;
+                s0 = h1(w, 4) ? -s0 : s0;
+                s1 = h1(w, 3) ? -s1 : s1;
+                i0 = read_f32(usse_regs[USSE_I + 0]);
+                i1 = read_f32(usse_regs[USSE_I + 1u]);
 
-        switch (m_sel) {
-        case 0u: m0 = s0 * s2; m1 = s1 * s2; break;
-        case 1u: m0 = s2 * s1; m1 = s2 * s2; break;
-        case 2u: m0 = s1 * s0; m1 = s2 * s2; break;
-        default: m0 = s1 * i0; m1 = s2 * i1; break;
-        }
-        switch (a_sel) {
-        case 0u: a0 = m0 + (rneg ? -m1 : m1); a1 = i1 + i0; break;
-        case 1u: a0 = m0 + (rneg ? -s0 : s0); a1 = i1 + i0; break;
-        case 2u: a0 = m0 + (rneg ? -i0 : i0); a1 = i1 + m1; break;
-        default: a0 = s0 + (rneg ? -s2 : s2); a1 = s1 + s2; break;
-        }
-        switch (d_sel) {
-        case 0u: dv = i0; break;
-        case 1u: dv = i1; break;
-        case 2u: dv = a0; break;
-        default: dv = a1; break;
-        }
-        if (!usse_write(dst, usse_repeat_offset(rep, 0, n), write_f32(dv))) {
-            usse_fail(USSE_ERR_REGISTER);
-            return;
-        }
-        switch (i_sel) {
-        case 0u: i0 = a0; i1 = a1; break;
-        case 1u: i0 = a1; i1 = a0; break;
-        case 2u: i0 = m0; i1 = m1; break;
-        default: i0 = a0; i1 = m1; break;
-        }
-        if (wi0) {
-            usse_regs[USSE_I + 0] = write_f32(i0);
-        }
-        if (wi1) {
-            usse_regs[USSE_I + 1u] = write_f32(i1);
+                switch (m_sel) {
+                case 0u: m0 = s0 * s2; m1 = s1 * s2; break;
+                case 1u: m0 = s2 * s1; m1 = s2 * s2; break;
+                case 2u: m0 = s1 * s0; m1 = s2 * s2; break;
+                default: m0 = s1 * i0; m1 = s2 * i1; break;
+                }
+                switch (a_sel) {
+                case 0u: a0 = m0 + (rneg ? -m1 : m1); a1 = i1 + i0; break;
+                case 1u: a0 = m0 + (rneg ? -s0 : s0); a1 = i1 + i0; break;
+                case 2u: a0 = m0 + (rneg ? -i0 : i0); a1 = i1 + m1; break;
+                default: a0 = s0 + (rneg ? -s2 : s2); a1 = s1 + s2; break;
+                }
+                switch (d_sel) {
+                case 0u: dv = i0; break;
+                case 1u: dv = i1; break;
+                case 2u: dv = a0; break;
+                default: dv = a1; break;
+                }
+                if (!usse_write(dst, usse_repeat_offset(rep, 0, n), write_f32(dv))) {
+                    usse_fail(USSE_ERR_REGISTER);
+                    go = false;
+                } else {
+                    switch (i_sel) {
+                    case 0u: i0 = a0; i1 = a1; break;
+                    case 1u: i0 = a1; i1 = a0; break;
+                    case 2u: i0 = m0; i1 = m1; break;
+                    default: i0 = a0; i1 = m1; break;
+                    }
+                    if (wi0) {
+                        usse_regs[USSE_I + 0] = write_f32(i0);
+                    }
+                    if (wi1) {
+                        usse_regs[USSE_I + 1u] = write_f32(i1);
+                    }
+                }
+            }
         }
     }
 }

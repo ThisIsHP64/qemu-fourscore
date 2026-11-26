@@ -721,6 +721,9 @@ static bool store_release(SGXTexStore *s, const SGXTexture *t)
  * reads every level of every face, then takes the store's decode of those bytes or decodes them. the result
  * belongs to the store when the store knows it (sgx_tex_cache_free releases it), else to the caller
  */
+/* serials of decoded textures; 0 is never handed out */
+static uint64_t next_serial;
+
 static SGXTexture *decode_texture(const SGXMem *mem, SGXTexStore *store, const uint32_t words[4], char *err,
                                   size_t errlen)
 {
@@ -789,6 +792,7 @@ static SGXTexture *decode_texture(const SGXMem *mem, SGXTexStore *store, const u
         free_texture(t);
         return hit;
     }
+    t->serial = __atomic_add_fetch(&next_serial, 1, __ATOMIC_RELAXED);
     if (store) {
         /* out of memory for the entry leaves the texture to this render alone */
         store_put(store, t, hash, decoded);
@@ -954,52 +958,67 @@ static uint32_t cube_face(const float d[3], float *s, float *t, float *major)
     return face;
 }
 
-/* (-1)^(n+1) / n, the coefficients of the series of ln(1 + z) */
-static const double ln1p_coef[12] = {
-    1, -0.5, 0.33333333333333331, -0.25,
-    0.20000000000000001, -0.16666666666666666, 0.14285714285714285, -0.125,
-    0.1111111111111111, -0.10000000000000001, 0.090909090909090912, -0.083333333333333329,
-};
-
-/* for c_j = 1 + (j + 1/2) / 16: 1 / c_j rounded to a double, and the natural log of the inverse of that double */
-static const double log2_invc[16] = {
-    0.96969696969696972, 0.91428571428571426, 0.86486486486486491, 0.82051282051282048,
-    0.78048780487804881, 0.7441860465116279, 0.71111111111111114, 0.68085106382978722,
-    0.65306122448979587, 0.62745098039215685, 0.60377358490566035, 0.58181818181818179,
-    0.56140350877192979, 0.5423728813559322, 0.52459016393442626, 0.50793650793650791,
-};
-static const double log2_logc[16] = {
-    0.03077165866675366, 0.089612158689687166, 0.14518200984449783, 0.19782574332991992,
-    0.24783616390458121, 0.2954642128938359, 0.34092658697059319, 0.38441169891033206,
-    0.42608439531090014, 0.46608972992459924, 0.50455601075239531, 0.54159728243274441,
-    0.57731536503482361, 0.61180154110599294, 0.6451379613735847, 0.67739882359180614,
-};
-
 /*
- * log2 of a positive finite double from frexp, plain adds and multiplies only: libm's log2f is not the same
- * on every host and no gpu's matches it, while these ieee operations round alike everywhere, so the gpu pixel
- * stage (vk/glsl/raster-head.glsl tex_log2) computes the same bits. the mantissa m in [1, 2) is m / c_j times
- * c_j for the c_j of its top four fraction bits, which leaves ln(1 + z) with |z| <= 1/32 for a short series; a
- * power of two gives its exact exponent
+ * the constants of sgx_tex_log2f as float bits, which the gpu pixel stage (vk/glsl/raster-head.glsl) spells
+ * the same way: for c_j = 1 + (j + 1/2) / 16, 1 / c_j and the natural log of the inverse of that float, then
+ * 1 / ln 2 and (-1)^(n+1) / n, the coefficients of the series of ln(1 + z)
  */
-__attribute__((optimize("fp-contract=off")))
-double sgx_tex_log2(double x)
-{
-    int e, j;
-    double m = frexp(x, &e) * 2.0, z, p = 0.0;
+static const uint32_t log2_invc[16] = {
+    0x3f783e10u, 0x3f6a0ea1u, 0x3f5d67c9u, 0x3f520d21u, 0x3f47ce0cu, 0x3f3e82fau, 0x3f360b61u, 0x3f2e4c41u,
+    0x3f272f05u, 0x3f20a0a1u, 0x3f1a90e8u, 0x3f14f209u, 0x3f0fb824u, 0x3f0ad8f3u, 0x3f064b8au, 0x3f020821u,
+};
+static const uint32_t log2_logc[16] = {
+    0x3cfc14c8u, 0x3db78694u, 0x3e14aa96u, 0x3e4a92d4u, 0x3e7dc8c6u, 0x3e974716u, 0x3eae8dedu, 0x3ec4d19du,
+    0x3eda27bdu, 0x3eeea34fu, 0x3f012a95u, 0x3f0aa61fu, 0x3f13caf0u, 0x3f1c9f07u, 0x3f2527c4u, 0x3f2d6a01u,
+};
+#define LOG2_LN2INV 0x3fb8aa3bu
+static const uint32_t ln1p_coef[5] = { 0x3f800000u, 0xbf000000u, 0x3eaaaaabu, 0xbe800000u, 0x3e4ccccdu };
 
-    e--;
-    if (m == 1.0) {
-        return (double)e;
-    }
-    j = (int)((m - 1.0) * 16.0);
-    z = m * log2_invc[j] - 1.0;
-    for (int n = 11; n >= 0; n--) {
-        p = p * z + ln1p_coef[n];
-    }
-    return (double)e + (log2_logc[j] + p * z) * 1.4426950408889634;
+static float bits_float(uint32_t b)
+{
+    float f;
+
+    memcpy(&f, &b, sizeof(f));
+    return f;
 }
 
+/*
+ * log2 of a positive finite float with plain adds and multiplies only: libm's log2f is not the same on every
+ * host and no gpu's matches it, while these ieee operations round alike everywhere, so the gpu computes the
+ * same bits. the mantissa m in [1, 2) is m / c_j times c_j for the c_j of its top four fraction bits, which
+ * leaves ln(1 + z) with |z| <= 1/32 for a five term series; a power of two gives its exact exponent
+ */
+__attribute__((optimize("fp-contract=off")))
+float sgx_tex_log2f(float x)
+{
+    uint32_t b, frac, j;
+    int e;
+    float m, z, p;
+
+    memcpy(&b, &x, sizeof(b));
+    if (!(b >> 23)) {
+        /* a subnormal, made normal by an exact scale */
+        x *= 8388608.0f;
+        memcpy(&b, &x, sizeof(b));
+        e = (int)(b >> 23) - 150;
+    } else {
+        e = (int)(b >> 23) - 127;
+    }
+    frac = b & 0x7fffffu;
+    if (!frac) {
+        return (float)e;
+    }
+    j = frac >> 19;
+    m = bits_float(frac | 0x3f800000u);
+    z = m * bits_float(log2_invc[j]) - 1.0f;
+    p = bits_float(ln1p_coef[4]);
+    for (int n = 3; n >= 0; n--) {
+        p = p * z + bits_float(ln1p_coef[n]);
+    }
+    return (float)e + (bits_float(log2_logc[j]) + p * z) * bits_float(LOG2_LN2INV);
+}
+
+__attribute__((optimize("fp-contract=off")))
 bool sgx_tex_sample(const SGXTexture *t, const USSESampleRequest *req, uint32_t out[4], uint32_t *count)
 {
     float s = req->coord[0], tt = req->dim >= 2 ? req->coord[1] : 0.5f, lambda = 0.0f, scale = 1.0f;
@@ -1015,14 +1034,15 @@ bool sgx_tex_sample(const SGXTexture *t, const USSESampleRequest *req, uint32_t 
     }
     if (req->lod_mode == 2) {
         lambda = req->lod;
-    } else if (req->has_grad) {
-        /* log2 of the longer gradient as half the log2 of its square, which needs no square root */
+    } else if (req->has_grad && ((t->mipmapped && t->levels > 1) || t->min_linear != t->mag_linear)) {
+        /* log2 of the longer gradient as half the log2 of its square, which needs no square root. only a
+         * mip chain or a filter that differs between minification and magnification looks at it */
         float ax = req->grad[0] * scale * (float)t->width, ay = req->grad[1] * scale * (float)t->height;
         float bx = req->grad[3] * scale * (float)t->width, by = req->grad[4] * scale * (float)t->height;
-        double dx2 = (double)ax * ax + (double)ay * ay, dy2 = (double)bx * bx + (double)by * by;
-        double rho2 = dx2 > dy2 ? dx2 : dy2;
+        float dx2 = ax * ax + ay * ay, dy2 = bx * bx + by * by;
+        float rho2 = dx2 > dy2 ? dx2 : dy2;
 
-        lambda = !(rho2 > 0.0) ? -1000.0f : (isinf(rho2) ? 1000.0f : (float)(0.5 * sgx_tex_log2(rho2)));
+        lambda = !(rho2 > 0.0f) ? -1000.0f : (isinf(rho2) ? 1000.0f : 0.5f * sgx_tex_log2f(rho2));
     }
     lambda += t->lod_bias + (req->lod_mode == 1 ? req->lod : 0.0f);
     linear = lambda <= 0.0f ? t->mag_linear : t->min_linear;

@@ -428,15 +428,40 @@ static char *c10_table(void)
     return t;
 }
 
+/*
+ * the register array as one constant (USSE_REGS_ZERO), so usse_state_init clears it without a loop. the
+ * compiler does not unroll a loop of more than a few dozen iterations, and an array a loop indexes lives in
+ * scratch memory instead of registers
+ */
+static char *zero_regs(uint32_t file)
+{
+    uint32_t count = 4 * file + 4;
+    size_t cap = 64 + (size_t)count * 4, at;
+    char *z = malloc(cap);
+
+    if (!z) {
+        return NULL;
+    }
+    at = (size_t)snprintf(z, cap, "#define USSE_REGS_ZERO uint[%u](", count);
+    for (uint32_t i = 0; i < count; i++) {
+        at += (size_t)snprintf(z + at, cap - at, i ? ",0u" : "0u");
+    }
+    snprintf(z + at, cap - at, ")\n");
+    return z;
+}
+
 char *sgx_usse_shader_source(const SGXUsseVariant *v, const char *prefix, const char *suffix)
 {
     const char *parts[] = { sgx_glsl_usse_core, sgx_glsl_usse_alu, sgx_glsl_usse_int, sgx_glsl_usse_flow };
+    uint32_t file = v->file < 1 ? 1 : (v->file > 128 ? 128 : v->file);
     char head[512];
     size_t len, at;
-    char *src, *table = c10_table();
+    char *src, *table = c10_table(), *zero = zero_regs(file);
     int n;
 
-    if (!table) {
+    if (!table || !zero) {
+        free(table);
+        free(zero);
         return NULL;
     }
 
@@ -449,24 +474,27 @@ char *sgx_usse_shader_source(const SGXUsseVariant *v, const char *prefix, const 
                  "#define USSE_FILE %u\n"
                  "#define USSE_SCRATCH_N %u\n"
                  "%s%s",
-                 v->file < 1 ? 1 : (v->file > 128 ? 128 : v->file), v->scratch, v->quad ? "#define USSE_QUAD_MODE 1\n" : "",
+                 file, v->scratch, v->quad ? "#define USSE_QUAD_MODE 1\n" : "",
                  v->interpreter ? "" : "#define USSE_NO_INTERPRETER 1\n");
     if (n < 0 || (size_t)n >= sizeof(head)) {
         free(table);
+        free(zero);
         return NULL;
     }
-    len = (size_t)n + strlen(table) + strlen(prefix) + strlen(suffix) + 3;
+    len = (size_t)n + strlen(zero) + strlen(table) + strlen(prefix) + strlen(suffix) + 3;
     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
         len += strlen(parts[i]) + 1;
     }
     src = malloc(len);
     if (!src) {
         free(table);
+        free(zero);
         return NULL;
     }
     at = 0;
     memcpy(src + at, head, (size_t)n);
     at += (size_t)n;
+    at += (size_t)sprintf(src + at, "%s", zero);
     at += (size_t)sprintf(src + at, "%s", table);
     at += (size_t)sprintf(src + at, "%s\n", prefix);
     for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
@@ -474,5 +502,6 @@ char *sgx_usse_shader_source(const SGXUsseVariant *v, const char *prefix, const 
     }
     sprintf(src + at, "%s\n", suffix);
     free(table);
+    free(zero);
     return src;
 }

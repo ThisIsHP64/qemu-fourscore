@@ -9,13 +9,28 @@
 #include "render-internal.h"
 
 #define MAX_POINT_SIZE 511.0f
-/* clip planes: w above the w clamp, near, far, then the user planes */
-enum { PLANE_W = 0, PLANE_NEAR = 1, PLANE_FAR = 2, PLANE_USER = 3, NPLANES = PLANE_USER + MAX_CLIP_PLANES };
+/*
+ * the guard band: clipped primitives stay within GUARD_PX window pixels of the origin on both axes, which
+ * keeps the snapped edge functions of isp.c in their integers. it is far beyond any target, so it only cuts
+ * triangles that come near the w clamp or reach far past a viewport
+ */
+#define GUARD_PX 16384.0f
+/* clip planes: w above the w clamp, near, far, the user planes, then the guard band's x max, x min, y max
+ * and y min */
+enum {
+    PLANE_W = 0, PLANE_NEAR = 1, PLANE_FAR = 2, PLANE_USER = 3, PLANE_GUARD = PLANE_USER + MAX_CLIP_PLANES,
+    NPLANES = PLANE_GUARD + 4
+};
+#define GUARD_PLANES (0xfu << PLANE_GUARD)
 #define MAX_POLY (3 + NPLANES)
 
 /* the signed distance of v to a plane, inside when >= 0 */
 static float plane_dist(const Renderer *r, const Vertex *v, int plane)
 {
+    const float *vp = r->ta.viewport;
+    /* window x is clip x / w times sx plus ox, so each guard side is a plane through the clip space origin */
+    float sx = vp[1] * r->scale, ox = vp[0] * r->scale, sy = vp[3] * r->scale, oy = vp[2] * r->scale;
+
     switch (plane) {
     case PLANE_W:
         /* the ta's w clamp word (1e-5 in every capture) keeps the divide finite */
@@ -24,6 +39,14 @@ static float plane_dist(const Renderer *r, const Vertex *v, int plane)
         return v->clip[2] + v->clip[3];
     case PLANE_FAR:
         return v->clip[3] - v->clip[2];
+    case PLANE_GUARD:
+        return (GUARD_PX - ox) * v->clip[3] - sx * v->clip[0];
+    case PLANE_GUARD + 1:
+        return (GUARD_PX + ox) * v->clip[3] + sx * v->clip[0];
+    case PLANE_GUARD + 2:
+        return (GUARD_PX - oy) * v->clip[3] - sy * v->clip[1];
+    case PLANE_GUARD + 3:
+        return (GUARD_PX + oy) * v->clip[3] + sy * v->clip[1];
     default:
         return v->dist[plane - PLANE_USER];
     }
@@ -31,7 +54,7 @@ static float plane_dist(const Renderer *r, const Vertex *v, int plane)
 
 static uint32_t enabled_planes(const DrawState *ds)
 {
-    return 7u | ds->layout.clip_planes << PLANE_USER;
+    return 7u | ds->layout.clip_planes << PLANE_USER | GUARD_PLANES;
 }
 
 static void compute_outside(const Renderer *r, const DrawState *ds, Vertex *v)
@@ -47,6 +70,18 @@ static void compute_outside(const Renderer *r, const DrawState *ds, Vertex *v)
             v->outside |= 1u << p;
         }
     }
+    /* behind the w clamp the guard distances flip sign, so they could reject a triangle that reaches the
+     * screen; clip_planes adds the guard band to any primitive the w plane cuts instead */
+    if (v->outside >> PLANE_W & 1) {
+        v->outside &= ~GUARD_PLANES;
+    }
+}
+
+/* the planes a primitive whose vertices are outside of planes is clipped against: the w plane's new vertices
+ * can lie anywhere, so the guard band comes with it */
+static uint32_t clip_planes(uint32_t planes)
+{
+    return planes >> PLANE_W & 1 ? planes | GUARD_PLANES : planes;
 }
 
 /* window position from the clip position; vertices outside the w plane are never drawn unclipped */
@@ -239,7 +274,7 @@ static bool emit_triangle(Renderer *r, uint32_t draw, uint32_t a, uint32_t b, ui
     if (!(oa | ob | oc)) {
         return prim_add(r, a, b, c, c, draw, false);
     }
-    n = clip_polygon(r, &r->draws[draw], oa | ob | oc, poly, 3);
+    n = clip_polygon(r, &r->draws[draw], clip_planes(oa | ob | oc), poly, 3);
     for (uint32_t i = 1; i + 1 < n; i++) {
         /* the last vertex of the original triangle keeps providing flat inputs */
         if (!prim_add(r, poly[0], poly[i], poly[i + 1], c, draw, false)) {
@@ -286,7 +321,7 @@ static bool emit_line(Renderer *r, const DrawState *ds, uint32_t draw, uint32_t 
     }
     if (planes) {
         /* a segment is a two vertex polygon whose closing edge clips the same points */
-        n = clip_polygon(r, ds, planes, poly, 2);
+        n = clip_polygon(r, ds, clip_planes(planes), poly, 2);
         if (n < 2) {
             return true;
         }

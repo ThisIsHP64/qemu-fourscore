@@ -891,6 +891,34 @@ static void test_synth_clipping(void)
 }
 
 /*
+ * the guard band (vertex.c) cuts a triangle reaching 100000 pixels left of the target, which keeps the snapped
+ * edge functions in their integers; the part on screen keeps its exact edges. its long edges run from (-100000,
+ * 480) to (600, 0) and (600, 960), crossing x = 300 at y = 1.43 and 958.57 and x = 599 at y = 0.005 and 959.995
+ */
+static void test_synth_guard_band(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+    const SynVertex far[3] = { syn_px(-100000, 480, 0.5f, RED), syn_px(600, 0, 0.5f, RED),
+                               syn_px(600, 960, 0.5f, RED) };
+
+    syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+    syn_draw(s, 0, false, far, 3);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 0, 480), ==, RED);
+    g_assert_cmphex(AT(f, 300, 0), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 300, 1), ==, RED);
+    g_assert_cmphex(AT(f, 300, 958), ==, RED);
+    g_assert_cmphex(AT(f, 300, 959), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 599, 0), ==, RED);
+    g_assert_cmphex(AT(f, 599, 959), ==, RED);
+    g_assert_cmphex(AT(f, 600, 480), ==, SYN_CLEAR);
+    g_free(f);
+    syn_free(s);
+}
+
+/*
  * depth bias as the probe's depth-bias case draws it: coplanar rectangles with depth less, the second pulled
  * nearer (ispb units field -16, the driver's clamp of glPolygonOffset(0, -64)) and the third pushed away (15);
  * a slope factor alone (ispb b20-24) lifts a slanted rectangle off an identical one
@@ -1254,6 +1282,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/synth/strip-fan", test_synth_strip_fan);
     g_test_add_func("/sgx/render/synth/lines-points", test_synth_lines_points);
     g_test_add_func("/sgx/render/synth/clipping", test_synth_clipping);
+    g_test_add_func("/sgx/render/synth/guard-band", test_synth_guard_band);
     g_test_add_func("/sgx/render/synth/depth-bias", test_synth_depth_bias);
     g_test_add_func("/sgx/render/zls-index", test_zls_index);
     g_test_add_func("/sgx/render/synth/msaa-scale", test_synth_msaa_scale);
