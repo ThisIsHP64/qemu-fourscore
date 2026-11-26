@@ -90,6 +90,8 @@ Operand usse_format_c10_always(Operand op);
 
 /* register access: offset is in registers (in halves for an f16 operand) */
 bool usse_read(USSEState *st, Operand op, int32_t offset, uint32_t *out);
+/* the fourth c10 channel an internal register keeps beyond its 32 bits, null for any other operand */
+int16_t *usse_c10_alpha(USSEState *st, Operand op, int32_t offset);
 bool usse_write(USSEState *st, Operand op, int32_t offset, uint32_t value);
 /* reads a float source: f32 bits, or the f16 half an f16 operand names */
 bool usse_read_float(USSEState *st, Operand op, int32_t offset, float *out);
@@ -99,7 +101,7 @@ bool usse_pred2(const USSEState *st, uint32_t sel);
 
 /* the offset of operand slot (0 dst, 1 src0, 2 src1, 3 src2) in iteration n */
 int32_t usse_repeat_offset(const USSEState *st, const Repeat *rep, int slot, uint32_t n);
-/* the repeat of the float classes (hw 0, 2, 3, 4) */
+/* the repeat of the float classes (hw 0, 2, 3, 4): the rcnt encoding, a mask of 0 runs once */
 Repeat usse_float_repeat(uint64_t w);
 /* rcnt (h21) and h12-15: a count, or a mask over four iterations with the class default when 0 bits */
 Repeat usse_mask_repeat(uint64_t w);

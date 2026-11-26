@@ -39,6 +39,9 @@ static void compute_outside(const Renderer *r, const DrawState *ds, Vertex *v)
     uint32_t planes = enabled_planes(ds);
 
     v->outside = 0;
+    if (ds->screen_space) {
+        return;
+    }
     for (int p = 0; p < NPLANES; p++) {
         if ((planes >> p & 1) && !(plane_dist(r, v, p) >= 0.0f)) {
             v->outside |= 1u << p;
@@ -47,21 +50,29 @@ static void compute_outside(const Renderer *r, const DrawState *ds, Vertex *v)
 }
 
 /* window position from the clip position; vertices outside the w plane are never drawn unclipped */
-static void project(const Renderer *r, Vertex *v)
+static void project(const Renderer *r, const DrawState *ds, Vertex *v)
 {
     const float *vp = r->ta.viewport;
     float w = v->clip[3];
 
+    if (ds->screen_space) {
+        /* the driver's clear and pass type 3 objects give window coordinates and the depth itself */
+        v->w = 1.0f;
+        v->x = v->clip[0] * r->scale;
+        v->y = v->clip[1] * r->scale;
+        v->z = v->clip[2];
+        return;
+    }
     if (w == 0.0f) {
         w = 1e-30f;
     }
     v->w = w;
-    v->x = v->clip[0] / w * vp[1] + vp[0];
-    v->y = v->clip[1] / w * vp[3] + vp[2];
+    v->x = (v->clip[0] / w * vp[1] + vp[0]) * r->scale;
+    v->y = (v->clip[1] / w * vp[3] + vp[2]) * r->scale;
     v->z = v->clip[2] / w * vp[5] + vp[4];
 }
 
-static uint32_t add_vertex(Renderer *r, const Vertex *v)
+uint32_t vertex_add(Renderer *r, const Vertex *v)
 {
     if (r->nverts == r->cap_verts) {
         uint32_t cap = r->cap_verts ? r->cap_verts * 2 : 1024;
@@ -77,8 +88,8 @@ static uint32_t add_vertex(Renderer *r, const Vertex *v)
     return r->nverts++;
 }
 
-static bool add_prim(Renderer *r, uint32_t a, uint32_t b, uint32_t c, uint32_t provoking, uint32_t draw,
-                     bool always_front)
+bool prim_add(Renderer *r, uint32_t a, uint32_t b, uint32_t c, uint32_t provoking, uint32_t draw,
+              bool always_front)
 {
     if (r->nprims == r->cap_prims) {
         uint32_t cap = r->cap_prims ? r->cap_prims * 2 : 256;
@@ -101,7 +112,7 @@ static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t
 {
     PDSResult res;
     USSEState st;
-    uint32_t tasks[PDS_MAX_EVENTS], ntasks = 0;
+    uint32_t tasks[PDS_MAX_EVENTS][2], ntasks = 0;
 
     if (!pds_run(r->mem, vpds, VDM_DATA_WORDS, index, 0, &res)) {
         note_error(r, "vertex program %#x did not run", vpds);
@@ -122,20 +133,21 @@ static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t
                 return false;
             }
         } else if (e->dest == PDS_DOUTU) {
-            tasks[ntasks++] = e->w[0];
+            tasks[ntasks][0] = e->w[0];
+            tasks[ntasks++][1] = e->w[1];
         }
     }
     for (uint32_t i = 0; i < ntasks; i++) {
-        const USSEProgram *code = load_program(r, tasks[i]);
+        const USSEProgram *code = load_program(r, tasks[i][0], tasks[i][1]);
         USSEStatus s;
 
         if (!code) {
-            note_error(r, "vertex code %#x unreadable", usse_task_address(r->job, tasks[i]));
+            note_error(r, "vertex code %#x unreadable", usse_task_address(r->job, tasks[i][0]));
             return false;
         }
         s = usse_run(&st, code);
         if (s != USSE_OK) {
-            note_error(r, "vertex usse %#x: %s (insn %u word %016llx)", usse_task_address(r->job, tasks[i]),
+            note_error(r, "vertex usse %#x: %s (insn %u word %016llx)", usse_task_address(r->job, tasks[i][0]),
                        usse_status_name(s), st.fault_pc, (unsigned long long)st.fault_word);
             return false;
         }
@@ -150,9 +162,11 @@ static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t
     for (int k = 0; k < MAX_CLIP_PLANES; k++) {
         out->dist[k] = as_float(st.clip[k]);
     }
+    /* the point size output is f32: glprobe case 21's `mov o6, sa7` moves a constant its vdm constants task
+     * has already clamped and widened from f16 (`fmaxmin pa7, r0, pa8.f16.lo, pa7.f16.lo [fmt]`) */
     out->psize = ds->layout.psize >= 0 ? as_float(st.o[ds->layout.psize]) : 1.0f;
     compute_outside(r, ds, out);
-    project(r, out);
+    project(r, ds, out);
     return true;
 }
 
@@ -174,7 +188,7 @@ static void lerp_vertex(const Vertex *a, const Vertex *b, float t, Vertex *out)
 
 /* sutherland hodgman against every plane some vertex is outside of; the polygon's vertices are pool
  * indices, new ones are appended to the pool */
-static uint32_t clip_polygon(Renderer *r, uint32_t planes, uint32_t *poly, uint32_t n)
+static uint32_t clip_polygon(Renderer *r, const DrawState *ds, uint32_t planes, uint32_t *poly, uint32_t n)
 {
     uint32_t tmp[MAX_POLY];
 
@@ -196,8 +210,8 @@ static uint32_t clip_polygon(Renderer *r, uint32_t planes, uint32_t *poly, uint3
                 uint32_t idx;
 
                 lerp_vertex(&r->verts[ia], &r->verts[ib], da / (da - db), &v);
-                project(r, &v);
-                idx = add_vertex(r, &v);
+                project(r, ds, &v);
+                idx = vertex_add(r, &v);
                 if (idx == UINT32_MAX) {
                     return 0;
                 }
@@ -222,12 +236,12 @@ static bool emit_triangle(Renderer *r, uint32_t draw, uint32_t a, uint32_t b, ui
         return true;  /* wholly outside one plane */
     }
     if (!(oa | ob | oc)) {
-        return add_prim(r, a, b, c, c, draw, false);
+        return prim_add(r, a, b, c, c, draw, false);
     }
-    n = clip_polygon(r, oa | ob | oc, poly, 3);
+    n = clip_polygon(r, &r->draws[draw], oa | ob | oc, poly, 3);
     for (uint32_t i = 1; i + 1 < n; i++) {
         /* the last vertex of the original triangle keeps providing flat inputs */
-        if (!add_prim(r, poly[0], poly[i], poly[i + 1], c, draw, false)) {
+        if (!prim_add(r, poly[0], poly[i], poly[i + 1], c, draw, false)) {
             return false;
         }
     }
@@ -244,7 +258,7 @@ static uint32_t corner(Renderer *r, uint32_t src, float x, float y, float pcx, f
     v.pc[0] = pcx;
     v.pc[1] = pcy;
     v.outside = 0;
-    return add_vertex(r, &v);
+    return vertex_add(r, &v);
 }
 
 static bool emit_quad(Renderer *r, uint32_t draw, const uint32_t c[4], uint32_t provoking)
@@ -254,8 +268,8 @@ static bool emit_quad(Renderer *r, uint32_t draw, const uint32_t c[4], uint32_t 
             return false;
         }
     }
-    return add_prim(r, c[0], c[1], c[3], provoking, draw, true) &&
-           add_prim(r, c[0], c[3], c[2], provoking, draw, true);
+    return prim_add(r, c[0], c[1], c[3], provoking, draw, true) &&
+           prim_add(r, c[0], c[3], c[2], provoking, draw, true);
 }
 
 /* a line as the rectangle of its width around the segment, offset along the minor axis (gl's non
@@ -263,19 +277,19 @@ static bool emit_quad(Renderer *r, uint32_t draw, const uint32_t c[4], uint32_t 
 static bool emit_line(Renderer *r, const DrawState *ds, uint32_t draw, uint32_t a, uint32_t b)
 {
     uint32_t poly[MAX_POLY] = { a, b }, n = 2, planes = r->verts[a].outside | r->verts[b].outside;
-    float width = (float)(ds->isp[0][1] >> 8 & 0xff) / 16.0f;
+    /* the 535 driver writes the line width - 1 to ispa b28-31, a whole number of pixels from 1 to 16 */
+    float width = (float)((ds->isp[0][0] >> 28) + 1) * r->scale;
 
     if (r->verts[a].outside & r->verts[b].outside) {
         return true;
     }
     if (planes) {
         /* a segment is a two vertex polygon whose closing edge clips the same points */
-        n = clip_polygon(r, planes, poly, 2);
+        n = clip_polygon(r, ds, planes, poly, 2);
         if (n < 2) {
             return true;
         }
     }
-    width = width < 1.0f ? 1.0f : width;
     const Vertex *va = &r->verts[poly[0]], *vb = &r->verts[poly[1]];
     float dx = vb->x - va->x, dy = vb->y - va->y, ox = 0.0f, oy = 0.0f;
     float ax = va->x, ay = va->y, bx = vb->x, by = vb->y;
@@ -293,7 +307,11 @@ static bool emit_line(Renderer *r, const DrawState *ds, uint32_t draw, uint32_t 
     return emit_quad(r, draw, c, b);
 }
 
-/* a point as the square [c - size/2, c + size/2), its sprite coordinate running 0 to 1 from the top left */
+/*
+ * a point as the square [c - size/2, c + size/2). its sprite coordinate s runs 0 to 1 with x and t from the
+ * highest memory row down: ios renders only to framebuffer objects, whose memory rows are gl's (row 0 at the
+ * bottom), and the driver's gl_PointCoord program applies no flip, so t = 0 must be gl's top (glprobe case 21)
+ */
 static bool emit_point(Renderer *r, uint32_t draw, uint32_t v)
 {
     const Vertex *p = &r->verts[v];
@@ -303,15 +321,20 @@ static bool emit_point(Renderer *r, uint32_t draw, uint32_t v)
     if (p->outside) {
         return true;
     }
-    size = !(size >= 1.0f) ? 1.0f : (size > MAX_POINT_SIZE ? MAX_POINT_SIZE : size);
+    size = (!(size >= 1.0f) ? 1.0f : (size > MAX_POINT_SIZE ? MAX_POINT_SIZE : size)) * r->scale;
     h = size / 2.0f;
     x = p->x;
     y = p->y;
-    c[0] = corner(r, v, x - h, y - h, 0, 0);
-    c[1] = corner(r, v, x + h, y - h, 1, 0);
-    c[2] = corner(r, v, x - h, y + h, 0, 1);
-    c[3] = corner(r, v, x + h, y + h, 1, 1);
-    return emit_quad(r, draw, c, v);
+    c[0] = corner(r, v, x - h, y - h, 0, 1);
+    c[1] = corner(r, v, x + h, y - h, 1, 1);
+    c[2] = corner(r, v, x - h, y + h, 0, 0);
+    c[3] = corner(r, v, x + h, y + h, 1, 0);
+    if (!emit_quad(r, draw, c, v)) {
+        return false;
+    }
+    r->prims[r->nprims - 1].point = true;
+    r->prims[r->nprims - 2].point = true;
+    return true;
 }
 
 static bool read_indices(Renderer *r, const uint32_t w[6], uint32_t count, uint32_t *indices)
@@ -373,7 +396,7 @@ bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6])
             Vertex v;
             uint32_t slot;
 
-            if (!run_vertex(r, ds, vpds, idx, &v) || (slot = add_vertex(r, &v)) == UINT32_MAX) {
+            if (!run_vertex(r, ds, vpds, idx, &v) || (slot = vertex_add(r, &v)) == UINT32_MAX) {
                 free(indices);
                 free(slots);
                 return false;

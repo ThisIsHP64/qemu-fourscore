@@ -100,6 +100,14 @@ static void test_formats(void)
     w[1] = T1_LINEAR(TEXFMT_88, 2, 1);
     put16(0, 0x80ff);
     g_assert_cmphex(sample2d(w, 0.25f, 0.5f), ==, 0x80ff);
+
+    /* format 0x00 is the raw byte for alpha (a8), and gl luminance with T0 b30: the byte fills b, g and r
+     * (glprobe case 23: l8 sends 43fe0090, a8 03fe0090) */
+    w[1] = T1_LINEAR(TEXFMT_8, 4, 1);
+    put32(0, 0x00000080);
+    g_assert_cmphex(sample2d(w, 0.125f, 0.5f), ==, 0x80);
+    w[0] = 1u << 30;
+    g_assert_cmphex(sample2d(w, 0.125f, 0.5f), ==, 0xff808080);
 }
 
 static void test_linear_stride(void)

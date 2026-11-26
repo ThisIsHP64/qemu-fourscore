@@ -6,6 +6,7 @@
  * a * b / 255 (the cpu compositor comparison of session 41 and the reference's 0x80 * 0x40 = 0x20), and the
  * result is clamped to the destination: 0 to 255 for u8, -512 to 511 for c10
  */
+#include <stdio.h>
 #include "usse-internal.h"
 
 static int32_t clampi(int32_t v, int32_t lo, int32_t hi)
@@ -27,10 +28,13 @@ static bool fetch_color(USSEState *st, Operand op, int32_t offset, int32_t c[4])
         return false;
     }
     if (op.c10) {
+        const int16_t *alpha = usse_c10_alpha(st, op, offset);
+
         for (int i = 0; i < 3; i++) {
             c[i] = sign_extend_bits(v >> (10 * i) & 0x3ff, 10);
         }
-        c[3] = c[0];
+        /* a 32 bit register has no room for alpha and reads channel 0 there; an internal register keeps one */
+        c[3] = alpha ? *alpha : c[0];
     } else {
         for (int i = 0; i < 4; i++) {
             c[i] = (int32_t)(v >> (8 * i) & 0xff);
@@ -49,10 +53,19 @@ static bool store_color(USSEState *st, Operand dst, int32_t offset, const int32_
         return false;
     }
     if (dst.c10) {
+        int16_t *alpha = usse_c10_alpha(st, dst, offset);
+
         for (int i = 0; i < 3; i++) {
             uint32_t ch = (uint32_t)clampi(c[i], -512, 511) & 0x3ff;
 
             out |= (mask >> i & 1 ? ch : (old >> (10 * i) & 0x3ff)) << (10 * i);
+        }
+        if (alpha && mask >> 3 & 1) {
+            *alpha = (int16_t)clampi(c[3], -512, 511);
+        } else if (!alpha && (mask & 9) == 8) {
+            /* a 32 bit register reads its alpha from channel 0, so an alpha only write lands there: lowp
+             * `v.a * b.a - c.a` is `sopwm pa0, pa0, sa6 [mask=8]` then a sop3 taking alpha from pa0 */
+            out = (out & ~0x3ffu) | ((uint32_t)clampi(c[3], -512, 511) & 0x3ff);
         }
     } else {
         for (int i = 0; i < 4; i++) {
@@ -64,13 +77,18 @@ static bool store_color(USSEState *st, Operand dst, int32_t offset, const int32_
     return usse_write(st, dst, offset, out);
 }
 
-static int32_t sop_combine(uint32_t op, int32_t a, int32_t b)
+/*
+ * one channel of a sop: (a * fa) op (b * fb). min and max compare the sources themselves and ignore the
+ * factors, as gl's min / max equations do: the driver's colour mask is `sopwm o0, pa0, pa0` with both
+ * factors zero and op max, which keeps pa0 on hardware (STATE.md "Blending and the color mask are shader code")
+ */
+static int32_t sop_apply(uint32_t op, int32_t a, int32_t fa, int32_t b, int32_t fb)
 {
     switch (op) {
     case 0:
-        return a + b;
+        return mul255(a, fa) + mul255(b, fb);
     case 1:
-        return a - b;
+        return mul255(a, fa) - mul255(b, fb);
     case 2:
         return a < b ? a : b;
     default:
@@ -153,7 +171,7 @@ USSEStatus usse_exec_sop2(USSEState *st, uint64_t w)
                 !sop2_factor(c2 & 7, c2 >> 3, s1[i], s2[i], s1[3], s2[3], &f2)) {
                 return USSE_ERR_UNSUPPORTED;
             }
-            out[i] = sop_combine(cop, mul255(s1[i], f1), mul255(s2[i], f2));
+            out[i] = sop_apply(cop, s1[i], f1, s2[i], f2);
         }
         {
             /* alpha selects are zero, s1a, s2a, k18 / k19 (read 0) */
@@ -162,7 +180,7 @@ USSEStatus usse_exec_sop2(USSEState *st, uint64_t w)
 
             sop2_factor(map[a1 & 3], a1 >> 2, 0, 0, s1[3], s2[3], &f1);
             sop2_factor(map[a2 & 3], a2 >> 2, 0, 0, s1[3], s2[3], &f2);
-            out[3] = sop_combine(aop, mul255(s1[3], f1), mul255(s2[3], f2));
+            out[3] = sop_apply(aop, s1[3], f1, s2[3], f2);
             if (L1(w, 14)) {
                 out[3] = -out[3];
             }
@@ -181,7 +199,8 @@ USSEStatus usse_exec_sop2(USSEState *st, uint64_t w)
 USSEStatus usse_exec_sopwm(USSEState *st, uint64_t w)
 {
     static const uint32_t map[8] = { 0, 5, 1, 3, 8, 8, 2, 4 };  /* to the sop2_factor numbering */
-    Operand dst = usse_format_c10(st, usse_decode_dst(w, false));
+    /* h19 extends the dst bank as in every fixed point class: glprobe case 41's `sopwm i0, i1, i0` writes i0 */
+    Operand dst = usse_format_c10(st, usse_decode_dst(w, true));
     Operand src1 = usse_format_c10(st, usse_decode_src(w, 1, true));
     Operand src2 = usse_format_c10(st, usse_decode_src(w, 2, true));
     uint32_t c1 = (uint32_t)(BITS(w, 38, 40) | BITS(w, 56, 56) << 3);
@@ -205,7 +224,7 @@ USSEStatus usse_exec_sopwm(USSEState *st, uint64_t w)
 
         sop2_factor(map[c1 & 7], c1 >> 3, s1[i], s2[i], s1[3], s2[3], &f1);
         sop2_factor(map[c2 & 7], c2 >> 3, s1[i], s2[i], s1[3], s2[3], &f2);
-        out[i] = sop_combine(i < 3 ? cop : aop, mul255(s1[i], f1), mul255(s2[i], f2));
+        out[i] = sop_apply(i < 3 ? cop : aop, s1[i], f1, s2[i], f2);
     }
     return store_color(st, dst, 0, out, mask) ? USSE_OK : USSE_ERR_REGISTER;
 }
@@ -281,7 +300,7 @@ USSEStatus usse_exec_sop3(USSEState *st, uint64_t w)
         switch (form) {
         case 0:
         case 1:
-            out[i] = sop_combine(H1(w, 20), mul255(s1[i], f1), mul255(s2[i], f2));
+            out[i] = sop_apply(H1(w, 20), s1[i], f1, s2[i], f2);
             if (form == 1 && H1(w, 11)) {
                 out[i] = -out[i];
             }
@@ -320,9 +339,9 @@ USSEStatus usse_exec_sop3(USSEState *st, uint64_t w)
             fa = sop3_factor(c1 & 7, c1 >> 3, s0, s1, s2, 3);
         }
         if (form == 0 && H1(w, 11)) {
-            out[3] = sop_combine(aop, mul255(s2[3], fb), mul255(s1[3], fa));
+            out[3] = sop_apply(aop, s2[3], fb, s1[3], fa);
         } else {
-            out[3] = sop_combine(aop, mul255(s1[3], fa), mul255(s2[3], fb));
+            out[3] = sop_apply(aop, s1[3], fa, s2[3], fb);
         }
     } else {
         /* alrp: lerp(s0a, A2, A1), the a1 select h13 + complement h9, a2 h12 + complement h14 */
@@ -335,10 +354,46 @@ USSEStatus usse_exec_sop3(USSEState *st, uint64_t w)
     return store_color(st, dst, 0, out, 0xf) ? USSE_OK : USSE_ERR_REGISTER;
 }
 
+/* an ima8 / fpma source: an immediate is one integer for all four channels, a register reads as fetch_color */
+static bool fetch_ima8(USSEState *st, Operand op, int32_t offset, int32_t c[4])
+{
+    if (op.bank == BANK_IMM) {
+        for (int i = 0; i < 4; i++) {
+            c[i] = (int32_t)op.num;
+        }
+        return true;
+    }
+    return fetch_color(st, op, offset, c);
+}
+
 /*
- * hw 13 ima8 and hw 19 fpma: rgb = c0 * c1 + c2 per channel, alpha = a0 * s1a + s2a. selects: c0 h20-21
- * (s0 s1 s0a s1a) + complement h10, c1 h5 (s1 / s1a) + h24, c2 h4 (s2 / s2a) + h15, a0 h9 (s0a / s1a) + h6,
- * h7 / h8 complement s1a / s2a in the alpha term, h3 negates src0
+ * the driver's assembler only emits ima8 as `x, #1, y` with every select and complement zero, where c0 * c1 + c2
+ * and fpma's c1 * c2 + c0 agree. any other ima8 depends on an order nothing on the guest has shown, so the first
+ * one is reported (once per process, render bands run on several threads)
+ */
+static void note_unverified_ima8(uint64_t w, Operand src1)
+{
+    static int reported;
+    const uint64_t selects = 0x3ull << 52 | 1ull << 42 | 1ull << 37 | 1ull << 56 | 1ull << 36 | 1ull << 47 |
+                             1ull << 41 | 1ull << 38 | 1ull << 39 | 1ull << 40;
+
+    if ((src1.bank == BANK_IMM && src1.num == 1 && !(w & selects)) ||
+        __atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED)) {
+        return;
+    }
+    fprintf(stderr, "sgx usse: ima8 %016llx is not the assembler's add / sub form, its operand order is "
+            "unverified (docs/sgx535.md, ima8)\n", (unsigned long long)w);
+}
+
+/*
+ * hw 13 ima8 and hw 19 fpma: rgb = c0 * c1 + c2 per channel, alpha = a0 * s1a + s2a (fpma: c1 * c2 + c0,
+ * see below). selects: c0 h20-21 (s0 s1 s0a s1a) + complement h10, c1 h5 (s1 / s1a) + h24, c2 h4 (s2 / s2a)
+ * + h15, a0 h9 (s0a / s1a) + h6, h7 / h8 complement s1a / s2a in the alpha term, h3 negates src0.
+ *
+ * ima8 multiplies plain integers where fpma's product is fixed point (/ 255): the driver's own assembler
+ * (_UseAssembleInstruction, useasm ops 0xeb 0xec 0xf5 0xf6) lowers a per channel 8 bit add to
+ * `ima8 d, a, #1, b [c0=s0 c1=s1 c2=s2 a0=s0a]` and a subtract to `ima8 d, -b, #1, a`, with h11 for the
+ * saturating pair. that is only a + b when `a * #1` is a and the immediate reaches every channel
  */
 USSEStatus usse_exec_ima8(USSEState *st, uint64_t w)
 {
@@ -348,18 +403,31 @@ USSEStatus usse_exec_ima8(USSEState *st, uint64_t w)
     Operand src2 = usse_format_c10(st, usse_decode_src(w, 2, true));
     Repeat rep = { .count = HI(w, 12, 14) + 1, .mask = 0xffff, .moe = true };
 
+    /*
+     * the 535's fpma multiplies c1 by c2 and adds c0 (alpha: s1a * s2a + a0), with the select fields of the
+     * driver's own encoder (_UseAssembleInstruction). glprobe cases 35 and 41: `t * 0.5 + c` is
+     * `fpma o0, i1(c), i0(t), i2(0.5)` with every select zero, `t * 0.5 + c.aaaa` sets c0 = s0a (h21) on c, and
+     * `t * 0.5 + (1.0 - c)` sets the c0 and a0 complements (h10, h6). no 535 compiler path creates an ima8
+     * (_GetLiveChansInIMA8Arg has no caller), so its c0 * c1 + c2 order follows the assembler's src0 * src1 + src2
+     * operand roles, as ima16's a * 1 + b does
+     */
+    bool fpma = HI(w, 27, 31) == 0x19;
+
     if (!usse_pred2(st, HI(w, 25, 26))) {
         return USSE_OK;
     }
     if (dst.bank == BANK_BAD || src0.bank == BANK_BAD || src1.bank == BANK_BAD || src2.bank == BANK_BAD) {
         return USSE_ERR_UNSUPPORTED;
     }
+    if (!fpma) {
+        note_unverified_ima8(w, src1);
+    }
     for (uint32_t n = 0; n < rep.count; n++) {
         int32_t s0[4], s1[4], s2[4], out[4];
 
-        if (!fetch_color(st, src0, usse_repeat_offset(st, &rep, 1, n), s0) ||
-            !fetch_color(st, src1, usse_repeat_offset(st, &rep, 2, n), s1) ||
-            !fetch_color(st, src2, usse_repeat_offset(st, &rep, 3, n), s2)) {
+        if (!fetch_ima8(st, src0, usse_repeat_offset(st, &rep, 1, n), s0) ||
+            !fetch_ima8(st, src1, usse_repeat_offset(st, &rep, 2, n), s1) ||
+            !fetch_ima8(st, src2, usse_repeat_offset(st, &rep, 3, n), s2)) {
             return USSE_ERR_REGISTER;
         }
         if (H1(w, 3)) {
@@ -374,7 +442,7 @@ USSEStatus usse_exec_ima8(USSEState *st, uint64_t w)
             c0 = H1(w, 10) ? 255 - c0 : c0;
             c1 = H1(w, 24) ? 255 - c1 : c1;
             c2 = H1(w, 15) ? 255 - c2 : c2;
-            out[i] = mul255(c0, c1) + c2;
+            out[i] = fpma ? mul255(c1, c2) + c0 : c0 * c1 + c2;
         }
         {
             int32_t a0 = H1(w, 9) ? s1[3] : s0[3], a1 = s1[3], a2 = s2[3];
@@ -382,7 +450,7 @@ USSEStatus usse_exec_ima8(USSEState *st, uint64_t w)
             a0 = H1(w, 6) ? 255 - a0 : a0;
             a1 = H1(w, 7) ? 255 - a1 : a1;
             a2 = H1(w, 8) ? 255 - a2 : a2;
-            out[3] = mul255(a0, a1) + a2;
+            out[3] = fpma ? mul255(a1, a2) + a0 : a0 * a1 + a2;
         }
         if (!H1(w, 11) && !dst.c10) {
             /* without sat a u8 result wraps instead of clamping (a reading of the field name) */

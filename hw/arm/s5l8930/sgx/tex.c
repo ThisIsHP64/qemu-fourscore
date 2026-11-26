@@ -355,7 +355,14 @@ static bool decode_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, 
             snprintf(err, errlen, "block format %#x in linear layout", t->format);
             return false;
         }
-        bytes = (size_t)t->pitch * bpp * (h - 1) + (size_t)w * bpp;
+        if (t->layout == TEXLAYOUT_SURFACE) {
+            /* up to the last texel of the last block row's rightmost block that holds a row of the image */
+            uint32_t across = (t->pitch + SGX_BLOCK_PIXELS - 1) / SGX_BLOCK_PIXELS;
+
+            bytes = ((size_t)sgx_block_index(across * SGX_BLOCK_PIXELS - 1, h - 1, t->pitch) + 1) * bpp;
+        } else {
+            bytes = (size_t)t->pitch * bpp * (h - 1) + (size_t)w * bpp;
+        }
     }
     raw = malloc(bytes);
     if (!raw || !read_bytes(mem, addr, raw, bytes)) {
@@ -395,8 +402,10 @@ static bool decode_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, 
                 size_t idx;
                 uint32_t v = 0;
 
-                if (t->layout == TEXLAYOUT_LINEAR || t->layout == TEXLAYOUT_SURFACE) {
+                if (t->layout == TEXLAYOUT_LINEAR) {
                     idx = (size_t)y * t->pitch + x;
+                } else if (t->layout == TEXLAYOUT_SURFACE) {
+                    idx = sgx_block_index(x, y, t->pitch);
                 } else {
                     idx = sgx_twiddle_index(x, y, w, h);
                 }
@@ -419,6 +428,12 @@ static bool decode_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, 
                     continue;
                 }
                 memcpy(&v, raw + idx * bpp, bpp);
+                if (t->replicate) {
+                    /* the driver's l8 program takes rgb from the texel and alpha from a constant */
+                    v &= 0xff;
+                    out[(size_t)y * w + x] = v | v << 8 | v << 16 | 0xffu << 24;
+                    continue;
+                }
                 out[(size_t)y * w + x] = convert_texel(t->format, v);
             }
         }
@@ -456,6 +471,7 @@ static bool parse_words(SGXTexture *t, const uint32_t w[4], char *err, size_t er
         return false;
     }
     t->filterable = t->format != TEXFMT_F16 && t->format != TEXFMT_F16X2 && t->format != TEXFMT_F32;
+    t->replicate = t->format == TEXFMT_8 && (t0 >> 30 & 1);
     t->min_linear = t0 >> 10 & 1;
     t->mag_linear = t0 >> 12 & 1;
     t->mip_linear = t0 >> 9 & 1;

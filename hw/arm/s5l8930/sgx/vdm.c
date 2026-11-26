@@ -14,14 +14,15 @@ uint32_t usse_task_address(const SGXRenderJob *job, uint32_t w0)
     return job->code_base[w0 & 0xf] + (w0 >> 4 & 0x1fff);
 }
 
-const USSEProgram *load_program(Renderer *r, uint32_t w0)
+/* phase_va 0 for a task without a second phase */
+static const USSEProgram *load_phases(Renderer *r, uint32_t w0, uint32_t phase_va)
 {
     ProgramCache *c = &r->programs;
     uint32_t va = usse_task_address(r->job, w0), base = r->job->code_base[w0 & 0xf];
     USSEProgram *prog;
 
     for (uint32_t i = 0; i < c->count; i++) {
-        if (c->ent[i].va == va && c->ent[i].code_base == base) {
+        if (c->ent[i].va == va && c->ent[i].code_base == base && c->ent[i].phase_va == phase_va) {
             return c->ent[i].prog;
         }
     }
@@ -36,15 +37,26 @@ const USSEProgram *load_program(Renderer *r, uint32_t w0)
         c->cap = cap;
     }
     prog = malloc(sizeof(*prog));
-    if (!prog || usse_program_load(prog, r->mem, base, va) != USSE_OK) {
+    if (!prog || usse_program_load(prog, r->mem, base, va, phase_va) != USSE_OK) {
         free(prog);
         return NULL;
     }
     c->ent[c->count].va = va;
     c->ent[c->count].code_base = base;
+    c->ent[c->count].phase_va = phase_va;
     c->ent[c->count].prog = prog;
     c->count++;
     return prog;
+}
+
+const USSEProgram *load_program(Renderer *r, uint32_t w0, uint32_t w1)
+{
+    uint32_t phase_va = 0;
+
+    if (w1 & 1) {
+        phase_va = r->job->code_base[w0 & 0xf] + ((w1 >> 1 & 0xfff) << 4);
+    }
+    return load_phases(r, w0, phase_va);
 }
 
 /* a state task that emits to the ta carries a ta state block; any other task (a nop) only
@@ -132,11 +144,36 @@ static bool read_ta_state(Renderer *r, uint32_t addr)
     return true;
 }
 
+/*
+ * a constants entry's task runs over the vertex sa store once its dmas land: the es2 compiler packs mediump
+ * uniforms as f16 pairs and its task unpacks them in place (pck.f32.f16 pa9, pa7), while ca's tasks are nops.
+ * as in the pixel secondary, pa names the sa store inside the task, so a word written through either bank wins
+ */
+static void run_constants_task(Renderer *r, const USSEProgram *task)
+{
+    USSEState st;
+    USSEStatus s;
+
+    usse_state_init(&st);
+    st.env = &r->env;
+    memcpy(st.sa, r->sa, sizeof(st.sa));
+    memcpy(st.pa, r->sa, sizeof(st.pa));
+    s = usse_run(&st, task);
+    if (s != USSE_OK) {
+        note_error(r, "vertex constants usse: %s (insn %u word %016llx)", usse_status_name(s), st.fault_pc,
+                   (unsigned long long)st.fault_word);
+        return;
+    }
+    for (uint32_t i = 0; i < USSE_REGS; i++) {
+        r->sa[i] = st.pa[i] != r->sa[i] && st.sa[i] == r->sa[i] ? st.pa[i] : st.sa[i];
+    }
+}
+
 static void handle_state_entry(Renderer *r, uint32_t word)
 {
     PDSResult res;
     const USSEProgram *task = NULL;
-    uint32_t task_w0 = 0;
+    uint32_t task_w0 = 0, task_w1 = 0;
     bool have_dma = false, have_task = false;
 
     if (!pds_run(r->mem, (word & 0x0fffffffu) << 4, VDM_DATA_WORDS, 0, 0, &res)) {
@@ -148,10 +185,11 @@ static void handle_state_entry(Renderer *r, uint32_t word)
             have_dma = true;
         } else if (res.ev[i].dest == PDS_DOUTU) {
             task_w0 = res.ev[i].w[0];
+            task_w1 = res.ev[i].w[1];
             have_task = true;
         }
     }
-    if (!have_dma || !have_task || !(task = load_program(r, task_w0))) {
+    if (!have_dma || !have_task || !(task = load_program(r, task_w0, task_w1))) {
         return;
     }
     for (uint32_t i = 0; i < res.count; i++) {
@@ -167,7 +205,7 @@ static void handle_state_entry(Renderer *r, uint32_t word)
             if (!read_ta_state(r, dma_addr)) {
                 note_error(r, "ta state block at %#x unreadable", dma_addr);
             }
-            break;
+            return;
         } else {
             /* constants entries may carry several blocks, each into the sa register its control word names */
             uint32_t n = (dma_ctrl & 0xff) + 1, reg = dma_ctrl >> 8 & DOUTD_REG_MASK;
@@ -177,19 +215,25 @@ static void handle_state_entry(Renderer *r, uint32_t word)
             }
         }
     }
+    if (!program_emits_to_ta(task)) {
+        run_constants_task(r, task);
+    }
 }
 
+/* the draw's pixel rectangle: the frame, cut down by the region clip's tiles (pixel sized tiles of 16, which
+ * a 4x render scales with its frame) */
 static void clip_rect(const Renderer *r, int clip[4])
 {
     uint32_t r0 = r->ta.region[0], r1 = r->ta.region[1];
+    int tile = (int)(TILE * r->scale);
 
     clip[0] = 0;
     clip[1] = 0;
     clip[2] = (int)r->fb->width;
     clip[3] = (int)r->fb->height;
     if (r0 >> 31) {
-        int x0 = (int)(r0 >> 16 & 0x7fff) * TILE, x1 = ((int)(r0 & 0x7fff) + 1) * TILE;
-        int y0 = (int)(r1 >> 16 & 0x7fff) * TILE, y1 = ((int)(r1 & 0x7fff) + 1) * TILE;
+        int x0 = (int)(r0 >> 16 & 0x7fff) * tile, x1 = ((int)(r0 & 0x7fff) + 1) * tile;
+        int y0 = (int)(r1 >> 16 & 0x7fff) * tile, y1 = ((int)(r1 & 0x7fff) + 1) * tile;
 
         clip[0] = x0 > clip[0] ? x0 : clip[0];
         clip[1] = y0 > clip[1] ? y0 : clip[1];
@@ -198,7 +242,7 @@ static void clip_rect(const Renderer *r, int clip[4])
     }
 }
 
-static void handle_draw(Renderer *r, const uint32_t w[6])
+uint32_t draw_begin(Renderer *r)
 {
     DrawState *ds;
     uint32_t id;
@@ -211,7 +255,7 @@ static void handle_draw(Renderer *r, const uint32_t w[6])
         if (!n) {
             note_error(r, "out of memory for draw %u", r->ndraws);
             r->stats->skipped_draws++;
-            return;
+            return UINT32_MAX;
         }
         r->draws = n;
         r->cap_draws = cap;
@@ -224,14 +268,28 @@ static void handle_draw(Renderer *r, const uint32_t w[6])
     ds->two_sided = (ds->isp[0][0] >> 11 & 1) && (ds->isp[1][0] >> 11 & 1);
     ds->pass = ds->isp[0][0] >> 25 & 7;
     ds->cull = r->ta.mte & 3;
+    ds->screen_space = r->ta.mte >> 16 & 1;
     clip_rect(r, ds->clip);
     tsp_layout(&r->ta, &ds->layout);
     if (ds->pass != PASS_VIEWPORT) {
         tsp_resolve(r, ds);
     }
-    if (ds->pix.failed || !vertex_assemble(r, id, w)) {
+    if (ds->pix.failed) {
         r->stats->skipped_draws++;
-        ds->pix.failed = true;
+    }
+    return id;
+}
+
+static void handle_draw(Renderer *r, const uint32_t w[6])
+{
+    uint32_t id = draw_begin(r);
+
+    if (id == UINT32_MAX || r->draws[id].pix.failed) {
+        return;
+    }
+    if (!vertex_assemble(r, id, w)) {
+        r->stats->skipped_draws++;
+        r->draws[id].pix.failed = true;
     }
 }
 

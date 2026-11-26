@@ -49,7 +49,8 @@ USSEStatus usse_exec_float(USSEState *st, uint64_t w, uint32_t op)
 {
     uint32_t sub = HI(w, 9, 10);
     bool fmt = H1(w, 22);
-    bool neg1 = H1(w, 5), abs1 = H1(w, 6), neg2 = H1(w, 3), abs2 = H1(w, 4), abs0 = H1(w, 7);
+    /* h7 modifies src0: a negate in the mads, abs in fddp */
+    bool neg1 = H1(w, 5), abs1 = H1(w, 6), neg2 = H1(w, 3), abs2 = H1(w, 4), mod0 = H1(w, 7);
     bool has_src0, fddp = op == 0x02 && (sub == 1 || sub == 2);
     Repeat rep;
     Operand dst, s0 = { .bank = BANK_BAD }, s1, s2;
@@ -63,7 +64,7 @@ USSEStatus usse_exec_float(USSEState *st, uint64_t w, uint32_t op)
     if (op == 0x03) {
         sub = H1(w, 9);
     }
-    has_src0 = (op == 0x00 && sub != 3) || fddp || op == 0x03;
+    has_src0 = (op == 0x00 && sub != 3) || fddp;
     rep = usse_float_repeat(w);
     dst = usse_decode_dst(w, !fddp);
     s1 = usse_decode_src(w, 1, true);
@@ -78,7 +79,7 @@ USSEStatus usse_exec_float(USSEState *st, uint64_t w, uint32_t op)
     }
     if (op == 0x02 && sub == 2) {
         /* fddpc has no source modifiers: h3-8 are its clip plane fields */
-        neg1 = abs1 = neg2 = abs2 = abs0 = false;
+        neg1 = abs1 = neg2 = abs2 = mod0 = false;
     }
     if (dst.bank == BANK_BAD || s1.bank == BANK_BAD || s2.bank == BANK_BAD) {
         return USSE_ERR_UNSUPPORTED;
@@ -86,10 +87,15 @@ USSEStatus usse_exec_float(USSEState *st, uint64_t w, uint32_t op)
 
     if (op == 0x02) {
         float acc0 = 0.0f, acc1 = 0.0f;
+        uint32_t last = 0;
 
         for (uint32_t n = 0; n < rep.count; n++) {
             float a = 0.0f, b, c;
 
+            if (!(rep.mask >> n & 1)) {
+                continue;
+            }
+            last = n;
             if (!usse_read_float(st, s1, usse_repeat_offset(st, &rep, 2, n), &b) ||
                 !usse_read_float(st, s2, usse_repeat_offset(st, &rep, 3, n), &c) ||
                 (fddp && !usse_read_float(st, s0, usse_repeat_offset(st, &rep, 1, n), &a))) {
@@ -98,15 +104,15 @@ USSEStatus usse_exec_float(USSEState *st, uint64_t w, uint32_t op)
             b = apply_mods(b, neg1, abs1);
             c = apply_mods(c, neg2, abs2);
             if (fddp) {
-                a = apply_mods(a, false, abs0);
+                a = apply_mods(a, false, mod0);
                 acc0 = mad(a, b, acc0);
                 acc1 = mad(a, c, acc1);
             } else {
                 acc0 = mad(b, c, acc0);
             }
         }
-        /* only the last iteration's destination is written (hwt_p7 fdp_rpt) */
-        if (!usse_write(st, dst, usse_repeat_offset(st, &rep, 0, rep.count - 1), write_f32(acc0))) {
+        /* one result, in the last run iteration's destination (hwt_p7 fdp_rpt, `[rpt=n moe]` on an sgx545) */
+        if (!usse_write(st, dst, usse_repeat_offset(st, &rep, 0, last), write_f32(acc0))) {
             return USSE_ERR_REGISTER;
         }
         if (fddp) {
@@ -124,16 +130,26 @@ USSEStatus usse_exec_float(USSEState *st, uint64_t w, uint32_t op)
     for (uint32_t n = 0; n < rep.count; n++) {
         float x = 0.0f, y, z, res;
 
+        if (!(rep.mask >> n & 1)) {
+            continue;
+        }
         if ((has_src0 && !usse_read_float(st, s0, usse_repeat_offset(st, &rep, 1, n), &x)) ||
             !usse_read_float(st, s1, usse_repeat_offset(st, &rep, 2, n), &y) ||
             !usse_read_float(st, s2, usse_repeat_offset(st, &rep, 3, n), &z)) {
             return USSE_ERR_REGISTER;
         }
-        x = apply_mods(x, false, abs0);
+        /* h7 negates src0 on the 535: a lowp secondary's `1.0 - b` is `fmad pa13, pa5 [h7], c52, c52` */
+        x = apply_mods(x, mod0, false);
         y = apply_mods(y, neg1, abs1);
         z = apply_mods(z, neg2, abs2);
         if (op == 0x03) {
-            res = sub ? fminf(fmaxf(x, y), z) : fmaxf(fminf(x, z), y);
+            /*
+             * the 535's hw 3 is a two source min / max, not the 545's three source clamp: h9 clear is min, set
+             * is max, and src0 (always r0 in the compiler's code) is not read. glprobe case 38's
+             * clamp(v, u.x, u.y) is `fminmax r0, r0, sa5, v` (max with u.x) then `fmaxmin r0, r0, sa7, r0` (min
+             * with u.y), and case 21's point size constant is `fmaxmin pa7, r0, 511, 8` = 8
+             */
+            res = sub ? fmaxf(y, z) : fminf(y, z);
         } else {
             switch (sub) {
             case 0:
@@ -239,14 +255,20 @@ static void f16_swizzle(uint32_t v, uint32_t swz, float out[2])
     }
 }
 
-/* hw 6: fmad16, both f16 lanes of whole registers, rounded to nearest */
+/*
+ * hw 6: fmad16, both f16 lanes of whole registers, rounded to nearest. the 535 repeats it like the float
+ * classes (rcnt in h21, count or mask in h12-15, operands stepping through the moe state): a vec4 mediump
+ * `v * b + c` is one fmad16 with h21 and h12 (two registers), while a vec4 split over two fmad16s sets only
+ * h12 on each (mask 1, one register). the 545's src1 and src2 swizzles (h13 + h18, h21-22) overlap that
+ * repeat and the 535 compiler never swizzles an fmad16 (it moves operands with smlsi and uses fmad), so only
+ * src0's h9-10 select is kept
+ */
 USSEStatus usse_exec_fmad16(USSEState *st, uint64_t w)
 {
-    uint32_t swz[3] = { HI(w, 9, 10), H1(w, 13) | H1(w, 18) << 1, HI(w, 21, 22) };
+    uint32_t swz[3] = { HI(w, 9, 10), 0, 0 };
     Operand dst = usse_decode_dst(w, true), s[3] = { usse_decode_src0(w, -1), usse_decode_src(w, 1, true),
                                                     usse_decode_src(w, 2, true) };
-    Repeat rep = { .count = H1(w, 12) + 1, .mask = 0xffff,
-                   .step = { 1, (int32_t)H1(w, 15), (int32_t)H1(w, 14), (int32_t)H1(w, 8) } };
+    Repeat rep = usse_float_repeat(w);
 
     if (!usse_pred3(st, HI(w, 24, 26))) {
         return USSE_OK;
@@ -258,6 +280,9 @@ USSEStatus usse_exec_fmad16(USSEState *st, uint64_t w)
         float v[3][2];
         uint32_t out = 0;
 
+        if (!(rep.mask >> n & 1)) {
+            continue;
+        }
         for (int i = 0; i < 3; i++) {
             uint32_t raw;
 
@@ -267,7 +292,8 @@ USSEStatus usse_exec_fmad16(USSEState *st, uint64_t w)
             f16_swizzle(raw, swz[i], v[i]);
         }
         for (int lane = 0; lane < 2; lane++) {
-            float a = apply_mods(v[0][lane], false, H1(w, 7));
+            /* h7 negates src0: the compiler's `-v * b + c` is fmad16 with h7 over unnegated b and c */
+            float a = apply_mods(v[0][lane], H1(w, 7), false);
             float b = apply_mods(v[1][lane], H1(w, 5), H1(w, 6));
             float c = apply_mods(v[2][lane], H1(w, 3), H1(w, 4));
 
@@ -639,10 +665,17 @@ USSEStatus usse_exec_pck(USSEState *st, uint64_t w)
     for (uint32_t n = 0; n < rep.count; n++) {
         uint32_t raw[2], out, taken = 0;
         int nelem, width;
+        /* a whole c10 colour: with all four channels selected and the scale bit set a c10 to c10 pack is a
+         * vector move, the es2 compiler's `pck.c10.c10 i1, sa8, sa7` (c's rgb in sa8, its alpha in sa7) and ca's
+         * `pck.c10.c10 i0, pa0, pa1` before a sop3 on i0. without scale it stays a per channel pack: a lowp
+         * secondary broadcasts c.a with `pck.c10.c10 pa7, pa5, pa5` (glprobe case 39) */
+        bool colour = sfmt == FMT_C10 && dfmt == FMT_C10 && dmask == 0xf && scale;
+        const int16_t *src2_alpha;
 
         if (!(rep.mask >> n & 1)) {
             continue;
         }
+        src2_alpha = colour ? usse_c10_alpha(st, src[1], usse_repeat_offset(st, &rep, 3, n)) : NULL;
         if (!usse_read(st, src[0], usse_repeat_offset(st, &rep, 2, n), &raw[0]) ||
             !usse_read(st, src[1], usse_repeat_offset(st, &rep, 3, n), &raw[1]) ||
             !usse_read(st, dst, usse_repeat_offset(st, &rep, 0, n), &out)) {
@@ -683,13 +716,23 @@ USSEStatus usse_exec_pck(USSEState *st, uint64_t w)
             if (!enabled) {
                 continue;
             }
-            uint32_t which = taken++ & 1;
-            double x = pck_extract(raw[which], sfmt, lane[which]);
+            uint32_t which = taken++ & 1, chan = lane[which];
+            double x;
 
+            if (colour) {
+                /* rgb from src1's three channels, alpha from src2's (channel 0 of a 32 bit register) */
+                which = e == 3;
+                chan = e == 3 ? lane[1] : (uint32_t)e;
+            }
+            x = colour && e == 3 && src2_alpha ? (double)*src2_alpha : pck_extract(raw[which], sfmt, chan);
             bits = pck_convert(x, sfmt, dfmt, scale, rnd);
             if (dfmt == FMT_C10 && e == 3) {
-                /* the 32 bit register keeps a 2 bit alpha; an internal register keeps all 10 (the high
-                 * bits are lost in this model's 32 bit internal registers) */
+                /* the 32 bit register keeps a 2 bit alpha, an internal register all 10 */
+                int16_t *alpha = usse_c10_alpha(st, dst, usse_repeat_offset(st, &rep, 0, n));
+
+                if (alpha) {
+                    *alpha = (int16_t)sign_extend_bits(bits & 0x3ff, 10);
+                }
                 shift = 30;
                 field_mask = 3;
                 bits = bits >> 8 & 3;

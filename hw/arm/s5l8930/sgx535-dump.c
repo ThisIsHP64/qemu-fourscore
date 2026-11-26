@@ -27,7 +27,8 @@
  *                 until the first one)
  *   full record   u32 magic 'SGXF', u32 kick, u32 count, then count pages {u32 device page, u64
  *                 physical page, 4096 bytes}: every mapped page that reads back, written before every
- *                 dump-full'th render packet, so a render can be replayed offline with its vertex,
+ *                 dump-full'th render packet and every transfer packet, so a render can be replayed
+ *                 offline with its vertex,
  *                 index, texture and target memory (about 11 mb each on a booted guest)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -319,8 +320,10 @@ void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet,
 
     f = s->dump_file;
     ok = sgx_dump_map(s) && sgx_dump_code(s) &&
-         (kind != S5L8930_SGX_KIND_RENDER || !s->dump_full || s->renders < s->dump_full_min ||
-          s->renders % s->dump_full ||
+         /* transfers are rare and read memory no packet word points at (the background block), so every
+          * one gets a snapshot when renders do */
+         (!s->dump_full ||
+          (kind == S5L8930_SGX_KIND_RENDER && (s->renders < s->dump_full_min || s->renders % s->dump_full)) ||
           sgx_dump_full(s)) &&
          sgx_dump_put32(f, DUMP_RECORD_MAGIC) && sgx_dump_put32(f, kind) &&
          sgx_dump_put32(f, s->kicks) && sgx_dump_put32(f, packet) &&

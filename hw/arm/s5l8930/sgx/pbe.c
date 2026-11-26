@@ -34,20 +34,16 @@ const char *sgx_pbe_decode(const uint32_t words[4], SGXPbeTarget *t)
     t->bpp = sgx_pbe_format_bytes(t->format);
     t->pitch = sgx_pbe_pitch(words[2]);
     t->addr = words[3] & ~3u;
+    t->rotation = words[3] & 3;
     if (!t->bpp) {
         return "pbe pixel format the driver never packs";
-    }
-    /* the driver moves the address back by the rotated clip alignment for rotations 1 to 3; no capture has
-     * one, and which way the rows turn is not known */
-    if (words[3] & 3) {
-        return "rotated pbe store";
     }
     if (sgx_pbe_is_twiddled(words[2])) {
         t->layout = SGX_PBE_TWIDDLED;
         t->tw_width = 16u << (words[0] >> 28);
         t->tw_height = 16u << (words[0] >> 24 & 0xf);
     } else {
-        t->layout = sgx_pbe_is_linear(words[2]) ? SGX_PBE_LINEAR : SGX_PBE_TILED;
+        t->layout = sgx_pbe_is_blocked(words[2]) ? SGX_PBE_BLOCKED : SGX_PBE_LINEAR;
     }
     return NULL;
 }
@@ -120,9 +116,13 @@ static void put_pixel(uint8_t *p, uint32_t bpp, uint32_t v)
     }
 }
 
-/* the address of pixel (x, y) of a tiled or linear target and how many pixels from it on are contiguous */
+/* the address of pixel (x, y) of a linear, tiled or blocked target and how many pixels from it on are contiguous */
 static uint32_t span_at(const SGXPbeTarget *t, uint32_t x, uint32_t y, uint32_t *addr)
 {
+    if (t->layout == SGX_PBE_BLOCKED) {
+        *addr = t->addr + sgx_block_index(x, y, t->pitch) * t->bpp;
+        return SGX_BLOCK_PIXELS - x % SGX_BLOCK_PIXELS;
+    }
     if (t->layout == SGX_PBE_LINEAR) {
         *addr = t->addr + (y * t->pitch + x) * t->bpp;
         return SPAN_PIXELS;
@@ -146,7 +146,7 @@ static bool clip_range(const SGXPbeTarget *t, uint32_t width, uint32_t height, u
     return *x0 < *x1 && *y0 < *y1;
 }
 
-static bool linear_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t y0, uint32_t y1,
+static bool span_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t y0, uint32_t y1,
                             uint32_t x0, uint32_t x1, uint32_t *pixels, bool store)
 {
     uint8_t buf[SPAN_PIXELS * 4];
@@ -180,6 +180,50 @@ static bool linear_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t w
                 }
             }
             x += n;
+        }
+    }
+    return true;
+}
+
+/* the address of one memory pixel in any layout */
+static uint32_t pixel_addr(const SGXPbeTarget *t, uint32_t x, uint32_t y)
+{
+    uint32_t addr;
+
+    if (t->layout == SGX_PBE_TWIDDLED) {
+        return t->addr + (uint32_t)sgx_twiddle_index(x, y, t->tw_width, t->tw_height) * t->bpp;
+    }
+    span_at(t, x, y, &addr);
+    return addr;
+}
+
+/* a rotated target: frame rows run along memory columns (or backwards), so pixels move one at a time; the
+ * driver only rotates a full screen layer, once per frame */
+static bool rotated_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t height,
+                             uint32_t y0, uint32_t y1, uint32_t x0, uint32_t x1, uint32_t *pixels, bool store)
+{
+    for (uint32_t y = y0; y < y1; y++) {
+        for (uint32_t x = x0; x < x1; x++) {
+            uint32_t mx, my, addr;
+            uint8_t buf[4];
+            uint32_t *px = &pixels[(size_t)y * width + x];
+
+            sgx_pbe_rotate(t->rotation, width, height, x, y, &mx, &my);
+            if (t->layout == SGX_PBE_TWIDDLED && (mx >= t->tw_width || my >= t->tw_height)) {
+                continue;
+            }
+            addr = pixel_addr(t, mx, my);
+            if (store) {
+                put_pixel(buf, t->bpp, sgx_pbe_pack(t->format, *px));
+                if (!sgx_mem_write(mem, addr, buf, t->bpp)) {
+                    return false;
+                }
+            } else {
+                if (!sgx_mem_read(mem, addr, buf, t->bpp)) {
+                    return false;
+                }
+                *px = sgx_pbe_unpack(t->format, get_pixel(buf, t->bpp));
+            }
         }
     }
     return true;
@@ -236,10 +280,13 @@ static bool target_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t w
     if (!clip_range(t, width, height, &y0, &y1, &x0, &x1)) {
         return true;
     }
+    if (t->rotation) {
+        return rotated_transfer(mem, t, width, height, y0, y1, x0, x1, pixels, store);
+    }
     if (t->layout == SGX_PBE_TWIDDLED) {
         return twiddled_transfer(mem, t, width, y0, y1, x0, x1, pixels, store);
     }
-    return linear_transfer(mem, t, width, y0, y1, x0, x1, pixels, store);
+    return span_transfer(mem, t, width, y0, y1, x0, x1, pixels, store);
 }
 
 bool sgx_pbe_target_load(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t height,

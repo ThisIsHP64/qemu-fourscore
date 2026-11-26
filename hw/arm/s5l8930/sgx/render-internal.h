@@ -40,7 +40,7 @@ typedef struct TaState {
     float viewport[6];
     uint32_t output_select;  /* b24-31 output dwords, b11 a colour after the position */
     float wclamp;
-    uint32_t mte;            /* b0-1 cull */
+    uint32_t mte;            /* b0-1 cull, b16 screen space object */
     uint32_t tsp[2];         /* 3 bits of component count per output set, reduced precision mask */
 } TaState;
 
@@ -69,9 +69,10 @@ typedef struct Prim {
     uint32_t provoking;      /* the vertex flat inputs come from */
     uint32_t draw;
     bool always_front;       /* an expanded line or point: no culling, front face stencil */
+    bool point;              /* half of an expanded point: its sprite coordinate can replace output set 0 */
 } Prim;
 
-enum { ITER_F32 = 0, ITER_F16 = 1, ITER_C10 = 2 };
+enum { ITER_F32 = 0, ITER_F16 = 1, ITER_C10 = 2, ITER_U8 = 3 };
 
 /* one input of a pixel program: an iterated output set or a texture sample, in pa order */
 typedef struct TspEntry {
@@ -102,6 +103,7 @@ typedef struct DrawState {
     bool two_sided;
     int pass;
     uint32_t cull;
+    bool screen_space;       /* mte b16: positions are window coordinates, no viewport or clipping */
     int clip[4];             /* x0, y0, x1, y1 in pixels, half open */
     OutputLayout layout;
     PixelProgram pix;
@@ -109,7 +111,7 @@ typedef struct DrawState {
 
 /* programs loaded once per render, keyed by their entry */
 typedef struct ProgramCache {
-    struct { uint32_t va, code_base; USSEProgram *prog; } *ent;
+    struct { uint32_t va, code_base, phase_va; USSEProgram *prog; } *ent;
     uint32_t count, cap;
 } ProgramCache;
 
@@ -119,6 +121,7 @@ typedef struct Renderer {
     SGXFrame *fb;
     SGXRenderStats *stats;
     TaState ta;
+    float scale;             /* frame pixels per viewport pixel: 2 in a 4x msaa render */
     uint32_t sa[USSE_REGS];  /* vertex constants from state entries */
     DrawState *draws;
     uint32_t ndraws, cap_draws;
@@ -156,11 +159,20 @@ static inline uint32_t float_bits(float f)
 
 /* vdm.c */
 uint32_t usse_task_address(const SGXRenderJob *job, uint32_t w0);
-const USSEProgram *load_program(Renderer *r, uint32_t w0);
+/* a usse task from its doutu words: w1 may name a second phase (b0 set, b1-12 its offset in 16 byte units),
+ * which the pixel discard write and ca's colour vertex tasks (four pcks, then the shader as phase 2) use */
+const USSEProgram *load_program(Renderer *r, uint32_t w0, uint32_t w1);
+/* a new draw from the current ta state with its pixel program resolved, UINT32_MAX when it cannot be drawn */
+uint32_t draw_begin(Renderer *r);
 bool vdm_walk(Renderer *r);
 
 /* vertex.c */
 bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6]);
+uint32_t vertex_add(Renderer *r, const Vertex *v);
+bool prim_add(Renderer *r, uint32_t a, uint32_t b, uint32_t c, uint32_t provoking, uint32_t draw, bool always_front);
+
+/* xfer.c */
+bool xfer_objects(Renderer *r);
 
 /* tsp.c */
 void tsp_resolve(Renderer *r, DrawState *ds);

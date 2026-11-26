@@ -6,7 +6,8 @@
  * of a linear texture), T1 format, layout and size, T2 the base address, T3 the sample's half.
  * results are what the 535 returns into the pa or temporary registers: one register of bytes for the 8 bit
  * per channel formats (B, G, R, A from byte 0, whatever order memory holds), the raw bits for the f16 and
- * f32 formats, the raw two channel and one channel values for formats 0x07 and 0x00
+ * f32 formats, the raw two channel and one channel values for formats 0x07 and 0x00 (format 0x00 with T0
+ * b30 is gl's luminance: the unit replicates the byte into b, g and r)
  */
 #ifndef HW_ARM_S5L8930_SGX_TEX_H
 #define HW_ARM_S5L8930_SGX_TEX_H
@@ -35,6 +36,7 @@ typedef struct SGXTexture {
     uint32_t pitch;              /* texels per row of a linear or surface texture */
     uint32_t levels, faces;
     bool filterable;             /* bytes that filter per channel; false for the raw float formats */
+    bool replicate;              /* T0 b30 on format 0x00: the byte fills b, g and r (gl luminance) */
     bool min_linear, mag_linear, mip_linear, mipmapped;
     uint32_t wrap_s, wrap_t, wrap_r;  /* 0 repeat, 1 mirrored repeat, 2 clamp to edge, 3 mirror once */
     float lod_bias;

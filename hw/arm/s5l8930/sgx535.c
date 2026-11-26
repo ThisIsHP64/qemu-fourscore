@@ -271,17 +271,17 @@ static void sgx_render_failed(S5L8930SGXState *s, const char *why)
 }
 
 /*
- * draws a render packet into its target surface with the software renderer. the job completes
- * either way: a render that cannot be drawn only costs the picture, never the guest's stamps.
+ * draws a render or transfer packet into its target surface with the software renderer. the job completes
+ * either way: a packet that cannot be drawn only costs the picture, never the guest's stamps.
  */
-static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet)
+static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet, int kind)
 {
     SGXMem mem = { .opaque = s, .read = sgx_mem_read_cb, .write = sgx_mem_write_cb };
     uint32_t bases[SGX_CODE_BASES];
     SGXRenderJob job;
     SGXRenderStats stats;
-    SGXFrame fb;
     const char *why;
+    bool ended, ok;
     int64_t start = g_get_monotonic_time();
 
     if (!s->render) {
@@ -290,39 +290,29 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet)
     for (int i = 0; i < SGX_CODE_BASES; i++) {
         bases[i] = s->regs[SGX_USE_CODE_BASE0 / 4 + i];
     }
-    if (!sgx_job_from_packet(&mem, packet, bases, &job)) {
-        sgx_render_failed(s, "no vdm stream or end of tile state");
+    ok = kind == S5L8930_SGX_KIND_RENDER ? sgx_job_from_packet(&mem, packet, bases, &job)
+                                         : sgx_job_from_transfer(&mem, packet, bases, &job);
+    if (!ok) {
+        sgx_render_failed(s, kind == S5L8930_SGX_KIND_RENDER ? "no vdm stream or end of tile state"
+                                                             : "transfer without objects or end of tile state");
         return;
     }
     job.threads = s->render_threads;
-    fb.width = sgx_job_width(&job);
-    fb.height = sgx_job_height(&job);
-    if (fb.width > SGX_RENDER_MAX_DIM || fb.height > SGX_RENDER_MAX_DIM) {
+    for (int i = 0; i < SGX_BIF_TILES; i++) {
+        job.bif[i] = s->regs[SGX_BIF_TILE0_REG / 4 + i];
+    }
+    if (sgx_job_frame_width(&job) > SGX_RENDER_MAX_DIM || sgx_job_frame_height(&job) > SGX_RENDER_MAX_DIM) {
         sgx_render_failed(s, "implausible frame size");
         return;
     }
-    fb.pixels = g_try_new0(uint32_t, (size_t)fb.width * fb.height);
-    if (!fb.pixels) {
-        sgx_render_failed(s, "out of memory");
-        return;
-    }
-    /* the tiles start as the target's previous contents, which partial draws rely on */
-    if (!sgx_pbe_surface_load(&mem, job.pbe, fb.width, fb.height, 0, fb.height, fb.pixels, &why)) {
+    ok = sgx_job_execute(&job, &mem, &stats, &ended, &why);
+    s->draws += stats.draws;
+    s->draws_skipped += stats.skipped_draws;
+    if (!ok) {
         sgx_render_failed(s, why);
-    } else {
-        bool ended = sgx_render_run(&job, &mem, &fb, &stats);
-
-        s->draws += stats.draws;
-        s->draws_skipped += stats.skipped_draws;
-        if (!ended || stats.errors) {
-            sgx_render_failed(s, stats.errors ? stats.last_error : "vdm stream not walked to its end");
-        }
-        if (fb.dirty_y1 > fb.dirty_y0 &&
-            !sgx_pbe_surface_store(&mem, job.pbe, fb.width, fb.height, fb.dirty_y0, fb.dirty_y1, fb.pixels, &why)) {
-            sgx_render_failed(s, why);
-        }
+    } else if (!ended || stats.errors) {
+        sgx_render_failed(s, stats.errors ? stats.last_error : "vdm stream not walked to its end");
     }
-    g_free(fb.pixels);
     s->render_us += g_get_monotonic_time() - start;
 }
 
@@ -394,9 +384,7 @@ static void sgx_drain_job_ring(S5L8930SGXState *s, uint32_t job, const SGXRingLa
         }
         /* captured before completion, while slots and records still hold the host's values */
         s5l8930_sgx_dump_packet(s, layout->kind, packet, size);
-        if (layout->kind == S5L8930_SGX_KIND_RENDER) {
-            sgx_render_packet(s, packet);
-        }
+        sgx_render_packet(s, packet, layout->kind);
         sgx_release_slots(s, packet, size);
         sgx_apply_records(s, packet, layout);
         read = (read + size) % JOB_RING_SIZE;

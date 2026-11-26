@@ -5,7 +5,7 @@
  * douti (one word on the 535, `_sgxSetupIteratorsAndTextureLookups` in the guest's gl driver, docs/sgx535.md
  * phase 7): b0-3 the output set a texture sample takes its coordinate from (0xf none), b8 2d sample, b9
  * projected sample, b11 last sample; b12-15 the iterated source (output sets 0-7, 0xa the colour block,
- * 0xf none), b16 point sprite coordinate, b22-23 components - 1, b24 iterate, b25 last iterate, b26 smooth
+ * 0xd the fragment's position, 0xe the triangle's depth plane, 0xf none), b16 point sprite coordinate, b22-23 components - 1, b24 iterate, b25 last iterate, b26 smooth
  * (clear is flat), b28 c10 result, b29 f16 result. one word iterates first and samples second, and the
  * results fill pa from pa0 in program order. the n'th sample takes the n'th doutt's texture words
  */
@@ -17,6 +17,20 @@
 
 #define DOUTI_NONE 0xfu
 #define SRC_COLOUR0 0xau
+/*
+ * the depth plane a discarding program hands back to the isp: the driver appends `0d80e00f` (3 components)
+ * after the program's own inputs when it links visibility feedback, and the program's `pcoeff` reads it.
+ * the renderer's pcoeff is a no-op (the isp keeps the triangle's own depth), so the values only have to be
+ * the plane: z = a x + b y + c in window pixels
+ */
+#define SRC_DEPTH_PLANE 0xeu
+/*
+ * gl_FragCoord: the driver's iterator kind 3 (`0f80d00f`, 3 components). x and y are the pixel's integer
+ * corner in the target's memory order: the compiler's floor(gl_FragCoord.xy) is `fsubflr` then x + |fract x|,
+ * which only gives the pixel number for an integer input, and the program flips y itself with a constant
+ * (sa6 = 1, 0 for an fbo, whose memory rows are gl's). then the window depth and 1 / w, linear in screen space
+ */
+#define SRC_POSITION 0xdu
 
 /*
  * the output layout: the position, the colour block when output select b11 is set (the clear objects'
@@ -107,7 +121,7 @@ static bool run_secondary(Renderer *r, PixelProgram *p)
         if (res.ev[i].dest != PDS_DOUTU) {
             continue;
         }
-        code = load_program(r, res.ev[i].w[0]);
+        code = load_program(r, res.ev[i].w[0], res.ev[i].w[1]);
         if (!code) {
             note_error(r, "pixel secondary code %#x unreadable", usse_task_address(r->job, res.ev[i].w[0]));
             return false;
@@ -145,12 +159,19 @@ static bool decode_douti(Renderer *r, const DrawState *ds, PixelProgram *p, uint
         TspEntry e = { .src = src, .comps = (w >> 22 & 3) + 1, .flat = !(w >> 26 & 1), .sprite = w >> 16 & 1 };
 
         e.fmt = w >> 28 & 1 ? ITER_C10 : (w >> 29 & 1 ? ITER_F16 : ITER_F32);
-        if (src == SRC_COLOUR0 ? ds->layout.colour0 < 0 : src >= ds->layout.nsets && !e.sprite) {
+        /* the colour block without a precision bit is the fixed function colour: one bgra8 dword, as the
+         * driver's clear (douti 03c0a00f, pixel program mov o0, pa0) needs */
+        if (src == SRC_COLOUR0 && e.fmt == ITER_F32) {
+            e.fmt = ITER_U8;
+        }
+        if (src == SRC_DEPTH_PLANE || src == SRC_POSITION) {
+            e.fmt = ITER_F32;
+        } else if (src == SRC_COLOUR0 ? ds->layout.colour0 < 0 : src >= ds->layout.nsets && !e.sprite) {
             note_error(r, "douti %08x iterates source %#x the outputs do not hold (output select %08x tsp %08x)",
                        w, src, r->ta.output_select, r->ta.tsp[0]);
             return false;
         }
-        if (src > 7 && src != SRC_COLOUR0) {
+        if (src > 7 && src != SRC_COLOUR0 && src != SRC_DEPTH_PLANE && src != SRC_POSITION) {
             note_error(r, "douti %08x iterate source %#x is not modelled", w, src);
             return false;
         }
@@ -190,7 +211,7 @@ void tsp_resolve(Renderer *r, DrawState *ds)
     for (uint32_t i = 0; i < res.count; i++) {
         switch (res.ev[i].dest) {
         case PDS_DOUTU:
-            p->code = load_program(r, res.ev[i].w[0]);
+            p->code = load_program(r, res.ev[i].w[0], res.ev[i].w[1]);
             break;
         case PDS_DOUTT:
             memcpy(textures[ntex++], res.ev[i].w, sizeof(textures[0]));
@@ -283,6 +304,13 @@ static uint32_t c10(double v)
     return val < 0.0 ? 0 : (val > 510.0 ? 510 : (uint32_t)val);
 }
 
+static uint32_t u8(double v)
+{
+    double val = v * 255.0 + 0.5;
+
+    return val < 0.0 ? 0 : (val > 255.0 ? 255 : (uint32_t)val);
+}
+
 static bool put(USSEState *st, uint32_t *reg, uint32_t value)
 {
     if (*reg >= USSE_REGS) {
@@ -292,15 +320,55 @@ static bool put(USSEState *st, uint32_t *reg, uint32_t value)
     return true;
 }
 
+/* the plane through the triangle's window depths: a, b and c of z = a x + b y + c */
+static void depth_plane(const Vertex *const v[3], double out[4])
+{
+    double x1 = (double)v[1]->x - v[0]->x, y1 = (double)v[1]->y - v[0]->y, z1 = (double)v[1]->z - v[0]->z;
+    double x2 = (double)v[2]->x - v[0]->x, y2 = (double)v[2]->y - v[0]->y, z2 = (double)v[2]->z - v[0]->z;
+    double det = x1 * y2 - x2 * y1;
+
+    out[0] = det != 0.0 ? (z1 * y2 - z2 * y1) / det : 0.0;
+    out[1] = det != 0.0 ? (x1 * z2 - x2 * z1) / det : 0.0;
+    out[2] = v[0]->z - out[0] * v[0]->x - out[1] * v[0]->y;
+    out[3] = 1.0;
+}
+
+/* the window position at screen weights l (taken at the pixel centre), as the pixel's corner in viewport pixels */
+static void position(const Vertex *const v[3], const double l[3], double scale, double out[4])
+{
+    out[0] = floor((l[0] * v[0]->x + l[1] * v[1]->x + l[2] * v[2]->x) / scale);
+    out[1] = floor((l[0] * v[0]->y + l[1] * v[1]->y + l[2] * v[2]->y) / scale);
+    out[2] = l[0] * v[0]->z + l[1] * v[1]->z + l[2] * v[2]->z;
+    out[3] = l[0] / v[0]->w + l[1] / v[1]->w + l[2] / v[2]->w;
+}
+
 static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const v[3], const Vertex *flat,
-                    const double l[3], USSEState *st, uint32_t *reg)
+                    const double l[3], double scale, USSEState *st, uint32_t *reg)
 {
     double val[4] = { 0 };
+
+    if (e->src == SRC_DEPTH_PLANE || e->src == SRC_POSITION) {
+        if (e->src == SRC_DEPTH_PLANE) {
+            depth_plane(v, val);
+        } else {
+            position(v, l, scale, val);
+        }
+        for (uint32_t k = 0; k < e->comps; k++) {
+            if (!put(st, reg, float_bits((float)val[k]))) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     for (uint32_t k = 0; k < e->comps; k++) {
         val[k] = interp(ds, e, v, flat, l, k);
     }
     switch (e->fmt) {
+    case ITER_U8:
+        /* components r, g, b, a as the pbe takes a pixel: b in the low byte */
+        return put(st, reg, u8(val[2]) | u8(val[1]) << 8 | u8(val[0]) << 16 |
+                            (e->comps > 3 ? u8(val[3]) : 255u) << 24);
     case ITER_C10:
         if (!put(st, reg, c10(val[0]) | (e->comps > 1 ? c10(val[1]) << 10 : 0) |
                           (e->comps > 2 ? c10(val[2]) << 20 : 0))) {
@@ -334,12 +402,24 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double
     const Vertex *flat = &r->verts[p->provoking];
     uint32_t reg[USSE_QUAD] = { 0 };
 
-    for (uint32_t i = 0; i < ds->pix.nent; i++) {
-        const TspEntry *e = &ds->pix.ent[i];
+    bool sprite_set0 = p->point && ds->layout.psize >= 0;
 
+    for (uint32_t i = 0; i < ds->pix.nent; i++) {
+        TspEntry pe = ds->pix.ent[i];
+        const TspEntry *e = &pe;
+
+        /*
+         * a point whose program writes a point size (output select b8) has its sprite coordinate in output set
+         * 0: es2 reserves that set for gl_PointCoord whenever gl_PointSize is written, the program reads it with
+         * no sprite bit in the douti (`2f40000f`) and the vertex program never writes the set (glprobe case
+         * 21; CLEANROOM-COVERAGE.md "set 0 reserved"). without a point size, set 0 is an ordinary varying
+         */
+        if (sprite_set0 && !pe.sample && pe.src == 0) {
+            pe.sprite = true;
+        }
         if (!e->sample) {
             for (uint32_t l = 0; l < USSE_QUAD; l++) {
-                if (lanes[l] && !iterate(ds, e, v, flat, bary[l], lanes[l], &reg[l])) {
+                if (lanes[l] && !iterate(ds, e, v, flat, bary[l], r->scale, lanes[l], &reg[l])) {
                     note_error(r, "pixel inputs overflow the primary attributes");
                     return false;
                 }
@@ -347,7 +427,8 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double
             continue;
         }
         /* the coordinate of every lane first: the level of detail comes from the quad's differences */
-        TspEntry ce = { .src = e->coord_set, .comps = ds->layout.set_size[e->coord_set] };
+        TspEntry ce = { .src = e->coord_set, .comps = ds->layout.set_size[e->coord_set],
+                        .sprite = sprite_set0 && e->coord_set == 0 };
         float coord[USSE_QUAD][3] = { { 0 } };
 
         for (uint32_t l = 0; l < USSE_QUAD; l++) {
@@ -376,9 +457,11 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const double
 
             memcpy(req.state, e->tex_words, sizeof(req.state));
             memcpy(req.coord, coord[l], sizeof(req.coord));
+            /* neighbours are a pixel apart, or a sample (half a pixel) in a 4x render: the level of detail
+             * stays the one of the resolved pixel */
             for (uint32_t k = 0; k < 3; k++) {
-                req.grad[k] = coord[x1][k] - coord[x0][k];
-                req.grad[3 + k] = coord[y1][k] - coord[y0][k];
+                req.grad[k] = (coord[x1][k] - coord[x0][k]) * r->scale;
+                req.grad[3 + k] = (coord[y1][k] - coord[y0][k]) * r->scale;
             }
             if (!sgx_tex_sample(e->tex, &req, out, &count)) {
                 note_error(r, "texture sample failed");
@@ -400,10 +483,19 @@ bool tsp_sample(void *opaque, const USSESampleRequest *req, uint32_t out[4], uin
     Renderer *r = opaque;
     char err[96];
     const SGXTexture *t = sgx_tex_get(&r->tex, req->state, err, sizeof(err));
+    USSESampleRequest scaled;
 
     if (!t) {
         note_error(r, "smp texture %08x %08x %08x: %s", req->state[0], req->state[1], req->state[2], err);
         return false;
+    }
+    if (req->has_grad && r->scale != 1.0f) {
+        /* quad gradients of a 4x render span a sample; the level of detail is the resolved pixel's */
+        scaled = *req;
+        for (int k = 0; k < 6; k++) {
+            scaled.grad[k] *= r->scale;
+        }
+        req = &scaled;
     }
     return sgx_tex_sample(t, req, out, count);
 }

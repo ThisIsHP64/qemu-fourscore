@@ -12,7 +12,6 @@ bool usse_insn_is_end(uint64_t w)
     uint32_t op = HI(w, 27, 31);
 
     switch (op) {
-    case 0x06:  /* fmad16: h18 is part of src1's swizzle */
     case 0x07:  /* efo: h18-19 are its internal write select */
     case 0x09:  /* test and testmask take no end */
     case 0x0f:
@@ -22,10 +21,10 @@ bool usse_insn_is_end(uint64_t w)
     case 0x1e:
         return false;
     case 0x08:
-        /* h18 ends a pck only in the mask form. the 535's ca vertex tasks expand a u8 colour with four pcks in
-         * the repeat form (h21 rcnt) whose last sets h18, and the position code after them must still run; the
-         * es2 compiler's uniform loader ends on a mask form pck with h18 and nothing but zeros after it */
-        return H1(w, 18) && !H1(w, 21);
+        /* h18 ends a pck in both repeat forms: the es2 compiler's one instruction pixel secondary
+         * `pck.f16.f16 pa5, pa5.l2, pa5 [rcnt rpt=2 end]` is followed by stale code. ca's colour vertex task
+         * also ends on its fourth pck; the shader after it runs as the doutu's second phase */
+        return H1(w, 18);
     case 0x1f: {
         uint32_t group = HI(w, 20, 22);
 
@@ -100,7 +99,8 @@ static bool quad_aware(uint64_t w)
     return op == 0x04 || op == 0x1c;
 }
 
-USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code_base, uint32_t entry_va)
+USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code_base, uint32_t entry_va,
+                             uint32_t phase_va)
 {
     Visit *v = calloc(1, sizeof(*v));
     uint32_t *work = malloc(USSE_MAX_INSNS * sizeof(uint32_t)), nwork = 0;
@@ -114,6 +114,9 @@ USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code
         return USSE_ERR_FETCH;
     }
     work[nwork++] = entry_va;
+    if (phase_va) {
+        work[nwork++] = phase_va;
+    }
     while (nwork) {
         uint32_t addr = work[--nwork];
 
@@ -177,6 +180,7 @@ USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code
     prog->base_va = lo;
     prog->code_base = code_base;
     prog->entry = (entry_va - lo) / 8;
+    prog->phase1 = phase_va ? (phase_va - lo) / 8 : UINT32_MAX;
     prog->count = (hi - lo) / 8 + 1;
     memset(prog->insn, 0, prog->count * sizeof(prog->insn[0]));
     prog->quad_ops = false;
@@ -557,6 +561,9 @@ USSEStatus usse_exec_deriv(USSEState **lanes, uint32_t nlanes, uint64_t w)
             int32_t off = usse_repeat_offset(st, &rep, 2, n);
             float va = 0.0f, vb = 0.0f;
 
+            if (!(rep.mask >> n & 1)) {
+                continue;
+            }
             if (a && b && (!usse_read_float(a, src, off, &va) || !usse_read_float(b, src, off, &vb))) {
                 return USSE_ERR_REGISTER;
             }
@@ -572,6 +579,9 @@ USSEStatus usse_exec_deriv(USSEState **lanes, uint32_t nlanes, uint64_t w)
             continue;
         }
         for (uint32_t n = 0; n < rep.count; n++) {
+            if (!(rep.mask >> n & 1)) {
+                continue;
+            }
             if (!usse_write(st, dst, usse_repeat_offset(st, &rep, 0, n), write_f32(res[l][n]))) {
                 return USSE_ERR_REGISTER;
             }
@@ -782,11 +792,19 @@ static USSEStatus fail(USSEState *st, USSEStatus status, uint64_t w)
     return status;
 }
 
-USSEStatus usse_run(USSEState *st, const USSEProgram *prog)
+/* a task starts at its entry with the second phase its doutu named, if any, queued */
+static void start_task(USSEState *st, const USSEProgram *prog)
 {
     st->steps = 0;
     st->pc = prog->entry;
     st->done = false;
+    st->has_next_phase = prog->phase1 != UINT32_MAX;
+    st->next_phase = st->has_next_phase ? prog->phase1 : 0;
+}
+
+USSEStatus usse_run(USSEState *st, const USSEProgram *prog)
+{
+    start_task(st, prog);
     while (!st->done) {
         uint64_t w;
         uint32_t next = UINT32_MAX;
@@ -819,9 +837,7 @@ USSEStatus usse_run_quad(USSEState *lanes[USSE_QUAD], const USSEProgram *prog, u
     *fault_lane = 0;
     for (uint32_t l = 0; l < USSE_QUAD; l++) {
         if (lanes[l]) {
-            lanes[l]->steps = 0;
-            lanes[l]->pc = prog->entry;
-            lanes[l]->done = false;
+            start_task(lanes[l], prog);
         }
     }
     for (;;) {

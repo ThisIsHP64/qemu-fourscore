@@ -173,14 +173,20 @@ static void test_black_quad_with_split_constants(void)
     g_free(fake.surface);
 }
 
-/* twiddled textures: square tiles of min(w, h, 16), morton order with y in the lowest bit inside a tile */
+/* twiddled textures (the 535 driver's getTwiddledAddress): y and x bits interleave from y0 up while both sides
+ * have bits, the longer side's rest goes on top; no 16 texel tiles as on the 545 */
 static void test_twiddle_index(void)
 {
-    /* 64 x 64: the 16 x 16 tiles show up, x4 is bit 8 and y4 bit 10 */
+    /* 64 x 64: plain morton order, x4 is bit 9 and y4 bit 8 (the probe's copy-tex case pins it) */
     g_assert_cmpuint(sgx_twiddle_index(1, 0, 64, 64), ==, 2);
     g_assert_cmpuint(sgx_twiddle_index(0, 1, 64, 64), ==, 1);
-    g_assert_cmpuint(sgx_twiddle_index(16, 0, 64, 64), ==, 256);
-    g_assert_cmpuint(sgx_twiddle_index(0, 16, 64, 64), ==, 1024);
+    g_assert_cmpuint(sgx_twiddle_index(16, 0, 64, 64), ==, 512);
+    g_assert_cmpuint(sgx_twiddle_index(0, 16, 64, 64), ==, 256);
+    g_assert_cmpuint(sgx_twiddle_index(32, 32, 64, 64), ==, 3072);
+    /* 128 x 32: squares of 32 one after another along x */
+    g_assert_cmpuint(sgx_twiddle_index(31, 31, 128, 32), ==, 1023);
+    g_assert_cmpuint(sgx_twiddle_index(32, 0, 128, 32), ==, 1024);
+    g_assert_cmpuint(sgx_twiddle_index(96, 1, 128, 32), ==, 3073);
     /* 1024 x 2 (the settings pinstripe): a row of 2 x 2 tiles */
     g_assert_cmpuint(sgx_twiddle_index(0, 1, 1024, 2), ==, 1);
     g_assert_cmpuint(sgx_twiddle_index(1, 0, 1024, 2), ==, 2);
@@ -220,9 +226,17 @@ enum { Z_NEVER, Z_LESS, Z_EQUAL, Z_LEQUAL, Z_GREATER, Z_NOTEQUAL, Z_GEQUAL, Z_AL
 
 static const uint32_t syn_code[] = { 0xa0000000, 0x28a17001, 0xa0200000, 0xfb275000 };
 
+/* a zls buffer for the whole frame: float depth for 640 x 960 (already padded), then a stencil byte each */
+#define SYN_ZLS_BASE 0x99000000u
+#define SYN_ZLS_DEPTH 0x1000u
+#define SYN_ZLS_STENCIL (SYN_ZLS_DEPTH + WIDTH * HEIGHT * 4u)
+#define SYN_ZLS_BYTES (SYN_ZLS_STENCIL + WIDTH * HEIGHT)
+
 typedef struct Synth {
     uint8_t *surface, *heap, *vdm;
+    uint8_t *zls;          /* shared between the renders of a zls test, null otherwise */
     uint32_t heap_used, vdm_used;
+    SGXZls job_zls;        /* the zls words syn_run gives its job; ctl 0 leaves zls off */
 } Synth;
 
 static bool syn_read(void *opaque, uint32_t dva, void *buf, size_t len)
@@ -241,6 +255,10 @@ static bool syn_read(void *opaque, uint32_t dva, void *buf, size_t len)
         memcpy(buf, (const uint8_t *)syn_code + (dva - SYN_CODE), len);
         return true;
     }
+    if (s->zls && dva >= SYN_ZLS_BASE && dva - SYN_ZLS_BASE + len <= SYN_ZLS_BYTES) {
+        memcpy(buf, s->zls + (dva - SYN_ZLS_BASE), len);
+        return true;
+    }
     Fake fake = { .surface = s->surface };
 
     return fake_read(&fake, dva, buf, len);
@@ -251,6 +269,10 @@ static bool syn_write(void *opaque, uint32_t dva, const void *buf, size_t len)
     Synth *s = opaque;
     Fake fake = { .surface = s->surface };
 
+    if (s->zls && dva >= SYN_ZLS_BASE && dva - SYN_ZLS_BASE + len <= SYN_ZLS_BYTES) {
+        memcpy(s->zls + (dva - SYN_ZLS_BASE), buf, len);
+        return true;
+    }
     return fake_write(&fake, dva, buf, len);
 }
 
@@ -357,8 +379,9 @@ static void syn_draw(Synth *s, uint32_t prim, bool fan, const SynVertex *v, uint
     }
     vb = syn_alloc(s, data, n * 32);
     ib = syn_alloc(s, idx, (n + 2) * 2);
-    /* the fixture's vertex pds with two 4 dword blocks at a 32 byte stride and the pass through task */
-    const uint32_t pds[] = { vb, 0x0003, vb + 16, 0x0403, (SYN_CODE - 0x94000000u) << 4 | 2, 0xb7, 0, 0, 0x20, 0, 0, 0,
+    /* the fixture's vertex pds with two 4 dword blocks at a 32 byte stride and the pass through task, which
+     * is whole in one phase (the fixture's w1 0xb7 would start its colour shader as a second phase) */
+    const uint32_t pds[] = { vb, 0x0003, vb + 16, 0x0403, (SYN_CODE - 0x94000000u) << 4 | 2, 0, 0, 0, 0x20, 0, 0, 0,
                              0x67800072, 0x2f032343, 0x2f072343, 0x030803e5, 0xaf000000 };
 
     pds_at = syn_alloc(s, pds, sizeof(pds));
@@ -390,6 +413,10 @@ static uint32_t *syn_run(Synth *s, SGXRenderStats *stats)
     SGXRenderJob job = { .vdm_start = SYN_VDM, .pbe = { 0, 0x003bf27f, 0x01ff8000, TARGET }, .threads = 2 };
     SGXFrame fb = { .width = WIDTH, .height = HEIGHT };
 
+    job.zls = s->job_zls;
+    if (!job.zls.ctl) {
+        job.zls.bg_depth = 1.0f;
+    }
     syn_vdm(s, 0xc0000000u);
     job.code_base[2] = 0x94000000;
     fb.pixels = g_new(uint32_t, WIDTH * HEIGHT);
@@ -643,7 +670,7 @@ static void test_synth_strip_fan(void)
     syn_free(s);
 }
 
-/* lines (vdm prim 1) are ispb b8-15 sixteenths wide; points (prim 2) without a size output are one pixel */
+/* lines (vdm prim 1) are ispa b28-31 + 1 pixels wide; points (prim 2) without a size output are one pixel */
 static void test_synth_lines_points(void)
 {
     Synth *s = syn_new();
@@ -653,9 +680,9 @@ static void test_synth_lines_points(void)
                                  syn_px(400.5f, 400, 0.5f, GREEN), syn_px(400.5f, 600, 0.5f, GREEN) };
     const SynVertex points[2] = { syn_px(50.5f, 50.5f, 0.5f, BLUE), syn_px(600.5f, 900.5f, 0.5f, BLUE) };
 
-    syn_state(s, Z_ALWAYS << 22, 0xf0 | 0x10u << 8, 0, 0);
+    syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
     syn_draw(s, 1, false, lines, 4);
-    syn_state(s, Z_ALWAYS << 22, 0xf0 | 0x40u << 8, 0, 0);
+    syn_state(s, Z_ALWAYS << 22 | 3u << 28, 0xf0, 0, 0);
     syn_draw(s, 1, false, (const SynVertex[2]){ syn_px(100, 700, 0.5f, GREEN), syn_px(300, 700, 0.5f, GREEN) }, 2);
     syn_draw(s, 2, false, points, 2);
     f = syn_run(s, &stats);
@@ -712,6 +739,187 @@ static void test_synth_clipping(void)
     syn_free(s);
 }
 
+/*
+ * depth bias as the probe's depth-bias case draws it: coplanar rectangles with depth less, the second pulled
+ * nearer (ispb units field -16, the driver's clamp of glPolygonOffset(0, -64)) and the third pushed away (15);
+ * a slope factor alone (ispb b20-24) lifts a slanted rectangle off an identical one
+ */
+static void test_synth_depth_bias(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+    const SynVertex slant[6] = {
+        syn_px(0, 600, 0.2f, RED), syn_px(640, 600, 0.8f, RED), syn_px(640, 700, 0.8f, RED),
+        syn_px(640, 700, 0.8f, RED), syn_px(0, 700, 0.2f, RED), syn_px(0, 600, 0.2f, RED),
+    };
+    SynVertex slant2[6];
+
+    for (int i = 0; i < 6; i++) {
+        slant2[i] = slant[i];
+        slant2[i].bgra = GREEN;
+    }
+    syn_state(s, Z_LESS << 22, 0xf0, 0, 0);
+    syn_rect(s, 0, 0, 640, 400, 0.25f, RED);
+    syn_state(s, Z_LESS << 22, 0xf0 | 0x10u << 15, 0, 0);
+    syn_rect(s, 0, 0, 320, 400, 0.25f, GREEN);
+    syn_state(s, Z_LESS << 22, 0xf0 | 0x0fu << 15, 0, 0);
+    syn_rect(s, 320, 0, 640, 400, 0.25f, BLUE);
+    syn_state(s, Z_LESS << 22, 0xf0, 0, 0);
+    syn_draw(s, 0, false, slant, 6);
+    syn_state(s, Z_LESS << 22, 0xf0 | 0x1fu << 20, 0, 0);
+    syn_draw(s, 0, false, slant2, 6);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 160, 200), ==, GREEN);
+    g_assert_cmphex(AT(f, 480, 200), ==, RED);
+    g_assert_cmphex(AT(f, 320, 650), ==, GREEN);
+    g_free(f);
+    syn_free(s);
+}
+
+/* a 4x msaa render (job scale 2) keeps its pixel sized viewport and region clips while the frame holds
+ * 2 x 2 samples a pixel: a rectangle lands at twice its coordinates */
+static void test_synth_msaa_scale(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    SGXMem mem = { .opaque = s, .read = syn_read, .write = syn_write };
+    SGXRenderJob job = { .vdm_start = SYN_VDM, .pbe = { 0, 0x003bf27f, 0x01ff8000, TARGET }, .threads = 2,
+                         .scale = 2 };
+    SGXFrame fb = { .width = 2 * WIDTH, .height = 2 * HEIGHT };
+
+    job.zls.bg_depth = 1.0f;
+    job.code_base[2] = 0x94000000;
+    syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+    syn_rect(s, 100, 100, 300, 300, 0.5f, RED);
+    syn_vdm(s, 0xc0000000u);
+    fb.pixels = g_new(uint32_t, (size_t)fb.width * fb.height);
+    for (size_t i = 0; i < (size_t)fb.width * fb.height; i++) {
+        fb.pixels[i] = SYN_CLEAR;
+    }
+    g_assert_true(sgx_render_run(&job, &mem, &fb, &stats));
+    g_assert_cmpuint(stats.errors, ==, 0);
+    g_assert_cmphex(fb.pixels[(size_t)200 * fb.width + 200], ==, RED);
+    g_assert_cmphex(fb.pixels[(size_t)599 * fb.width + 599], ==, RED);
+    g_assert_cmphex(fb.pixels[(size_t)199 * fb.width + 400], ==, SYN_CLEAR);
+    g_assert_cmphex(fb.pixels[(size_t)400 * fb.width + 600], ==, SYN_CLEAR);
+    g_free(fb.pixels);
+    syn_free(s);
+}
+
+/* sgx_job_execute with a frame twice the pbe's clip stores every 2 x 2 pixels as their average: a rectangle
+ * that starts on an odd frame column leaves a half covered target column (the msaa resolve's downscale) */
+static void test_synth_execute_downscale(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    SGXMem mem = { .opaque = s, .read = syn_read, .write = syn_write };
+    /* a linear 320 x 480 target at the pitch of 1024 */
+    SGXRenderJob job = { .vdm_start = SYN_VDM, .pbe = { 0, 479u << 12 | 319u, 0x01ff8000, TARGET }, .threads = 2,
+                         .scale = 1, .frame_w = WIDTH, .frame_h = HEIGHT };
+    const char *why = "unset";
+    bool ended = false;
+    uint32_t px[3];
+
+    memset(s->surface, 0, TARGET_BYTES);
+    job.zls.bg_depth = 1.0f;
+    job.code_base[2] = 0x94000000;
+    syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+    syn_rect(s, 101, 100, 300, 300, 0.5f, 0xff0000feu);
+    syn_vdm(s, 0xc0000000u);
+    g_assert_cmpuint(sgx_job_downscale(&job), ==, 2);
+    g_assert_true(sgx_job_execute(&job, &mem, &stats, &ended, &why));
+    g_assert_true(ended);
+    g_assert_null(why);
+    g_assert_cmpuint(stats.errors, ==, 0);
+    memcpy(&px[0], s->surface + ((size_t)100 * 1024 + 100) * 4, 4);
+    memcpy(&px[1], s->surface + ((size_t)100 * 1024 + 50) * 4, 4);
+    memcpy(&px[2], s->surface + ((size_t)100 * 1024 + 49) * 4, 4);
+    g_assert_cmphex(px[0], ==, 0xff0000feu);
+    g_assert_cmphex(px[1], ==, 0x8000007fu);   /* half of 0xff0000fe over the cleared 0, rounded */
+    g_assert_cmphex(px[2], ==, 0);
+    syn_free(s);
+}
+
+/* the zls order covers every pixel of a padded buffer once, and a tile is 512 words of 32 x 16 */
+static void test_zls_index(void)
+{
+    const uint32_t w = 72, pw = 96, ph = 48;
+    uint8_t *seen = g_malloc0(pw * ph);
+
+    for (uint32_t y = 0; y < ph; y++) {
+        for (uint32_t x = 0; x < pw; x++) {
+            uint32_t i = sgx_zls_index(x, y, w);
+
+            g_assert_cmpuint(i, <, pw * ph);
+            g_assert_cmpuint(seen[i], ==, 0);
+            seen[i] = 1;
+        }
+    }
+    g_free(seen);
+    /* the 545 captures' order: y0 x0 y1 x1 ..., the right 16 columns of a tile after the left ones */
+    g_assert_cmpuint(sgx_zls_index(0, 1, w), ==, 1);
+    g_assert_cmpuint(sgx_zls_index(1, 0, w), ==, 2);
+    g_assert_cmpuint(sgx_zls_index(16, 0, w), ==, 256);
+    g_assert_cmpuint(sgx_zls_index(32, 0, w), ==, 512);
+    g_assert_cmpuint(sgx_zls_index(0, 16, w), ==, 3 * 512);
+}
+
+/*
+ * depth and stencil kept across two renders, as the probe's depth-reload cases need: the first render stores
+ * (zls control 3d9) a near rectangle's depth and a stencil of 7, the second loads both (3ff); its farther
+ * draw stays hidden where the first one was, and a stencil equal test finds the 7s. a third render without
+ * the load bits starts from the background depth again
+ */
+static void test_synth_zls_reload(void)
+{
+    uint8_t *zls = g_malloc0(SYN_ZLS_BYTES);
+    const SGXZls store = { .ctl = 0x3d9, .depth = SYN_ZLS_BASE + SYN_ZLS_DEPTH,
+                           .stencil = SYN_ZLS_BASE + SYN_ZLS_STENCIL, .bg_depth = 1.0f };
+    SGXZls load = store;
+    SGXRenderStats stats;
+    Synth *s;
+    uint32_t *f;
+
+    load.ctl = 0x3ff;
+    s = syn_new();
+    s->zls = zls;
+    s->job_zls = store;
+    syn_state(s, Z_LESS << 22 | ISPA_STENCIL | 7, 0xf0, 7u << 25 | 2u << 16 | 0xff00 | 0xff, 0);
+    syn_rect(s, 100, 100, 300, 300, 0.25f, RED);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 200, 200), ==, RED);
+    g_free(f);
+    syn_free(s);
+
+    s = syn_new();
+    s->zls = zls;
+    s->job_zls = load;
+    syn_state(s, Z_LESS << 22, 0xf0, 0, 0);
+    syn_rect(s, 0, 0, 640, 480, 0.5f, GREEN);
+    syn_state(s, Z_ALWAYS << 22 | ISPA_STENCIL | ISPA_NO_DEPTH_WRITE | 7, 0xf0, 2u << 25 | 0xff00, 0);
+    syn_rect(s, 0, 600, 640, 960, 0.5f, BLUE);
+    syn_rect(s, 150, 150, 160, 160, 0.0f, BLUE);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 200, 200), ==, SYN_CLEAR);  /* hidden by the loaded depth 0.25 */
+    g_assert_cmphex(AT(f, 400, 400), ==, GREEN);
+    g_assert_cmphex(AT(f, 155, 155), ==, BLUE);       /* the loaded stencil is 7 there */
+    g_assert_cmphex(AT(f, 200, 700), ==, SYN_CLEAR);  /* and 0 everywhere else */
+    g_free(f);
+    syn_free(s);
+
+    s = syn_new();
+    s->zls = zls;
+    s->job_zls = store;
+    syn_state(s, Z_LESS << 22, 0xf0, 0, 0);
+    syn_rect(s, 0, 0, 640, 480, 0.5f, GREEN);
+    f = syn_run(s, &stats);
+    g_assert_cmphex(AT(f, 200, 200), ==, GREEN);
+    g_free(f);
+    syn_free(s);
+    g_free(zls);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -728,5 +936,10 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/synth/strip-fan", test_synth_strip_fan);
     g_test_add_func("/sgx/render/synth/lines-points", test_synth_lines_points);
     g_test_add_func("/sgx/render/synth/clipping", test_synth_clipping);
+    g_test_add_func("/sgx/render/synth/depth-bias", test_synth_depth_bias);
+    g_test_add_func("/sgx/render/zls-index", test_zls_index);
+    g_test_add_func("/sgx/render/synth/msaa-scale", test_synth_msaa_scale);
+    g_test_add_func("/sgx/render/synth/execute-downscale", test_synth_execute_downscale);
+    g_test_add_func("/sgx/render/synth/zls-reload", test_synth_zls_reload);
     return g_test_run();
 }

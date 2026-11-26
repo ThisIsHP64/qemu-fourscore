@@ -8,7 +8,7 @@
 
 static USSEProgram prog_of(const uint64_t *words, uint32_t n)
 {
-    USSEProgram p = { .count = n };
+    USSEProgram p = { .count = n, .phase1 = UINT32_MAX };
 
     memcpy(p.insn, words, n * sizeof(*words));
     return p;
@@ -189,7 +189,11 @@ static void test_indexed_source(void)
     g_assert_cmphex(st.o[0], ==, 0x3333);
 }
 
-/* sopwm o0, pa0, pa0 [end mask=6 cop=max aop=max] with zero factors clears the masked bytes of the destination */
+/*
+ * sopwm o0, pa0, pa0 [end mask=6 cop=max aop=max] with zero factors: max ignores the factors, so the masked
+ * bytes take pa0's and the rest keep the destination's. this is the driver's colour mask epilogue, which
+ * keeps the colour on hardware (STATE.md "Blending and the color mask are shader code")
+ */
 static void test_sopwm_mask(void)
 {
     static const uint64_t code[] = { W(0xa0000000, 0x90b46601) };
@@ -200,7 +204,7 @@ static void test_sopwm_mask(void)
     st.pa[0] = 0x12345678;
     st.o[0] = 0xffffffff;
     g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
-    g_assert_cmphex(st.o[0], ==, 0xff0000ff);
+    g_assert_cmphex(st.o[0], ==, 0xff3456ff);
 }
 
 
@@ -222,7 +226,10 @@ static void test_movc_u8(void)
     g_assert_cmphex(st.r[3], ==, 0x22111122);
 }
 
-/* the transition renders' pck.c10.c10 i0, pa0, pa1 [dmask=15]: channels alternate src1, src2 */
+/*
+ * the transition renders' pck.c10.c10 i0, pa0, pa1 [dmask=15]: a whole colour, rgb from src1 and alpha from
+ * src2's channel 0, kept in full by the 40 bit internal register (the es2 lowp probe, glprobe case 35)
+ */
 static void test_pck_c10(void)
 {
     static const uint64_t code[] = { W(0xa0040001, 0x40881fff), NOP_END };
@@ -233,7 +240,305 @@ static void test_pck_c10(void)
     st.pa[0] = 0x0ff | 0x80 << 10 | 0x10 << 20;
     st.pa[1] = 0x040;
     g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
-    g_assert_cmphex(st.r[124] & 0x3fffffff, ==, 0x0ff | 0x040 << 10 | 0x0ff << 20);
+    g_assert_cmphex(st.r[124] & 0x3fffffff, ==, 0x0ff | 0x80 << 10 | 0x10 << 20);
+    g_assert_cmpint(st.c10_alpha[0], ==, 0x040);
+}
+
+/*
+ * glprobe case 35's lowp `v.wzyx * b.yxwz * 0.5 + c.zwxy`: four fmads into f32, two packs into i0's four
+ * channels, c and 0.5 packed into i1 and i2 as colours, then `fpma o0, i1, i0, i2` adds its src0. the
+ * registers are the capture's; the guest's readback wants (ff, af, 10, 60) as rgba
+ */
+static void test_lowp_mad_program(void)
+{
+    static const uint64_t code[] = {
+        W(0xd010c5b0, 0x00c1100c), W(0xd0108630, 0x00c1100d), W(0xd0304530, 0x00c1100e),
+        W(0xd01004b0, 0x00c1180e), W(0x40040000, 0x40881ddb), W(0xa0040080, 0x40c81de7),
+        W(0xf0240407, 0x40881fff), W(0xf0440286, 0x40881fff), W(0xf01f6042, 0xc8870801),
+    };
+    static const uint32_t sa[] = { 0x08020080, 0x00000080, 0x00010040, 0x02020000,
+                                   0x3f008081, 0x3f008081, 0x40000000, 0x3f008081 };
+    USSEProgram prog = prog_of(code, 9);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[0] = 0x34003800;
+    st.pa[1] = 0x3c003a00;
+    memcpy(&st.sa[5], sa, sizeof(sa));
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0], ==, 0x60ffb010);
+}
+
+/*
+ * glprobe case 38's `vec4(clamp(v.xyz, u.x, u.y), min(max(v.w, u.z), u.w))`: hw 3 is a two source min / max
+ * on the 535 (h9 set max), src0 unread. u is (0.3, 0.6, 0.1, 0.9) laid out x z y w from sa5
+ */
+static void test_minmax_clamp_program(void)
+{
+    static const uint64_t code[] = {
+        W(0xe00002c0, 0x18c01200), W(0xe02002c1, 0x18c01200), W(0xe04002c2, 0x18c01200),
+        W(0x01010001, 0xfa100000), W(0xc0000380, 0x18a02000), W(0x00040080, 0x40801c19),
+        W(0xe0000343, 0x18c01202), W(0xe0000400, 0x18801002), W(0x20040100, 0x40841c25),
+    };
+    USSEProgram prog = prog_of(code, 9);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[0] = 0x34003800;
+    st.pa[1] = 0x3c003a00;
+    st.sa[5] = f2u(0.3f);
+    st.sa[6] = f2u(0.1f);
+    st.sa[7] = f2u(0.6f);
+    st.sa[8] = f2u(0.9f);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0], ==, 0xe5804d99);  /* bgra (0.6, 0.3, 0.5, 0.9) */
+}
+
+/* glprobe case 21's vertex constants task clamps gl_PointSize 8 to the 511 limit: `fmin pa7, pa8.lo, pa7.lo` */
+static void test_minmax_point_size(void)
+{
+    static const uint64_t code[] = { W(0xa0e0284e, 0x18c41002) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[7] = 0x00004800;
+    st.pa[8] = 0x00005ffc;
+    g_assert_true(usse_insn_is_end(code[0]));
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.pa[7], ==, f2u(8.0f));
+}
+
+/* glprobe case 39's secondary for `1.0 - b`: `fmad pa13, pa5 [h7], c52, c52 [rcnt rpt=4]`, h7 negates src0 */
+static void test_fmad_negate_src0(void)
+{
+    static const uint64_t code[] = { W(0x51a15a34, 0x00a33086), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[5] = f2u(0.5f);
+    st.pa[6] = f2u(0.25f);
+    st.pa[7] = f2u(0.75f);
+    st.pa[8] = f2u(0.5f);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmpfloat(u2f(st.pa[13]), ==, 0.5f);
+    g_assert_cmpfloat(u2f(st.pa[14]), ==, 0.75f);
+    g_assert_cmpfloat(u2f(st.pa[15]), ==, 0.25f);
+    g_assert_cmpfloat(u2f(st.pa[16]), ==, 0.5f);
+}
+
+/* without the scale bit a c10 to c10 pack stays per channel: case 39 broadcasts c.a with pck.c10.c10 pa7, pa5, pa5 */
+static void test_pck_c10_broadcast(void)
+{
+    static const uint64_t code[] = { W(0xa0e00285, 0x40841ffe) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[5] = 0x000000bf;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.pa[7] & 0x3fffffff, ==, 0x0bf2fcbf);
+}
+
+/* an alpha only sopwm into a 32 bit c10 register lands in channel 0, where alpha is read (case 39's
+ * `v.a * b.a - c.a`: sopwm pa0, pa0, sa6 [mask=8] with pa0 = 0.5 and sa6 = 0.75) */
+static void test_sopwm_alpha_channel0(void)
+{
+    static const uint64_t code[] = { W(0xb8002046, 0x91908a02), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[0] = 0x3f008080;
+    st.sa[6] = 0x000000bf;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.pa[0] & 0x3ff, ==, (uint32_t)(0x80 - 0xbf) & 0x3ff);
+    g_assert_cmphex(st.pa[0] & 0x3ffffc00, ==, 0x3f008080 & 0x3ffffc00);
+}
+
+/* glprobe case 41's lowp products t = v.wzyx * b.yxwz into i0; strips differ only in their b registers (src1) */
+#define CASE41_PRODUCTS(b0, b1, b2, b3) \
+    W(0xd010c530 + (b0), 0x00c1100c), W(0xd01085b0 + (b1), 0x00c1100d), W(0xd03044b0 + (b2), 0x00c1100e), \
+    W(0xd0100430 + (b3), 0x00c1180e), W(0x40040000, 0x40881ddb), W(0xa0040080, 0x40c81de7)
+
+static void case41_inputs(USSEState *st, const uint32_t *sa, int n)
+{
+    usse_state_init(st);
+    st->pa[0] = 0x34003800;
+    st->pa[1] = 0x3c003a00;
+    memcpy(&st->sa[5], sa, n * sizeof(*sa));
+}
+
+/* `t * 0.5 + c.aaaa`: fpma o0, pa0(c.a), i0(t), i1(0.5) with c0 = s0a (h21); fpma is c1 * c2 + c0 */
+static void test_fpma_alpha_select(void)
+{
+    static const uint64_t code[] = {
+        CASE41_PRODUCTS(0, 0, 0, 0), W(0xf0240307, 0x40881fff), W(0xe0000280, 0x28811002),
+        W(0xf0102041, 0xc8a70805),
+    };
+    static const uint32_t sa[] = { 0x000000bf, 0x08020080, 0x00000080, 0x3f3fbfc0, 0x3f008081, 0x3e808081,
+                                   0x3f008081 };
+    USSEProgram prog = prog_of(code, 9);
+    USSEState st;
+
+    case41_inputs(&st, sa, 7);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0], ==, 0xefdfefcf);
+}
+
+/* `t * 0.5 + (1.0 - c)`: fpma o0, i1(c), i0(t), i2(0.5) with the c0 and a0 complements (h10, h6) */
+static void test_fpma_complement(void)
+{
+    static const uint64_t code[] = {
+        CASE41_PRODUCTS(0x80, 0x80, 0x80, 0x80), W(0xf0240388, 0x40881fff), W(0xf0440286, 0x40881fff),
+        W(0xf01f6042, 0xc8870c41),
+    };
+    static const uint32_t sa[] = { 0x08020080, 0x00000080, 0x04020020, 0x000000bf, 0x3f3fbfc0, 0x3f008081,
+                                   0x3e808081, 0x3f008081 };
+    USSEProgram prog = prog_of(code, 9);
+    USSEState st;
+
+    case41_inputs(&st, sa, 8);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0], ==, 0x70dfafef);
+}
+
+/*
+ * the driver's assembler lowers a per channel 8 bit add to `ima8 r0, r1, #1, r3` (selects zero) and a
+ * subtract to `ima8 r0, -r3, #1, r1` (h3), h11 saturating: ima8 multiplies integers and the immediate reaches
+ * every channel. r1 is bgra (c0, 80, f0, 10), r3 (50, 40, 30, 20)
+ */
+static uint32_t run_ima8(uint32_t hi, uint32_t lo)
+{
+    const uint64_t code[] = { W(lo, hi), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[1] = 0x10f080c0;
+    st.r[3] = 0x20304050;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    return st.r[0];
+}
+
+static void test_ima8_add(void)
+{
+    g_assert_cmphex(run_ima8(0x98020000, 0x80004083), ==, 0x3020c010);  /* wraps */
+    g_assert_cmphex(run_ima8(0x98020800, 0x80004083), ==, 0x30ffc0ff);  /* h11 clamps */
+}
+
+static void test_ima8_sub(void)
+{
+    g_assert_cmphex(run_ima8(0x98020008, 0x8000c081), ==, 0xf0c04070);  /* wraps */
+    g_assert_cmphex(run_ima8(0x98020808, 0x8000c081), ==, 0x00c04070);  /* h11 clamps */
+}
+
+/*
+ * `ima8 r0, r1, r2, r3`, the cleanroom word with zero selects: a register multiplier, the form the driver never
+ * emits, so this pins the chosen c0 * c1 + c2 order (it also prints the unverified order note)
+ */
+static void test_ima8_register_multiplier(void)
+{
+    static const uint64_t code[] = { W(0x00004103, 0x98000000), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.r[1] = 0x05040302;
+    st.r[2] = 0x281e140a;
+    st.r[3] = 0x01010101;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.r[0], ==, 0xc9793d15);
+}
+
+/* `(1.0 - t) * 0.5 + c`: sopwm i0, i1(0.5), i0(t) [c1 = 1 - s2] writes the internal register through h19 */
+static void test_sopwm_internal_dst(void)
+{
+    static const uint64_t code[] = {
+        CASE41_PRODUCTS(0x80, 0x80, 0x80, 0x80), W(0xf0240286, 0x40881fff), W(0xf80020c0, 0x918b7983),
+        W(0xf0240388, 0x40881fff), W(0xf0002041, 0x9187f801),
+    };
+    static const uint32_t sa[] = { 0x08020080, 0x00000080, 0x04020020, 0x000000bf, 0x3f3fbfc0, 0x3f008081,
+                                   0x3e808081, 0x3f008081 };
+    USSEProgram prog = prog_of(code, 10);
+    USSEState st;
+
+    case41_inputs(&st, sa, 8);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0] & 0x00ffffff, ==, 0x9fcf8f);
+}
+
+/* v = (0.5, 0.25, 0.75, 1), b = (0.5, 2, 0.5, 0.5), c = (0, 0.25, 0.125, 0.5) as f16 pairs, glprobe case 35 */
+static void half_inputs(USSEState *st)
+{
+    usse_state_init(st);
+    st->pa[0] = 0x34003800;
+    st->pa[1] = 0x3c003a00;
+    st->sa[5] = 0x40003800;
+    st->sa[6] = 0x38003800;
+    st->sa[7] = 0x34000000;
+    st->sa[8] = 0x38003000;
+}
+
+/* fmad16 pa0, pa0, sa5, sa7 [rcnt rpt=2]: the vec4 `v * b + c` covers two registers through the moe steps */
+static void test_fmad16_rcnt(void)
+{
+    static const uint64_t code[] = { W(0xf0000287, 0x30a01006), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    half_inputs(&st);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.pa[0], ==, 0x3a003400);  /* (0.25, 0.75) */
+    g_assert_cmphex(st.pa[1], ==, 0x3c003800);  /* (0.5, 1) */
+}
+
+/* the same word with h7, the compiler's `-v * b + c`: h7 negates src0 */
+static void test_fmad16_negate(void)
+{
+    static const uint64_t code[] = { W(0xf0000287, 0x30a01086), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    half_inputs(&st);
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.pa[0], ==, 0xb400b400);  /* (-0.25, -0.25) */
+    g_assert_cmphex(st.pa[1], ==, 0x0000b400);  /* (-0.25, 0) */
+}
+
+/* fmad16 o0, pa0, c45, sa9 with only h12 (mask 1): one register, o1 untouched */
+static void test_fmad16_mask(void)
+{
+    static const uint64_t code[] = { W(0x70001689, 0x30821005), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[0] = 0x3a003400;
+    st.sa[9] = 0x38003800;
+    st.o[1] = 0x12345678;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0], ==, 0x3d003a00);  /* (0.75, 1.25) */
+    g_assert_cmphex(st.o[1], ==, 0x12345678);
+}
+
+/* a pixel secondary that is one fmad16 with h18 and zeros after it: h18 ends an fmad16 on the 535 */
+static void test_fmad16_end(void)
+{
+    static const uint64_t code[] = { W(0x90a1c2b0, 0x30a51006) };
+    USSEProgram prog = prog_of(code, 1);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[5] = 0x38003800;
+    st.pa[6] = 0x38003800;
+    st.pa[7] = 0x40003800;
+    st.pa[8] = 0x34003000;
+    g_assert_true(usse_insn_is_end(code[0]));
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.pa[5], ==, 0x3c003400);  /* (0.25, 1) */
+    g_assert_cmphex(st.pa[6], ==, 0x30002c00);  /* (0.0625, 0.125) */
 }
 
 /* pck.f16.f32 r1, r0, #0 [dmask=3] truncates (hwt_p4: 1 + 3 * 2^-12 gives 1.0) */
@@ -268,7 +573,10 @@ static void test_scalar(void)
     g_assert_cmpfloat(fabsf(u2f(st.r[4]) - 1.0f), <, 1e-6f);
 }
 
-/* fminmax r4, r0, r1, r2 = min(max(s0, s1), s2) (hwt_p4) */
+/*
+ * hw 3 with h9 is max(src1, src2) on the 535 and src0 is not read (glprobe case 38); the 545's three source
+ * reading (hwt_p4: min(max(s0, s1), s2)) would give 3 here
+ */
 static void test_fminmax(void)
 {
     static const uint64_t code[] = { W(0x00800082, 0x18040200) };
@@ -278,9 +586,9 @@ static void test_fminmax(void)
     usse_state_init(&st);
     st.r[0] = f2u(3.0f);
     st.r[1] = f2u(1.0f);
-    st.r[2] = f2u(2.0f);
+    st.r[2] = f2u(5.0f);
     g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
-    g_assert_cmpfloat(u2f(st.r[4]), ==, 2.0f);
+    g_assert_cmpfloat(u2f(st.r[4]), ==, 5.0f);
 }
 
 /* test.fsub.lt p0, r0, r1 then (p0) mov r2, r3 [end] */
@@ -515,25 +823,155 @@ static void test_program_load_stops_at_end(void)
     SGXMem mem = { .opaque = (void *)code, .read = mem_read };
     USSEProgram prog;
 
-    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000), ==, USSE_OK);
+    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000, 0), ==, USSE_OK);
     g_assert_cmpuint(prog.count, ==, 1);
-    g_assert_cmpint(usse_program_load(&prog, &mem, 0x2000, 0x2000), ==, USSE_ERR_FETCH);
+    g_assert_cmpint(usse_program_load(&prog, &mem, 0x2000, 0x2000, 0), ==, USSE_ERR_FETCH);
 }
 
-/* pck ends on h18 in the mask form (the es2 uniform loader, glprobe render 1) but not in the rcnt form (the
- * ca vertex task's colour expansion, whose position code follows) */
-static void test_pck_end_needs_mask_form(void)
+/*
+ * h18 ends a pck in both repeat forms: the es2 uniform loader's mask form (glprobe render 1), the one
+ * instruction secondary `pck.f16.f16 pa5, pa5.l2, pa5 [rcnt rpt=2]` (glprobe case 36, stale code after it)
+ * and the ca vertex task's colour expansion, whose shader runs as the doutu's second phase
+ */
+static void test_pck_end(void)
 {
     static const uint64_t loader[] = { W(0xa0a60285, 0x40801a1a), W(0xa0a48306, 0x40841a26) };
-    static const uint64_t expand[] = { W(0xa2840a00, 0x40a401be), W(0xa0200000, 0xfb275000) };
+    static const uint64_t swizzle = W(0xa0a20285, 0x40a41b7e);
+    static const uint64_t expand = W(0xa2840a00, 0x40a401be);
     SGXMem mem = { .opaque = (void *)loader, .read = mem_read };
     USSEProgram prog;
 
     g_assert_false(usse_insn_is_end(loader[0]));
     g_assert_true(usse_insn_is_end(loader[1]));
-    g_assert_false(usse_insn_is_end(expand[0]));
-    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000), ==, USSE_OK);
+    g_assert_true(usse_insn_is_end(swizzle));
+    g_assert_true(usse_insn_is_end(expand));
+    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000, 0), ==, USSE_OK);
     g_assert_cmpuint(prog.count, ==, 2);
+}
+
+/*
+ * gl_FrontFacing's test reads g16 (bit 0 set for a primitive clockwise in memory), and fdp without moe
+ * leaves its single result in the named destination: the 535 driver's facing program is
+ * `test.and.ne p0, g16, #1; mov r0, c52; (p0) fdp r0, -c52, c52 [rpt=2]` and reads r0 next
+ */
+/*
+ * the 535 driver's gl_FrontFacing program (glprobe case 19, pixel task 0x940005b0): every float op has h12 set,
+ * the rcnt mask of one iteration, so the fdp gives -1 and o0 = r0 * sa5 + 1 is 0 for a face counter clockwise
+ * in memory. sa5 = 1 is the framebuffer object sign, sa6 green, sa7 blue
+ */
+static void test_facing_program(void)
+{
+    static const uint64_t code[] = {
+        W(0x600c2801, 0x488b1281),  /* test.and.ne p0, g16, #1 */
+        W(0x60001a00, 0x28831000),  /* mov r0, c52 [mask=1] */
+        W(0x50001a34, 0x11831020),  /* (p0) fdp r0, -c52, c52 [mask=1] */
+        W(0xd00002b4, 0x00811001),  /* fmad o0, r0, sa5, c52 [mask=1] */
+        W(0x50034700, 0x488a1281),  /* test.fmul.ne p0, c14, o0 */
+        W(0xe0000300, 0x28811001),  /* mov o0, sa6 */
+        W(0xe0000380, 0x2d851001),  /* (!p0) mov o0, sa7 [end] */
+    };
+    USSEProgram prog = prog_of(code, 7);
+    USSEState st;
+
+    for (uint32_t facing = 0; facing < 2; facing++) {
+        usse_state_init(&st);
+        st.facing = facing;
+        st.sa[5] = 0x3f800000;
+        st.sa[6] = 0xff00ff00;
+        st.sa[7] = 0xff0000ff;
+        st.r[1] = 0x12345678;
+        st.o[1] = 0x9abcdef0;
+        g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+        g_assert_cmphex(st.r[0], ==, facing ? 0xbf800000 : 0x3f800000);
+        g_assert_cmphex(st.r[1], ==, 0x12345678);  /* one iteration: the next register stays */
+        g_assert_cmphex(st.o[1], ==, 0x9abcdef0);
+        g_assert_cmphex(st.o[0], ==, facing ? 0xff0000ff : 0xff00ff00);
+    }
+}
+
+/*
+ * the driver's gl_FragCoord program (glprobe case 20) for floor(gl_FragCoord.xy) / 255.0 and z: pa0-2 are the
+ * pixel corner and depth (douti source 0xd), sa5.hi = 1/255, sa6 = (1, 0) the framebuffer object y flip,
+ * sa7.lo = 1/255. the first fmad runs once and must leave z in pa2
+ */
+static void test_fragcoord_program(void)
+{
+    static const uint64_t code[] = {
+        W(0xf020664d, 0x00c01006),  /* fmad pa1, pa1, sa6.f16.lo, sa6.f16.hi [fmt] */
+        W(0xa0440100, 0x40811c06),  /* pck.u8.f32 pa2, pa2, #0 [dmask=1 scale] */
+        W(0xa0000000, 0x00a01600),  /* fsubflr r0, pa0, pa0 [moe rpt=2] */
+        W(0x60001a00, 0x00821081),  /* fmad o0, |r0|, c52, pa0 */
+        W(0x60005a01, 0x00821082),  /* fmad pa0, |r1|, c52, pa1 */
+        W(0xd0202700, 0x10c01002),  /* fdp pa1, sa7.f16.lo, o0 [fmt] */
+        W(0xd00025b0, 0x00c1100e),  /* fmad pa0, pa0, sa5.f16.hi, -c48 [fmt] */
+        W(0xa0040001, 0x40801c19),  /* pck.u8.f32 o0, pa0, pa1 [dmask=6 scale] */
+        W(0x90000138, 0x40851025),  /* pck.u8.u8 o0, pa2, c56 [end dmask=9] */
+    };
+    USSEProgram prog = prog_of(code, 9);
+    USSEState st;
+
+    usse_state_init(&st);
+    st.pa[0] = f2u(5.0f);
+    st.pa[1] = f2u(9.0f);
+    st.pa[2] = f2u(0.75f);
+    st.sa[5] = 0x1c040000;
+    st.sa[6] = 0x00003c00;
+    st.sa[7] = 0x00001c04;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.o[0], ==, 0xff0509bf);
+}
+
+/* code at 0x1000 for the loader tests that need more than two instructions */
+static bool mem_read_long(void *opaque, uint32_t dva, void *buf, size_t len)
+{
+    const uint64_t *code = opaque;
+
+    if (dva < 0x1000 || dva + len > 0x1000 + 4 * sizeof(uint64_t)) {
+        return false;
+    }
+    memcpy(buf, (const uint8_t *)code + (dva - 0x1000), len);
+    return true;
+}
+
+/*
+ * the 535's discard program (glprobe case 14, pixel task 0x940005c0 from its fifth instruction): phase 0 ends
+ * at the visibility test, and the colour write after it is a second phase only the doutu names (w1 010000c1).
+ * a pixel whose keep predicate p1 holds goes on to phase 1 and writes o0; a killed one stops at the test
+ */
+static void test_doutu_second_phase(void)
+{
+    static const uint64_t code[] = {
+        W(0xe0000600, 0x28811002),  /* mov pa0, sa12 */
+        W(0xf0000287, 0xf9340426),  /* (p1) atst8 pa0, p0.nw, pa0, sa5, sa7 [end] */
+        W(0x00000000, 0xf8000140),  /* nop */
+        W(0xa0000000, 0x28a50001),  /* mov o0, pa0 [end] */
+    };
+    SGXMem mem = { .opaque = (void *)code, .read = mem_read_long };
+    USSEProgram prog;
+    USSEState st;
+
+    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000, 0), ==, USSE_OK);
+    g_assert_cmpuint(prog.count, ==, 2);
+    g_assert_cmpuint(prog.phase1, ==, UINT32_MAX);
+    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000, 0x1018), ==, USSE_OK);
+    g_assert_cmpuint(prog.count, ==, 4);
+    g_assert_cmpuint(prog.phase1, ==, 3);
+
+    usse_state_init(&st);
+    st.sa[12] = 0xff00ff00;
+    st.sa[7] = 7u << 13;  /* the es1 alpha test is gl's always */
+    st.p[1] = true;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_false(st.killed);
+    g_assert_cmphex(st.o[0], ==, 0xff00ff00);
+
+    usse_state_init(&st);
+    st.sa[12] = 0xff00ff00;
+    st.sa[7] = 7u << 13;
+    st.p[1] = false;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_true(st.killed);
+    g_assert_cmphex(st.o[0], ==, 0);
 }
 
 /* end of tile program 0x94000560 (render 99): limm loads, then emit.t0 sends the pixel back end state words */
@@ -578,6 +1016,22 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/atst8-kill", test_atst8_kill);
     g_test_add_func("/sgx/usse/bitwise-rotated-immediate", test_bitwise_rotated_immediate);
     g_test_add_func("/sgx/usse/fmad16-rounds", test_fmad16_rounds);
+    g_test_add_func("/sgx/usse/fmad16-rcnt", test_fmad16_rcnt);
+    g_test_add_func("/sgx/usse/fmad16-negate", test_fmad16_negate);
+    g_test_add_func("/sgx/usse/fmad16-mask", test_fmad16_mask);
+    g_test_add_func("/sgx/usse/fmad16-end", test_fmad16_end);
+    g_test_add_func("/sgx/usse/lowp-mad-program", test_lowp_mad_program);
+    g_test_add_func("/sgx/usse/minmax-clamp-program", test_minmax_clamp_program);
+    g_test_add_func("/sgx/usse/minmax-point-size", test_minmax_point_size);
+    g_test_add_func("/sgx/usse/fmad-negate-src0", test_fmad_negate_src0);
+    g_test_add_func("/sgx/usse/pck-c10-broadcast", test_pck_c10_broadcast);
+    g_test_add_func("/sgx/usse/sopwm-alpha-channel0", test_sopwm_alpha_channel0);
+    g_test_add_func("/sgx/usse/fpma-alpha-select", test_fpma_alpha_select);
+    g_test_add_func("/sgx/usse/fpma-complement", test_fpma_complement);
+    g_test_add_func("/sgx/usse/ima8-add", test_ima8_add);
+    g_test_add_func("/sgx/usse/ima8-sub", test_ima8_sub);
+    g_test_add_func("/sgx/usse/ima8-register-multiplier", test_ima8_register_multiplier);
+    g_test_add_func("/sgx/usse/sopwm-internal-dst", test_sopwm_internal_dst);
     g_test_add_func("/sgx/usse/ima32", test_ima32);
     g_test_add_func("/sgx/usse/load", test_load);
     g_test_add_func("/sgx/usse/sample-gradients", test_sample_gradients);
@@ -585,6 +1039,9 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/unsupported", test_unsupported_is_reported);
     g_test_add_func("/sgx/usse/program-load", test_program_load_stops_at_end);
     g_test_add_func("/sgx/usse/end-of-tile-emit-log", test_end_of_tile_emit_log);
-    g_test_add_func("/sgx/usse/pck-end", test_pck_end_needs_mask_form);
+    g_test_add_func("/sgx/usse/pck-end", test_pck_end);
+    g_test_add_func("/sgx/usse/doutu-second-phase", test_doutu_second_phase);
+    g_test_add_func("/sgx/usse/facing-program", test_facing_program);
+    g_test_add_func("/sgx/usse/fragcoord-program", test_fragcoord_program);
     return g_test_run();
 }

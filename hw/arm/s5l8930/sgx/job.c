@@ -15,7 +15,7 @@ static uint32_t end_of_tile_words(const SGXMem *mem, uint32_t code_base, uint32_
     USSEState st;
     uint32_t n = 0;
 
-    if (!prog || usse_program_load(prog, mem, code_base, code_va) != USSE_OK) {
+    if (!prog || usse_program_load(prog, mem, code_base, code_va, 0) != USSE_OK) {
         free(prog);
         return 0;
     }
@@ -28,41 +28,89 @@ static uint32_t end_of_tile_words(const SGXMem *mem, uint32_t code_base, uint32_
     return n;
 }
 
-bool sgx_job_from_packet(const SGXMem *mem, uint32_t packet, const uint32_t code_base_regs[SGX_CODE_BASES],
-                         SGXRenderJob *job)
+bool sgx_job_pixel_event(const SGXMem *mem, const uint32_t code_base[SGX_CODE_BASES], uint32_t event,
+                         uint32_t rows, uint32_t pbe[4])
 {
-    uint32_t cmd, event, rows, best = 0;
     PDSResult pds;
-    uint32_t words[USSE_EMIT_LOG], pbe[USSE_EMIT_LOG];
+    uint32_t words[USSE_EMIT_LOG], best_words[USSE_EMIT_LOG], best = 0;
 
-    memset(job, 0, sizeof(*job));
-    for (int i = 0; i < SGX_CODE_BASES; i++) {
-        job->code_base[i] = sgx_code_base_address(code_base_regs[i]);
-    }
-    if (!sgx_mem_read32(mem, packet + SGX_PACKET_VDM_WORD, &job->vdm_start) || !job->vdm_start ||
-        !sgx_mem_read32(mem, packet + SGX_PACKET_CMD_WORD, &cmd) || !cmd ||
-        !sgx_mem_read32(mem, cmd + SGX_CMD_PIXEL_EVENT, &event) || !event ||
-        !sgx_mem_read32(mem, cmd + SGX_CMD_PIXEL_ROWS, &rows) || !rows || rows > MAX_PIXEL_ROWS) {
-        return false;
-    }
-    if (!pds_scan_douts(mem, event, rows * 4, PDS_DOUTU, &pds)) {
+    if (!event || !rows || rows > MAX_PIXEL_ROWS || !pds_scan_douts(mem, event, rows * 4, PDS_DOUTU, &pds)) {
         return false;
     }
     /* the task with the most emitted words is the end of tile program, as in the python tools */
     for (uint32_t i = 0; i < pds.count; i++) {
-        uint32_t n;
+        uint32_t base = code_base[pds.ev[i].w[0] & 0xf];
+        uint32_t n = end_of_tile_words(mem, base, base + (pds.ev[i].w[0] >> 4 & 0x1fff), words);
 
-        uint32_t base = job->code_base[pds.ev[i].w[0] & 0xf];
-
-        n = end_of_tile_words(mem, base, base + (pds.ev[i].w[0] >> 4 & 0x1fff), words);
         if (n > best) {
             best = n;
-            memcpy(pbe, words, n * sizeof(pbe[0]));
+            memcpy(best_words, words, n * sizeof(words[0]));
         }
     }
     if (best < SGX_PBE_WORDS) {
         return false;
     }
-    memcpy(job->pbe, pbe, sizeof(job->pbe));
-    return job->pbe[3] != 0 && sgx_job_width(job) > 0 && sgx_job_height(job) > 0;
+    memcpy(pbe, best_words, SGX_PBE_WORDS * sizeof(pbe[0]));
+    return pbe[3] != 0;
+}
+
+bool sgx_job_from_packet(const SGXMem *mem, uint32_t packet, const uint32_t code_base_regs[SGX_CODE_BASES],
+                         SGXRenderJob *job)
+{
+    uint32_t cmd, event, rows;
+
+    memset(job, 0, sizeof(*job));
+    job->kind = SGX_JOB_RENDER;
+    job->scale = 1;
+    for (int i = 0; i < SGX_CODE_BASES; i++) {
+        job->code_base[i] = sgx_code_base_address(code_base_regs[i]);
+    }
+    if (!sgx_mem_read32(mem, packet + SGX_PACKET_VDM_WORD, &job->vdm_start) || !job->vdm_start ||
+        !sgx_mem_read32(mem, packet + SGX_PACKET_CMD_WORD, &cmd) || !cmd ||
+        !sgx_mem_read32(mem, cmd + SGX_CMD_PIXEL_EVENT, &event) ||
+        !sgx_mem_read32(mem, cmd + SGX_CMD_PIXEL_ROWS, &rows) ||
+        !sgx_job_pixel_event(mem, job->code_base, event, rows, job->pbe)) {
+        return false;
+    }
+    sgx_job_read_cmd(mem, cmd, job);
+    return sgx_job_width(job) > 0 && sgx_job_height(job) > 0;
+}
+
+bool sgx_job_from_transfer(const SGXMem *mem, uint32_t packet, const uint32_t code_base_regs[SGX_CODE_BASES],
+                           SGXRenderJob *job)
+{
+    uint32_t bg, depth, stream, base, event, rows, last;
+
+    memset(job, 0, sizeof(*job));
+    job->kind = SGX_JOB_TRANSFER;
+    job->scale = 1;
+    job->zls.bg_depth = 1.0f;
+    for (int i = 0; i < SGX_CODE_BASES; i++) {
+        job->code_base[i] = sgx_code_base_address(code_base_regs[i]);
+    }
+    if (!sgx_mem_read32(mem, packet + SGX_XFER_BG, &bg) || !sgx_mem_read32(mem, packet + SGX_XFER_BG_DEPTH, &depth) ||
+        !sgx_mem_read32(mem, packet + SGX_XFER_STREAM, &stream) || !sgx_mem_read32(mem, packet + SGX_XFER_BASE, &base) ||
+        !sgx_mem_read32(mem, packet + SGX_XFER_PIXEL_EVENT, &event) ||
+        !sgx_mem_read32(mem, packet + SGX_XFER_PIXEL_ROWS, &rows) ||
+        !sgx_mem_read32(mem, packet + SGX_XFER_LAST_TILE, &last) ||
+        !sgx_job_pixel_event(mem, job->code_base, event, rows, job->pbe)) {
+        return false;
+    }
+    base &= 0xfff00000u;
+    job->xfer_bg = bg >> 25 & 1 ? base + ((bg & 0x01ffffffu) << 4) : 0;
+    job->xfer_stream = stream ? base + stream : 0;
+    memcpy(&job->xfer_depth, &depth, sizeof(depth));
+    if (!(job->xfer_depth >= 0.0f && job->xfer_depth <= 1.0f)) {
+        job->xfer_depth = 1.0f;
+    }
+    job->frame_w = ((last >> 16 & 0xfff) + 1) * 16;
+    job->frame_h = ((last & 0xfff) + 1) * 16;
+    /* the tile grid covers the pbe's clip rounded up to tiles, or twice it when the pbe downscales */
+    if (job->frame_w < sgx_job_width(job) || job->frame_h < sgx_job_height(job)) {
+        return false;
+    }
+    if (sgx_job_downscale(job) == 1) {
+        job->frame_w = job->frame_h = 0;
+    }
+    return job->xfer_bg || job->xfer_stream;
 }

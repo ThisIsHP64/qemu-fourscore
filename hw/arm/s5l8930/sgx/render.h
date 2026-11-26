@@ -5,13 +5,62 @@
 #ifndef HW_ARM_S5L8930_SGX_RENDER_H
 #define HW_ARM_S5L8930_SGX_RENDER_H
 
+#include "bif.h"
 #include "sgx-mem.h"
 
 #define SGX_PIXEL_PDS_BASE 0x8c000000u
 #define SGX_CODE_BASES 16
 
+/*
+ * words of the render's 3d command block (packet word 0x4c) the renderer reads; they are the sgx545's render
+ * details +0x04 to +0x40 shifted down by one word
+ */
+#define SGX_CMD_ZLS_BASE 0x04     /* bif zls request base: the zls addresses are offsets from it */
+#define SGX_CMD_ZLS_CTL 0x28      /* depth / stencil load and store, 0 for a render without depth */
+#define SGX_CMD_ZLS_DEPTH 0x2c    /* depth offset (the next word repeats it) */
+#define SGX_CMD_ZLS_STENCIL 0x34  /* b31 | stencil offset (the next word repeats it) */
+#define SGX_CMD_BG_DEPTH 0x3c     /* float depth every tile starts from when nothing is loaded */
+#define SGX_CMD_MSAA 0x10         /* b0: a 4x multisampled render (2 x 2 samples a pixel) */
+
+/*
+ * words of a transfer packet (kind 2), the sgx545's transfer command words 0 to 15 (UKERNEL.md): a 3d only
+ * render with no ta, whose objects are a background object and the objects of an isp 2d control stream
+ */
+#define SGX_XFER_BG 0x00          /* 1 << 25 | (background block - base) >> 4 */
+#define SGX_XFER_BG_DEPTH 0x08
+#define SGX_XFER_STREAM 0x10      /* isp 2d control stream - base, 0 for none */
+#define SGX_XFER_BASE 0x18        /* the blocks' base (& 0xfff00000) */
+#define SGX_XFER_PIXEL_EVENT 0x24 /* the pixel event pds program and its data rows, as in a 3d command block */
+#define SGX_XFER_PIXEL_ROWS 0x28
+#define SGX_XFER_LAST_TILE 0x34   /* x << 16 | y of the last 16 x 16 tile: the size of the frame */
+
+enum { SGX_JOB_RENDER = 0, SGX_JOB_TRANSFER = 1 };
+
+/*
+ * zls control bits, from the guest gl probe's renders (docs/sgx535.md, session 51): 359 stores a 16 bit depth
+ * buffer, 37d loads and stores it, 3d9 and 3ff are the same with packed depth stencil, 759 at 4x msaa
+ */
+#define SGX_ZLS_STENCIL_LOAD (1u << 1)
+#define SGX_ZLS_DEPTH_LOAD (1u << 2)
+#define SGX_ZLS_STENCIL_STORE (1u << 7)
+
+typedef struct SGXZls {
+    uint32_t ctl;
+    uint32_t depth;    /* device address of the depth (float32 per pixel, tiled), 0 for none */
+    uint32_t stencil;  /* device address of the stencil (a byte per pixel in the depth's order), 0 for none */
+    float bg_depth;
+} SGXZls;
+
 typedef struct SGXRenderJob {
-    uint32_t vdm_start;                  /* device address of the vdm control stream */
+    uint32_t kind;                       /* SGX_JOB_RENDER or SGX_JOB_TRANSFER */
+    uint32_t vdm_start;                  /* device address of the vdm control stream (render) */
+    uint32_t xfer_bg, xfer_stream;       /* device addresses of a transfer's background block and isp 2d
+                                          * control stream (0 for none) */
+    float xfer_depth;                    /* the transfer objects' background depth */
+    uint32_t frame_w, frame_h;           /* the tile grid the frame covers, 0 for the pbe's clip size */
+    uint32_t scale;                      /* geometry scale of the frame: 2 for a 4x msaa render, else 1 */
+    uint32_t bif[SGX_BIF_TILES];         /* the bif tiling registers every access of the job goes through */
+    SGXZls zls;
     uint32_t code_base[SGX_CODE_BASES];  /* device addresses of the USE_CODE_BASE registers */
     uint32_t pbe[4];                     /* end of tile state: word 1 holds the frame size, word 3 the target */
     uint32_t threads;                    /* worker threads for the pixel stage, 0 picks the cpu count */
@@ -42,6 +91,48 @@ static inline uint32_t sgx_job_height(const SGXRenderJob *job)
 {
     return (job->pbe[1] >> 12 & 0xfff) + 1;
 }
+
+/* the frame the renderer draws: the pbe's clip size, or a transfer's tile grid that the pbe downscales */
+static inline uint32_t sgx_job_frame_width(const SGXRenderJob *job)
+{
+    return job->frame_w ? job->frame_w : sgx_job_width(job);
+}
+
+static inline uint32_t sgx_job_frame_height(const SGXRenderJob *job)
+{
+    return job->frame_h ? job->frame_h : sgx_job_height(job);
+}
+
+/* 2 when the pbe stores every 2 x 2 pixels of the frame as one (the transfer resolving a 4x msaa surface) */
+static inline uint32_t sgx_job_downscale(const SGXRenderJob *job)
+{
+    return sgx_job_frame_width(job) == 2 * sgx_job_width(job) &&
+           sgx_job_frame_height(job) == 2 * sgx_job_height(job) ? 2 : 1;
+}
+
+/* fills the job's zls words from its 3d command block; a block that cannot be read leaves zls off */
+void sgx_job_read_cmd(const SGXMem *mem, uint32_t cmd, SGXRenderJob *job);
+
+/* the index of pixel (x, y) in a zls buffer: 32x16 tiles row major over the width padded to 32, inside a
+ * tile the bits y0 x0 y1 x1 y2 x2 y3 x3 x4 from the bottom (two twiddled 16x16 halves) */
+uint32_t sgx_zls_index(uint32_t x, uint32_t y, uint32_t width);
+
+/* fills a transfer job from a kind 2 packet: its objects, frame and the pbe words of its pixel event program;
+ * false when the packet holds nothing to draw */
+bool sgx_job_from_transfer(const SGXMem *mem, uint32_t packet, const uint32_t code_base_regs[SGX_CODE_BASES],
+                           SGXRenderJob *job);
+
+/* the pbe words the end of tile program of a pixel event pds program emits; false when none is found */
+bool sgx_job_pixel_event(const SGXMem *mem, const uint32_t code_base[SGX_CODE_BASES], uint32_t event,
+                         uint32_t rows, uint32_t pbe[4]);
+
+/*
+ * runs a whole job against memory: loads the target into a frame, draws, stores the touched rows back
+ * (downscaled when the job asks for it). false when the target could not be loaded or stored, with the reason
+ * in why; ended and stats as sgx_render_run returns and fills them
+ */
+bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats *stats, bool *ended,
+                     const char **why);
 
 /* draws the job into fb (which the caller fills with the initial tile contents); false when the
  * stream could not be walked to its end, stats say what was skipped */

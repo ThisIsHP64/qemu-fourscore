@@ -263,18 +263,30 @@ static uint32_t *reg_file(USSEState *st, Bank bank)
     }
 }
 
-/* special registers: g17 is the per instance stride of local memory, which this model keeps private per
- * instance (usse_exec_ld), so it reads 0 like the others it does not model */
+/* special registers: g16 b0 is set for a primitive counter clockwise in memory (gl_FrontFacing is
+ * `test.and.ne p0, g16, #1` then a sign from sa5, +1 for a framebuffer object, saying which is front). g17 is the per instance
+ * stride of local memory, which this model keeps private per instance (usse_exec_ld), so it reads 0 like
+ * the others it does not model */
+#define SPECIAL_FACING 16
+
 static uint32_t special_register(const USSEState *st, uint32_t n)
 {
-    (void)st;
-    (void)n;
-    return 0;
+    return n == SPECIAL_FACING ? st->facing : 0;
 }
 
 static int64_t register_index(const USSEState *st, Operand op, int32_t offset)
 {
     return (int64_t)op.num + offset + (op.idx ? st->idx[op.idx - 1] : 0);
+}
+
+int16_t *usse_c10_alpha(USSEState *st, Operand op, int32_t offset)
+{
+    int64_t n = register_index(st, op, offset);
+
+    if (op.bank != BANK_R || op.f16 || n < INTERNAL_BASE || n >= USSE_REGS) {
+        return NULL;
+    }
+    return &st->c10_alpha[n - INTERNAL_BASE];
 }
 
 bool usse_read(USSEState *st, Operand op, int32_t offset, uint32_t *out)
@@ -406,19 +418,19 @@ int32_t usse_repeat_offset(const USSEState *st, const Repeat *rep, int slot, uin
     return st->moe_inc[slot] * (int32_t)n + (int32_t)st->moe_base[slot];
 }
 
-/* hw 0/2/3/4: h12-13 count - 1; h21 moe, otherwise h15/h14/h8 say whether src0/1/2 step and the
- * destination steps every iteration */
+/*
+ * hw 0/2/3/4 on the 535 use the rcnt encoding of every other class, not the 545's h12-13 count with
+ * h15/h14/h8 increments: the driver's compiler sets h12 on every single float op (mask 1), and
+ * gl_FrontFacing's `(p0) fdp r0, -c52, c52` only gives the -1 the program tests for, and gl_FragCoord's
+ * `fmad pa1, pa1, sa6.f16.lo, sa6.f16.hi` only leaves z in pa2, when they run once. a mask of 0 runs once
+ * like the other classes' default
+ */
 Repeat usse_float_repeat(uint64_t w)
 {
-    Repeat r = { .count = HI(w, 12, 13) + 1, .mask = 0xffff };
+    Repeat r = usse_mask_repeat(w);
 
-    if (H1(w, 21)) {
-        r.moe = true;
-    } else {
-        r.step[0] = 1;
-        r.step[1] = (int32_t)H1(w, 15);
-        r.step[2] = (int32_t)H1(w, 14);
-        r.step[3] = (int32_t)H1(w, 8);
+    if (!r.mask) {
+        r.mask = 1;
     }
     return r;
 }

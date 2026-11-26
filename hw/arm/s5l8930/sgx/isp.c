@@ -5,7 +5,9 @@
  * the isp words follow STATE.md section 3 (sgx545): ispa b0-7 stencil reference, b8 stencil on, b11 two
  * sided, b20 no depth write, b21 no colour write, b22-24 depth compare, b25-27 pass type; ispb b4-7 colour
  * mask (r 8, g 4, b 2, a 1); ispc b0-7 write mask, b8-15 compare mask, b16-18 zpass, b19-21 zfail, b22-24
- * sfail, b25-27 compare. the 535 captures agree on every field they use (ispa 01d00300, 03d00300, 07e00100,
+ * sfail, b25-27 compare. the 535's own driver (`_sgxSetupRenderState`) puts the line width - 1 in ispa
+ * b28-31 and the depth bias in ispb: b15-19 glPolygonOffset units, b20-24 its factor, each rounded away
+ * from zero and clamped to a signed 5 bit field. the 535 captures agree on every field they use (ispa 01d00300, 03d00300, 07e00100,
  * ispb 000000f0, ispc 0e000000, the pass 3 set and reset values); the stencil and depth fields beyond always
  * and keep are the 545's
  */
@@ -79,6 +81,29 @@ static uint32_t colour_mask(uint32_t ispa, uint32_t ispb)
     return (m & 2 ? 0xffu : 0) | (m & 4 ? 0xff00u : 0) | (m & 8 ? 0xff0000u : 0) | (m & 1 ? 0xff000000u : 0);
 }
 
+/* one depth unit of the bias; the driver passes gl's units unscaled whatever the depth format, so the step
+ * of a 16 bit buffer is a guess that keeps coplanar layers apart without bleeding through nearby surfaces */
+#define DEPTH_BIAS_UNIT (1.0 / 65536.0)
+
+static int sext5(uint32_t v)
+{
+    return (int)(v & 0x1f) - (int)(v & 0x10) * 2;
+}
+
+/* gl's polygon offset for a triangle: factor times the larger depth slope plus units of the depth step */
+static double depth_bias(uint32_t ispb, const double ea[3], const double eb[3], const double z[3], double area)
+{
+    int units = sext5(ispb >> 15), factor = sext5(ispb >> 20);
+    double dzdx, dzdy;
+
+    if (!units && !factor) {
+        return 0.0;
+    }
+    dzdx = (ea[0] * z[0] + ea[1] * z[1] + ea[2] * z[2]) / area;
+    dzdy = (eb[0] * z[0] + eb[1] * z[1] + eb[2] * z[2]) / area;
+    return factor * fmax(fabs(dzdx), fabs(dzdy)) + units * DEPTH_BIAS_UNIT;
+}
+
 static void fail_draw(Renderer *r, DrawState *ds)
 {
     if (!__atomic_exchange_n(&ds->pix.failed, true, __ATOMIC_RELAXED)) {
@@ -95,6 +120,7 @@ void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pix
                   ((double)v2->x - v0->x) * ((double)v1->y - v0->y);
     uint32_t width = r->fb->width;
     int x0, x1, y0, y1, group = 0;
+    uint32_t facing = area < 0.0;  /* g16 b0: counter clockwise in memory, the driver's sa5 says which is front */
 
     if (area == 0.0) {
         return;
@@ -142,6 +168,7 @@ void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pix
     bool colour = ds->pass != PASS_DEPTH_ONLY && !(ispa >> 21 & 1);
     uint32_t wmask = colour_mask(ispa, ispb);
     bool shade = ds->pass != PASS_VIEWPORT && (colour || can_kill);
+    double bias = 0.0;
 
     for (int i = 0; i < 3; i++) {
         const Vertex *a = vs[(i + 1) % 3], *b = vs[(i + 2) % 3];
@@ -150,6 +177,12 @@ void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pix
         eb[i] = (double)b->x - a->x;
         ec[i] = (double)a->x * b->y - (double)a->y * b->x;
         top_left[i] = ea[i] > 0.0 || (ea[i] == 0.0 && eb[i] > 0.0);
+    }
+    if (!p.always_front) {
+        /* polygon offset applies to filled triangles only, not to expanded lines and points */
+        const double zs[3] = { v0->z, v1->z, v2->z };
+
+        bias = depth_bias(ispb, ea, eb, zs, area);
     }
     for (int qy = y0 & ~1; qy < y1; qy += 2) {
         for (int qx = x0 & ~1; qx < x1; qx += 2) {
@@ -183,7 +216,7 @@ void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pix
                 if (!r->mask[pix]) {
                     continue;
                 }
-                double zz = bary[l][0] * v0->z + bary[l][1] * v1->z + bary[l][2] * v2->z;
+                double zz = bary[l][0] * v0->z + bary[l][1] * v1->z + bary[l][2] * v2->z + bias;
 
                 z[l] = (float)(zz < 0.0 ? 0.0 : (zz > 1.0 ? 1.0 : zz));
                 if (stencil_on && !compare(s_func, ref & s_cmask, r->stencil[pix] & s_cmask)) {
@@ -220,6 +253,7 @@ void isp_raster(Renderer *r, const Prim *prim, int row0, int row1, uint32_t *pix
                     st[l].env = &r->env;
                     st[l].lane = l;
                     st[l].helper = !live[l];
+                    st[l].facing = facing;
                     if (ds->pix.has_sa) {
                         memcpy(st[l].sa, ds->pix.sa, sizeof(st[l].sa));
                     }

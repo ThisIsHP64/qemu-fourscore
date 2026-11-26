@@ -36,6 +36,7 @@ typedef struct USSEProgram {
     uint32_t base_va;    /* device address of insn[0] */
     uint32_t code_base;  /* the task's USE code base: origin of ba and phas.i targets */
     uint32_t entry;      /* index of the first instruction */
+    uint32_t phase1;     /* index where a second phase starts once the first ends, or UINT32_MAX */
     uint32_t count;
     bool quad_ops;       /* derivatives or smp: the quad's helper lanes must run for their neighbours */
     uint64_t insn[USSE_MAX_INSNS];
@@ -62,6 +63,7 @@ typedef struct USSEEnv {
 
 typedef struct USSEState {
     uint32_t r[USSE_REGS];   /* temporaries; r124 to r127 are the internal registers i0 to i3 */
+    int16_t c10_alpha[4];    /* the 40 bit internal registers' fourth c10 channel, beside r124 to r127 */
     uint32_t pa[USSE_REGS];  /* primary attributes */
     uint32_t sa[USSE_REGS];  /* secondary attributes */
     uint32_t o[USSE_REGS];   /* outputs */
@@ -90,6 +92,7 @@ typedef struct USSEState {
     struct USSEState *quad[USSE_QUAD];  /* the quad this instance belongs to, null entries outside one */
     uint32_t lane;           /* 0 top left, 1 top right, 2 bottom left, 3 bottom right */
     bool helper;             /* runs only to give its neighbours derivatives: never stores */
+    uint32_t facing;         /* special register g16: bit 0 set for a primitive clockwise in memory */
     uint32_t pc;             /* index into the program of the next instruction */
     bool done;
     /* the logs below are only read up to their counts, so usse_state_init leaves their contents alone */
@@ -103,8 +106,13 @@ typedef struct USSEState {
 
 void usse_state_init(USSEState *st);
 
-/* loads the code a task starting at entry_va can reach (code_base is the task's USE code base) */
-USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code_base, uint32_t entry_va);
+/*
+ * loads the code a task starting at entry_va can reach (code_base is the task's USE code base). phase_va,
+ * when not 0, is where the task's second phase starts: the 535's discard programs end their first phase at
+ * the visibility test and name the second (the colour write) in the doutu, not with a phas instruction
+ */
+USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code_base, uint32_t entry_va,
+                             uint32_t phase_va);
 
 /* true when the instruction word carries an end flag */
 bool usse_insn_is_end(uint64_t word);

@@ -74,9 +74,10 @@ static void *worker_main(void *arg)
         if (b >= w->bands) {
             return NULL;
         }
-        int row0 = (int)((w->first_band + b) * SGX_TILE_ROWS);
+        int row0 = (int)((w->first_band + b) * SGX_TILE_ROWS), row1 = row0 + (int)SGX_TILE_ROWS;
 
-        run_band(w->r, row0, row0 + (int)SGX_TILE_ROWS, &w->pixels);
+        row1 = row1 < (int)w->r->fb->height ? row1 : (int)w->r->fb->height;
+        run_band(w->r, row0, row1, &w->pixels);
     }
 }
 
@@ -122,8 +123,9 @@ static void run_pixel_stage(Renderer *r)
     }
     threads = threads > MAX_THREADS ? MAX_THREADS : threads;
     for (uint32_t t = 0; t < threads; t++) {
+        /* a frame whose height is no multiple of the band keeps its last, partial band */
         workers[t] = (Worker){ .r = r, .next_band = &next, .first_band = y0 / SGX_TILE_ROWS,
-                               .bands = (y1 - y0) / SGX_TILE_ROWS };
+                               .bands = (y1 - y0 + SGX_TILE_ROWS - 1) / SGX_TILE_ROWS };
     }
     for (uint32_t t = 1; t < threads; t++) {
         started[t] = pthread_create(&tid[t], NULL, worker_main, &workers[t]) == 0;
@@ -137,6 +139,88 @@ static void run_pixel_stage(Renderer *r)
     for (uint32_t t = 0; t < threads; t++) {
         r->stats->pixels += workers[t].pixels;
     }
+}
+
+static uint32_t zls_padded_pixels(uint32_t width, uint32_t height)
+{
+    return ((width + 31) & ~31u) * ((height + 15) & ~15u);
+}
+
+/* reads the stored depth and stencil back into the isp buffers when the zls control asks for it */
+static void zls_load(Renderer *r)
+{
+    const SGXZls *z = &r->job->zls;
+    uint32_t w = r->fb->width, h = r->fb->height, n = zls_padded_pixels(w, h);
+
+    if (z->depth && (z->ctl & SGX_ZLS_DEPTH_LOAD)) {
+        float *buf = malloc((size_t)n * sizeof(*buf));
+
+        if (!buf || !sgx_mem_read(r->mem, z->depth, buf, (size_t)n * sizeof(*buf))) {
+            note_error(r, "zls depth at %#x unreadable", z->depth);
+        } else {
+            for (uint32_t y = 0; y < h; y++) {
+                for (uint32_t x = 0; x < w; x++) {
+                    r->depth[(size_t)y * w + x] = buf[sgx_zls_index(x, y, w)];
+                }
+            }
+        }
+        free(buf);
+    }
+    if (z->stencil && (z->ctl & SGX_ZLS_STENCIL_LOAD)) {
+        uint8_t *buf = malloc(n);
+
+        if (!buf || !sgx_mem_read(r->mem, z->stencil, buf, n)) {
+            note_error(r, "zls stencil at %#x unreadable", z->stencil);
+        } else {
+            for (uint32_t y = 0; y < h; y++) {
+                for (uint32_t x = 0; x < w; x++) {
+                    r->stencil[(size_t)y * w + x] = buf[sgx_zls_index(x, y, w)];
+                }
+            }
+        }
+        free(buf);
+    }
+}
+
+/* every render with a zls control word stores its depth, and its stencil with the stencil store bit; the
+ * padding is written too (the 545's stores fill it with the cleared depth) */
+static void zls_store(Renderer *r)
+{
+    const SGXZls *z = &r->job->zls;
+    uint32_t w = r->fb->width, h = r->fb->height, n = zls_padded_pixels(w, h);
+    uint32_t pw = (w + 31) & ~31u, ph = (h + 15) & ~15u;
+
+    if (!z->ctl || !z->depth) {
+        return;
+    }
+    float *buf = malloc((size_t)n * sizeof(*buf));
+
+    if (!buf) {
+        note_error(r, "out of memory for the zls store");
+        return;
+    }
+    for (uint32_t y = 0; y < ph; y++) {
+        for (uint32_t x = 0; x < pw; x++) {
+            buf[sgx_zls_index(x, y, w)] = x < w && y < h ? r->depth[(size_t)y * w + x] : z->bg_depth;
+        }
+    }
+    if (!sgx_mem_write(r->mem, z->depth, buf, (size_t)n * sizeof(*buf))) {
+        note_error(r, "zls depth at %#x not writable", z->depth);
+    }
+    if (z->stencil && (z->ctl & SGX_ZLS_STENCIL_STORE)) {
+        uint8_t *sb = (uint8_t *)buf;
+
+        memset(sb, 0, n);
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                sb[sgx_zls_index(x, y, w)] = r->stencil[(size_t)y * w + x];
+            }
+        }
+        if (!sgx_mem_write(r->mem, z->stencil, sb, n)) {
+            note_error(r, "zls stencil at %#x not writable", z->stencil);
+        }
+    }
+    free(buf);
 }
 
 static void free_renderer(Renderer *r)
@@ -171,6 +255,7 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
     r->fb = fb;
     r->stats = stats;
     r->ta.wclamp = 1e-5f;
+    r->scale = job->scale > 1 ? (float)job->scale : 1.0f;
     r->env = (USSEEnv){ .opaque = r, .sample = tsp_sample, .mem = mem };
     sgx_tex_cache_init(&r->tex, mem);
     r->vcache_slot = malloc(MAX_INDEX * sizeof(*r->vcache_slot));
@@ -184,14 +269,88 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
         return false;
     }
     memset(r->mask, 1, npix);
-    /* the depth and stencil buffers start cleared; the 535's depth load and store packets are not known */
+    /* every tile starts at the background depth and stencil 0 unless the zls loads what a render stored */
     for (size_t i = 0; i < npix; i++) {
-        r->depth[i] = 1.0f;
+        r->depth[i] = job->zls.bg_depth;
     }
-    ended = vdm_walk(r);
+    zls_load(r);
+    ended = job->kind == SGX_JOB_TRANSFER ? xfer_objects(r) : vdm_walk(r);
     stats->prims = r->nprims;
     run_pixel_stage(r);
+    zls_store(r);
     free_renderer(r);
     free(r);
     return ended;
+}
+
+/* every 2 x 2 pixels of the frame to one of the target: the 535's pbe downscale, a box filter rounding to
+ * nearest (its exact rounding is not known) */
+static void downscale_rows(const SGXFrame *fb, uint32_t *out, uint32_t w, uint32_t y0, uint32_t y1)
+{
+    for (uint32_t y = y0; y < y1; y++) {
+        const uint32_t *a = fb->pixels + (size_t)(2 * y) * fb->width, *b = a + fb->width;
+
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t p[4] = { a[2 * x], a[2 * x + 1], b[2 * x], b[2 * x + 1] }, v = 0;
+
+            for (int c = 0; c < 32; c += 8) {
+                uint32_t sum = (p[0] >> c & 0xff) + (p[1] >> c & 0xff) + (p[2] >> c & 0xff) + (p[3] >> c & 0xff);
+
+                v |= ((sum + 2) / 4) << c;
+            }
+            out[(size_t)y * w + x] = v;
+        }
+    }
+}
+
+bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats *stats, bool *ended,
+                     const char **why)
+{
+    uint32_t tw = sgx_job_width(job), th = sgx_job_height(job), down = sgx_job_downscale(job);
+    SGXFrame fb = { .width = sgx_job_frame_width(job), .height = sgx_job_frame_height(job) };
+    uint32_t *target = NULL;
+    const char *err = NULL;
+    bool ok = false;
+    SGXBifMem bif;
+
+    /* every gpu access goes through the bif, which tiles the swap chain's range */
+    mem = sgx_bif_mem_init(&bif, mem, job->bif);
+    memset(stats, 0, sizeof(*stats));
+    *ended = false;
+    fb.pixels = malloc((size_t)fb.width * fb.height * sizeof(uint32_t));
+    target = down > 1 ? malloc((size_t)tw * th * sizeof(uint32_t)) : fb.pixels;
+    if (!fb.pixels || !target) {
+        err = "out of memory";
+        goto out;
+    }
+    /* the tiles start as the target's previous contents, which partial draws rely on */
+    if (!sgx_pbe_surface_load(mem, job->pbe, tw, th, 0, th, target, &err)) {
+        goto out;
+    }
+    if (down > 1) {
+        for (uint32_t y = 0; y < fb.height; y++) {
+            for (uint32_t x = 0; x < fb.width; x++) {
+                fb.pixels[(size_t)y * fb.width + x] = target[(size_t)(y / down) * tw + x / down];
+            }
+        }
+    }
+    *ended = sgx_render_run(job, mem, &fb, stats);
+    ok = true;
+    if (fb.dirty_y1 > fb.dirty_y0) {
+        uint32_t y0 = fb.dirty_y0 / down, y1 = (fb.dirty_y1 + down - 1) / down;
+
+        if (down > 1) {
+            downscale_rows(&fb, target, tw, y0, y1 < th ? y1 : th);
+        }
+        ok = sgx_pbe_surface_store(mem, job->pbe, tw, th, y0, y1 < th ? y1 : th, target, &err);
+    }
+out:
+    if (target != fb.pixels) {
+        free(target);
+    }
+    free(fb.pixels);
+    if (why) {
+        *why = err;
+    }
+    return ok;
 }
