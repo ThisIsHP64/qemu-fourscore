@@ -95,6 +95,7 @@ typedef struct Stage {
     Segment *segs;
     uint32_t nsegs;
     const SGXVkPipeline **draw_pipe;  /* per draw, NULL for the cpu */
+    bool *draw_unsup;                 /* per draw, the gpu path cannot take it */
     Words draws, bins, tex;
     const SGXTexture **slots;
     uint32_t nslots;
@@ -383,6 +384,7 @@ out:
 /* the pipeline of a draw, NULL when it is not ready or the gpu cannot draw it; fills the draw's record */
 static const SGXVkPipeline *draw_pipeline(Stage *s, uint32_t d)
 {
+    bool *unsup = &s->draw_unsup[d];
     const DrawState *ds = &s->r->draws[d];
     uint32_t *rec = s->draws.w + (size_t)d * DSTRIDE;
     KeyHead *k;
@@ -416,6 +418,8 @@ static const SGXVkPipeline *draw_pipeline(Stage *s, uint32_t d)
 
             memcpy(k + 1, ds->pix.code->insn, ds->pix.code->count * sizeof(uint64_t));
             pipe = sgx_vk_pixel_pipeline(s->px, k, keylen, make_source, &ctx);
+        } else {
+            *unsup = true;
         }
     } else {
         SourceCtx ctx = { .key = k };
@@ -560,11 +564,12 @@ static bool plan(Stage *s)
     s->setups = malloc((r->nprims ? r->nprims : 1) * sizeof(*s->setups));
     s->segs = malloc((r->nprims ? r->nprims : 1) * sizeof(*s->segs));
     s->draw_pipe = calloc(r->ndraws ? r->ndraws : 1, sizeof(*s->draw_pipe));
+    s->draw_unsup = calloc(r->ndraws ? r->ndraws : 1, sizeof(*s->draw_unsup));
     s->slots = malloc(TEX_CACHE_MAX * sizeof(*s->slots));
     s->tile_count = calloc(ntiles, sizeof(uint32_t));
     s->tile_at = malloc(ntiles * sizeof(uint32_t));
     s->touched = malloc(ntiles * sizeof(uint32_t));
-    if (!s->setups || !s->segs || !s->draw_pipe || !s->slots || !s->tile_count || !s->tile_at || !s->touched ||
+    if (!s->setups || !s->segs || !s->draw_pipe || !s->draw_unsup || !s->slots || !s->tile_count || !s->tile_at || !s->touched ||
         !words_grow(&s->draws, (size_t)(r->ndraws ? r->ndraws : 1) * DSTRIDE, &at) ||
         !words_grow(&s->bins, (size_t)2 * (r->ndraws ? r->ndraws : 1), &at)) {
         return false;
@@ -768,6 +773,7 @@ static void free_stage(Stage *s)
     free(s->setups);
     free(s->segs);
     free(s->draw_pipe);
+    free(s->draw_unsup);
     free(s->draws.w);
     free(s->bins.w);
     free(s->tex.w);
@@ -817,6 +823,7 @@ static bool run_segments(Stage *s, uint32_t *bins_head, bool *gpu_ran)
         }
         render_cpu_setups(r, s->setups + seg->first, seg->count, s->y0, s->y1);
         r->stats->cpu_fallback_draws += new_draw;
+        r->stats->cpu_unsupported_draws += new_draw && s->draw_unsup[seg->draw];
     }
     return !on_gpu || download_state(s, bins_head);
 }
@@ -871,6 +878,7 @@ void sgx_vk_stage_run(Renderer *r, uint32_t y0, uint32_t y1)
         r->stats->pixels = 0;
         r->stats->gpu_draws = 0;
         r->stats->cpu_fallback_draws = 0;
+        r->stats->cpu_unsupported_draws = 0;
         render_cpu_setups(r, NULL, 0, y0, y1);
     }
     free_saved(&saved);

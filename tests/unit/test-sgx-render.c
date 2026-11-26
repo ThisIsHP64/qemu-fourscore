@@ -234,6 +234,7 @@ static bool render_both(RenderFn fn, const SGXRenderJob *job, const SGXMem *mem,
     g_free(start_px);
     stats->gpu_draws = gs.gpu_draws;
     stats->cpu_fallback_draws = gs.cpu_fallback_draws;
+    stats->cpu_unsupported_draws = gs.cpu_unsupported_draws;
     stats->gpu_reruns = gs.gpu_reruns;
     return ok_gpu;
 }
@@ -1123,6 +1124,8 @@ static void test_gpu_mixed(void)
     f = syn_layered(SGX_VK_TEST_ODD_DRAWS_CPU, &stats);
     g_assert_cmpuint(stats.gpu_draws, >, 0);
     g_assert_cmpuint(stats.cpu_fallback_draws, >, 0);
+    /* the odd draws were sent to the cpu by the test, not because the gpu path refused them */
+    g_assert_cmpuint(stats.cpu_unsupported_draws, ==, 0);
     g_assert_cmpuint(stats.gpu_reruns, ==, 0);
     g_free(f);
 }

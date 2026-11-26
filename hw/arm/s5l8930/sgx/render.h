@@ -104,6 +104,7 @@ typedef struct SGXRenderStats {
     uint32_t errors;
     uint32_t gpu_draws;           /* draws the gpu pixel stage drew */
     uint32_t cpu_fallback_draws;  /* draws it left to the cpu (no pipeline yet, or a form it does not take) */
+    uint32_t cpu_unsupported_draws;  /* the share of those it does not take at all, so waiting would not help */
     uint32_t gpu_reruns;          /* gpu pixel stages drawn again on the cpu after a fragment program error */
     /* microseconds spent: walking the stream and the vertex programs, the pixel stage (the gpu's share of it
      * in gpu_us), and loading and storing the target, depth and stencil */

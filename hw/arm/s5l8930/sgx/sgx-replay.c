@@ -422,6 +422,7 @@ int main(int argc, char **argv)
             gpu_total.io_us += b.stats.io_us;
             gpu_total.gpu_draws += b.stats.gpu_draws;
             gpu_total.cpu_fallback_draws += b.stats.cpu_fallback_draws;
+            gpu_total.cpu_unsupported_draws += b.stats.cpu_unsupported_draws;
             gpu_total.gpu_reruns += b.stats.gpu_reruns;
             free(a.back);
             free(b.back);
@@ -430,8 +431,9 @@ int main(int argc, char **argv)
             free_job(&j);
         }
         fprintf(stderr, "compare: %u jobs, %u differ, %u could not be rendered; gpu drew %u draws, %u fell back to "
-                "the cpu, %u stages drawn again on the cpu\n", jobs, differ, failed, gpu_total.gpu_draws,
-                gpu_total.cpu_fallback_draws, gpu_total.gpu_reruns);
+                "the cpu (%u not drawable there), %u stages drawn again on the cpu\n", jobs, differ, failed,
+                gpu_total.gpu_draws, gpu_total.cpu_fallback_draws, gpu_total.cpu_unsupported_draws,
+                gpu_total.gpu_reruns);
         if (timing) {
             print_time("cpu", &cpu_total);
             print_time("gpu", &gpu_total);

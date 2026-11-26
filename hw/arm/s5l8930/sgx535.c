@@ -34,6 +34,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "hw/core/irq.h"
@@ -323,6 +324,7 @@ static void sgx_render_packet(S5L8930SGXState *s, uint32_t packet, int kind)
     s->gpu_us += stats.gpu_us;
     s->gpu_draws += stats.gpu_draws;
     s->cpu_fallback_draws += stats.cpu_fallback_draws;
+    s->cpu_unsupported_draws += stats.cpu_unsupported_draws;
     s->gpu_reruns += stats.gpu_reruns;
 }
 
@@ -559,12 +561,33 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->gpu_us = 0;
     s->gpu_draws = 0;
     s->cpu_fallback_draws = 0;
+    s->cpu_unsupported_draws = 0;
     s->gpu_reruns = 0;
 }
 
 static void sgx_reset_exit(Object *obj, ResetType type)
 {
     sgx_update_irq(S5L8930_SGX(obj));
+}
+
+/* the gpu's fragment program pipelines as ready/failed/pending, empty without a gpu pixel stage */
+static void sgx_get_gpu_programs(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    S5L8930SGXState *s = S5L8930_SGX(obj);
+    g_autofree char *text = NULL;
+
+#ifdef CONFIG_SGX_VULKAN
+    if (s->gpu) {
+        uint32_t ready, failed, pending;
+
+        sgx_vk_pixel_compile_counts(s->gpu, &ready, &failed, &pending);
+        text = g_strdup_printf("%u/%u/%u", ready, failed, pending);
+    }
+#endif
+    if (!text) {
+        text = g_strdup("");
+    }
+    visit_type_str(v, name, &text, errp);
 }
 
 static void sgx_init(Object *obj)
@@ -588,7 +611,9 @@ static void sgx_init(Object *obj)
     object_property_add_uint64_ptr(obj, "gpu-us", &s->gpu_us, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "gpu-draws", &s->gpu_draws, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "cpu-fallback-draws", &s->cpu_fallback_draws, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "cpu-unsupported-draws", &s->cpu_unsupported_draws, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "gpu-reruns", &s->gpu_reruns, OBJ_PROP_FLAG_READ);
+    object_property_add(obj, "gpu-programs", "string", sgx_get_gpu_programs, NULL, NULL, NULL);
 }
 
 /* opens the gpu pixel stage when asked for; without a usable device the renders stay on the cpu */
