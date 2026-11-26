@@ -174,6 +174,28 @@ static bool compile_prog(SGXVkProgCache *c, Prog *p, char *err, size_t errlen)
     return ok;
 }
 
+/*
+ * builds the pipeline at once when its spir-v is on disk: the driver takes well under a millisecond then, so
+ * the draw asking for it can use it in this render instead of falling back to the cpu. false when the module
+ * is not cached, *ok tells whether the pipeline was built
+ */
+static bool build_cached(SGXVkProgCache *c, Prog *p, bool *ok)
+{
+    uint32_t *spv = NULL;
+    size_t nwords = 0;
+    char err[512];
+
+    if (!spv_load(c, p->src, &spv, &nwords)) {
+        return false;
+    }
+    *ok = sgx_vk_pipeline_init(c->vk, &p->pipe, spv, nwords, PX_NBUFFERS, RASTER_PUSH, err, sizeof(err));
+    if (!*ok) {
+        fprintf(stderr, "sgx gpu: pipeline %016" PRIx64 " failed: %s\n", p->hash, err);
+    }
+    free(spv);
+    return true;
+}
+
 static void *compile_worker(void *arg)
 {
     SGXVkProgCache *c = arg;
@@ -310,6 +332,7 @@ const SGXVkPipeline *sgx_vk_pixel_pipeline(SGXVkPixel *px, const void *key, size
     if (!p) {
         /* the source is built outside the lock; a render on another thread may add the key meanwhile */
         Prog *other;
+        bool built = false, built_ok = false;
 
         p = calloc(1, sizeof(*p));
         if (!p) {
@@ -326,6 +349,12 @@ const SGXVkPipeline *sgx_vk_pixel_pipeline(SGXVkPixel *px, const void *key, size
         p->keylen = keylen;
         p->hash = hash;
         p->state = PROG_PENDING;
+        built = build_cached(c, p, &built_ok);
+        if (built) {
+            free(p->src);
+            p->src = NULL;
+            p->state = built_ok ? PROG_READY : PROG_FAILED;
+        }
         pthread_mutex_lock(&c->lock);
         for (other = c->bucket[b]; other; other = other->next) {
             if (other->hash == hash && other->keylen == keylen && memcmp(other->key, key, keylen) == 0) {
@@ -334,6 +363,9 @@ const SGXVkPipeline *sgx_vk_pixel_pipeline(SGXVkPixel *px, const void *key, size
         }
         if (other) {
             pthread_mutex_unlock(&c->lock);
+            if (built_ok) {
+                sgx_vk_pipeline_destroy(c->vk, &p->pipe);
+            }
             free(p->src);
             free(p->key);
             free(p);
@@ -342,14 +374,19 @@ const SGXVkPipeline *sgx_vk_pixel_pipeline(SGXVkPixel *px, const void *key, size
         }
         p->next = c->bucket[b];
         c->bucket[b] = p;
-        if (c->qtail) {
-            c->qtail->qnext = p;
+        if (built) {
+            c->ready += built_ok;
+            c->failed += !built_ok;
         } else {
-            c->qhead = p;
+            if (c->qtail) {
+                c->qtail->qnext = p;
+            } else {
+                c->qhead = p;
+            }
+            c->qtail = p;
+            c->pending++;
+            pthread_cond_signal(&c->work);
         }
-        c->qtail = p;
-        c->pending++;
-        pthread_cond_signal(&c->work);
         pthread_mutex_unlock(&c->lock);
     }
 ready:

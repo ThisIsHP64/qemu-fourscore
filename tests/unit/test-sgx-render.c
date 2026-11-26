@@ -10,6 +10,7 @@
  * and stats as the cpu one.
  */
 #include "qemu/osdep.h"
+#include <glib/gstdio.h>
 #include "../../hw/arm/s5l8930/sgx/pbe.h"
 #include "../../hw/arm/s5l8930/sgx/render.h"
 #include "../../hw/arm/s5l8930/sgx/tex.h"
@@ -1144,6 +1145,60 @@ static void test_gpu_layered(void)
     g_assert_cmpuint(stats.gpu_draws, ==, stats.draws);
     g_free(f);
 }
+
+/* removes a directory of plain files, the spir-v cache a test made */
+static void remove_tree(const char *path)
+{
+    GDir *dir = g_dir_open(path, 0, NULL);
+    const char *name;
+
+    if (!dir) {
+        return;
+    }
+    while ((name = g_dir_read_name(dir))) {
+        g_autofree char *child = g_build_filename(path, name, NULL);
+
+        if (g_file_test(child, G_FILE_TEST_IS_DIR)) {
+            remove_tree(child);
+        } else {
+            g_unlink(child);
+        }
+    }
+    g_dir_close(dir);
+    g_rmdir(path);
+}
+
+/* a later run that finds its spir-v on disk builds the pipelines at once, so even without waiting no draw
+ * falls back to the cpu */
+static void test_gpu_cached_no_wait(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("sgx-vk-XXXXXX", NULL);
+    g_autofree char *cache = NULL;
+    SGXVkPixel *keep = gpu;
+    SGXRenderStats stats;
+    char err[256];
+    uint32_t *f;
+
+    if (!gpu) {
+        g_test_skip("no software vulkan device");
+        return;
+    }
+    g_assert_nonnull(dir);
+    cache = g_build_filename(dir, "cache", NULL);
+    for (int run = 0; run < 2; run++) {
+        gpu = sgx_vk_pixel_new("cpu", cache, err, sizeof(err));
+        g_assert_nonnull(gpu);
+        /* the first run waits so the modules reach the disk; the second starts with nothing in memory */
+        sgx_vk_pixel_set_wait(gpu, run == 0);
+        f = syn_layered(0, &stats);
+        g_assert_cmpuint(stats.gpu_draws, ==, stats.draws);
+        g_assert_cmpuint(stats.cpu_fallback_draws, ==, 0);
+        g_free(f);
+        sgx_vk_pixel_free(gpu);
+    }
+    gpu = keep;
+    remove_tree(dir);
+}
 #endif
 
 int main(int argc, char **argv)
@@ -1166,6 +1221,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/gpu/layered", test_gpu_layered);
     g_test_add_func("/sgx/render/gpu/rerun", test_gpu_rerun);
     g_test_add_func("/sgx/render/gpu/mixed", test_gpu_mixed);
+    g_test_add_func("/sgx/render/gpu/cached-no-wait", test_gpu_cached_no_wait);
 #endif
     g_test_add_func("/sgx/render/black-quad-split-constants", test_black_quad_with_split_constants);
     g_test_add_func("/sgx/render/twiddle-index", test_twiddle_index);

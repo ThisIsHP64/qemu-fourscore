@@ -297,8 +297,9 @@ static bool shade_key(Stage *s, const DrawState *ds, KeyHead *k, uint32_t *rec)
     k->entry = pix->code->entry;
     k->phase1 = pix->code->phase1;
     k->count = pix->code->count;
-    k->code_base = pix->code->code_base;
-    k->base_va = pix->code->base_va;
+    /* relative, like the shader source (usse-shader.c), so the key does not change with where the code sits */
+    k->code_base = pix->code->code_base - pix->code->base_va;
+    k->base_va = 0;
     return true;
 }
 
