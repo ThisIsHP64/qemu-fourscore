@@ -156,6 +156,10 @@ static void fmi_commit_page(S5L8930FMIBus *b)
         qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-fmi: nand image is read only, program dropped\n");
         return;
     }
+    if (s->trace_pages) {
+        qemu_log("fmi%d: program chip %d row 0x%05x data %02x%02x%02x%02x\n", b->index, b->chip, b->row,
+                 b->page[0], b->page[1], b->page[2], b->page[3]);
+    }
     rec[NAND_RECORD_FLAG] = NAND_FLAG_PROGRAMMED;
     memcpy(rec + NAND_RECORD_DATA, b->page, NAND_PAGE_BYTES);
     memcpy(rec + NAND_RECORD_META, b->meta, NAND_META_BYTES);
@@ -206,6 +210,10 @@ static void fmi_trigger(S5L8930FMIBus *b, uint32_t trig)
         b->events |= EVT_POLL_MATCH;
         fmi_update_irq(b);
         return;
+    }
+    if (b->fmi->trace_pages && (op0 == 0x60 || op1 == 0xd0)) {
+        qemu_log("fmi%d: erase trigger 0x%x cmd 0x%08x naddr %u addr 0x%08x 0x%02x chip %d row 0x%05x\n",
+                 b->index, trig, b->cmd, b->naddr, b->addr0, b->addr1 & 0xff, chip, fmi_latched_row(b));
     }
     if (trig & TRIG_CMD0) {
         switch (op0) {
