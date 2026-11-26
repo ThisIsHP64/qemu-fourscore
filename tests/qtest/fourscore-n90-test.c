@@ -1515,6 +1515,63 @@ static void test_i2c_pmu_burst(void)
     qtest_quit(qts);
 }
 
+/* the rtc seconds counter (unix time) and the offset the ios driver adds to it */
+#define PMU_RTC_COUNT       0x4c
+#define PMU_RTC_OFFSET      0x84
+/* 2020-01-02 03:04:05 utc */
+#define RTC_FIXED_DATE      "2020-01-02T03:04:05"
+#define RTC_FIXED_SECONDS   1577934245u
+
+static uint32_t pmu_read32(QTestState *qts, uint8_t reg)
+{
+    uint8_t buf[4] = { 0 };
+
+    i2c_read_data(qts, 0, PMU_ADDR, reg, buf, sizeof(buf));
+    qtest_writeb(qts, I2C_BASE(0) + I2C_STATUS, 0xff);
+    return ldl_le_p(buf);
+}
+
+static void test_pmu_rtc_follows_host_clock(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    int64_t before = time(NULL);
+    uint32_t count = pmu_read32(qts, PMU_RTC_COUNT);
+    int64_t after = time(NULL);
+
+    /* the default -rtc base=utc,clock=host passes the host clock through */
+    g_assert_cmpint(count, >=, before - 2);
+    g_assert_cmpint(count, <=, after + 2);
+    g_assert_cmphex(pmu_read32(qts, PMU_RTC_OFFSET), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_pmu_rtc_fixed_base_ticks(void)
+{
+    static const uint8_t junk[4] = { 0xde, 0xad, 0xbe, 0xef };
+    static const uint8_t offset[4] = { 0x10, 0x20, 0x30, 0x40 };
+    QTestState *qts = qtest_init(N90_ARGS " -rtc base=" RTC_FIXED_DATE
+                                 ",clock=vm");
+
+    g_assert_cmphex(pmu_read32(qts, PMU_RTC_COUNT), ==, RTC_FIXED_SECONDS);
+    qtest_clock_step(qts, 3 * NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(pmu_read32(qts, PMU_RTC_COUNT), ==, RTC_FIXED_SECONDS + 3);
+
+    /* the counter ignores writes; the guest moves time through the offset */
+    i2c_write_data(qts, 0, PMU_ADDR, PMU_RTC_COUNT, junk, sizeof(junk));
+    qtest_writeb(qts, I2C_BASE(0) + I2C_STATUS, 0xff);
+    g_assert_cmphex(pmu_read32(qts, PMU_RTC_COUNT), ==, RTC_FIXED_SECONDS + 3);
+    i2c_write_data(qts, 0, PMU_ADDR, PMU_RTC_OFFSET, offset, sizeof(offset));
+    qtest_writeb(qts, I2C_BASE(0) + I2C_STATUS, 0xff);
+    g_assert_cmphex(pmu_read32(qts, PMU_RTC_OFFSET), ==, ldl_le_p(offset));
+
+    /* a system reset keeps the clock running and clears the offset */
+    qtest_system_reset(qts);
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(pmu_read32(qts, PMU_RTC_COUNT), ==, RTC_FIXED_SECONDS + 5);
+    g_assert_cmphex(pmu_read32(qts, PMU_RTC_OFFSET), ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_i2c_nak_absent_address(void)
 {
     static const uint8_t val = 0x5a;
@@ -3420,6 +3477,10 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/i2c/pmu-write-read",
                    test_i2c_pmu_write_read);
     qtest_add_func("/fourscore-n90/i2c/pmu-burst", test_i2c_pmu_burst);
+    qtest_add_func("/fourscore-n90/pmu/rtc-follows-host-clock",
+                   test_pmu_rtc_follows_host_clock);
+    qtest_add_func("/fourscore-n90/pmu/rtc-fixed-base-ticks",
+                   test_pmu_rtc_fixed_base_ticks);
     qtest_add_func("/fourscore-n90/gpio-ic/masks-by-default",
                    test_gpio_ic_masks_by_default);
     qtest_add_func("/fourscore-n90/gpio-ic/edge-ack", test_gpio_ic_edge_ack);

@@ -13,6 +13,11 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
+#include "qemu/cutils.h"
+#include "qemu/bswap.h"
+#include "system/system.h"
+#include "system/rtc.h"
 #include "migration/vmstate.h"
 #include "hw/i2c/i2c.h"
 #include "hw/core/qdev-properties.h"
@@ -47,6 +52,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(D1815PMUState, D1815_PMU)
 #define D1815_VBAT_LOW       0x8d
 #define D1815_VBAT_HIGH      0x8e
 
+/*
+ * rtc, from AppleD1815PMURTC (kext AppleDialogPMU): a free running 32 bit little
+ * endian seconds counter that the driver only reads (4 byte burst, repeated
+ * until two reads agree), plus a 32 bit offset it keeps in the battery backed
+ * scratch registers 0x84 to 0x87. guest time is counter + offset and
+ * setGMTTimeOfDay rewrites only the offset. with the offset zero at power on, a
+ * counter in unix time makes the guest clock follow the host clock. the alarm
+ * compare (0x46 to 0x49) and its control (0x4a) are stored but never fire,
+ * since the board has no sleep state to wake from.
+ */
+#define D1815_RTC_COUNT      0x4c
+#define D1815_RTC_COUNT_LEN  4
+
 /* a healthy, nearly full battery: 4100 mv */
 #define D1815_DEFAULT_VBAT_MV 4100
 
@@ -70,7 +88,26 @@ struct D1815PMUState {
     /* whether a usb cable supplies vbus */
     bool vbus;
     qemu_irq irq;
+    /* unix seconds minus rtc_clock seconds, fixed at realize like pl031 */
+    int64_t tick_offset;
 };
+
+static bool d1815_is_rtc_count(uint8_t reg)
+{
+    return reg >= D1815_RTC_COUNT && reg < D1815_RTC_COUNT + D1815_RTC_COUNT_LEN;
+}
+
+/*
+ * snapshots the counter into its registers. done once per read transaction so
+ * a multi byte burst sees one consistent value instead of a torn rollover.
+ */
+static void d1815_latch_rtc(D1815PMUState *s)
+{
+    uint32_t count = s->tick_offset +
+                     qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND;
+
+    stl_le_p(&s->regs[D1815_RTC_COUNT], count);
+}
 
 static void d1815_update_irq(D1815PMUState *s)
 {
@@ -88,6 +125,8 @@ static int d1815_event(I2CSlave *i2c, enum i2c_event event)
 
     if (event == I2C_START_SEND) {
         s->ptr_pending = true;
+    } else if (event == I2C_START_RECV) {
+        d1815_latch_rtc(s);
     }
     return 0;
 }
@@ -116,8 +155,12 @@ static int d1815_send(I2CSlave *i2c, uint8_t data)
         return 0;
     }
     qemu_log_mask(LOG_UNIMP, "d1815: write reg 0x%02x = 0x%02x\n", s->ptr, data);
-    /* events are set by hardware, never by the host */
-    if (s->ptr < D1815_EVENT_FIRST || s->ptr > D1815_EVENT_LAST) {
+    /*
+     * events are set by hardware, never by the host; the rtc counter is read
+     * only (the guest moves its clock through the offset registers instead)
+     */
+    if ((s->ptr < D1815_EVENT_FIRST || s->ptr > D1815_EVENT_LAST) &&
+        !d1815_is_rtc_count(s->ptr)) {
         s->regs[s->ptr] = data;
     }
     if (s->ptr == D1815_ADC_MUX && (data & D1815_ADC_START)) {
@@ -153,7 +196,19 @@ static void d1815_reset_hold(Object *obj, ResetType type)
     s->regs[D1815_VBAT_HIGH] = D1815_DEFAULT_VBAT_MV >> 8;
     s->ptr = 0;
     s->ptr_pending = false;
+    d1815_latch_rtc(s);
     d1815_update_irq(s);
+}
+
+static void d1815_realize(DeviceState *dev, Error **errp)
+{
+    D1815PMUState *s = D1815_PMU(dev);
+    struct tm tm;
+
+    /* honours -rtc base= (utc by default, localtime or a fixed date) and clock= */
+    qemu_get_timedate(&tm, 0);
+    s->tick_offset = mktimegm(&tm) -
+                     qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND;
 }
 
 static void d1815_init(Object *obj)
@@ -165,13 +220,14 @@ static void d1815_init(Object *obj)
 
 static const VMStateDescription d1815_vmstate = {
     .name = TYPE_D1815_PMU,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, D1815PMUState),
         VMSTATE_UINT8_ARRAY(regs, D1815PMUState, D1815_REGS),
         VMSTATE_UINT8(ptr, D1815PMUState),
         VMSTATE_BOOL(ptr_pending, D1815PMUState),
+        VMSTATE_INT64_V(tick_offset, D1815PMUState, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -190,6 +246,7 @@ static void d1815_class_init(ObjectClass *klass, const void *data)
     k->recv = d1815_recv;
     k->send = d1815_send;
     rc->phases.hold = d1815_reset_hold;
+    dc->realize = d1815_realize;
     dc->vmsd = &d1815_vmstate;
     device_class_set_props(dc, d1815_properties);
 }
