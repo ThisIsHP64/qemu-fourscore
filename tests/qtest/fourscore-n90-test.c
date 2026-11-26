@@ -2852,6 +2852,71 @@ static void test_fmi_ecc_release_keeps_transfer(void)
     g_free(path);
 }
 
+/* the first data word of a page read on pin 0 of bus 0 */
+static uint32_t fmi_first_word(QTestState *qts, uint32_t row)
+{
+    fmi_start_page_read(qts, 0, row);
+    fmi_write(qts, 0, FMI_XFER_CTRL, 0);
+    fmi_write(qts, 0, FMI_XFER_CTRL, FMI_XFER_READ);
+    return fmi_read(qts, 0, FMI_DATA);
+}
+
+static uint8_t fmi_record_flag(const char *path, uint32_t row)
+{
+    int fd = open(path, O_RDONLY);
+    uint8_t flag = 0xaa;
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(pread(fd, &flag, 1, (off_t)row * FMI_RECORD_BYTES), ==, 1);
+    close(fd);
+    return flag;
+}
+
+/*
+ * a block erase (60 row d0) clears the flag of each of its 128 records in one backing
+ * request, so every page of the block reads erased and its neighbours keep their data.
+ */
+static void test_fmi_block_erase(void)
+{
+    GError *err = NULL;
+    char *path;
+    int fd = g_file_open_tmp("fourscore-nand-XXXXXX", &path, &err);
+    QTestState *qts;
+
+    g_assert_no_error(err);
+    fmi_seed_page(fd, 0, 0x7f, 0x7f7f0000);
+    fmi_seed_page(fd, 0, 0x80, 0x80800000);
+    fmi_seed_page(fd, 0, 0xff, 0xffff0000);
+    fmi_seed_page(fd, 0, 0x100, 0x01000000);
+    close(fd);
+    qts = qtest_initf("-M fourscore-n90 -drive if=mtd,file=%s,format=raw,discard=unmap",
+                      path);
+    fmi_write(qts, 0, FMI_PAGE_CFG, 0xf5);
+    g_assert_cmphex(fmi_first_word(qts, 0x80), ==, 0x80800000);
+
+    /* erase block 1 with a three cycle row address taken from inside the block */
+    fmi_write(qts, 0, FMI_CE_MASK, 1);
+    fmi_write(qts, 0, FMI_ADDR0, 0xc5);
+    fmi_write(qts, 0, FMI_ADDR1, 0);
+    fmi_write(qts, 0, FMI_NADDR, 2);
+    fmi_write(qts, 0, FMI_CMD, 0xd060);
+    fmi_write(qts, 0, FMI_TRIGGER, FMI_TRIG_READ_PAGE);
+
+    g_assert_cmphex(fmi_first_word(qts, 0x7f), ==, 0x7f7f0000);
+    g_assert_cmphex(fmi_first_word(qts, 0x80), ==, 0xffffffff);
+    g_assert_cmphex(fmi_first_word(qts, 0xff), ==, 0xffffffff);
+    g_assert_cmphex(fmi_first_word(qts, 0x100), ==, 0x01000000);
+    qtest_quit(qts);
+
+    g_assert_cmpint(fmi_record_flag(path, 0x7f), ==, 1);
+    for (uint32_t row = 0x80; row < 0x100; row++) {
+        g_assert_cmpint(fmi_record_flag(path, row), ==, 0);
+    }
+    g_assert_cmpint(fmi_record_flag(path, 0x100), ==, 1);
+    unlink(path);
+    g_free(path);
+}
+
 /* the multitouch controller on spi1: chip select is gpio 49, reset gpio 20, interrupt gpio 21 */
 #define MT_SPI              1
 #define MT_CS_PIN           49
@@ -3995,6 +4060,7 @@ int main(int argc, char **argv)
                    test_fmi_ecc_release_keeps_transfer);
     qtest_add_func("/fourscore-n90/fmi/encrypted-write-survives-stall",
                    test_fmi_encrypted_write_survives_stall);
+    qtest_add_func("/fourscore-n90/fmi/block-erase", test_fmi_block_erase);
 
     qtest_add_func("/fourscore-n90/multitouch/hbpp-detect", test_mt_hbpp_detect);
     qtest_add_func("/fourscore-n90/multitouch/rom-download-acks",

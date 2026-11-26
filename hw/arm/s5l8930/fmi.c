@@ -111,29 +111,29 @@ static void fmi_update_irq(S5L8930FMIBus *b)
 static bool fmi_load_page(S5L8930FMIBus *b, int chip, uint32_t row)
 {
     S5L8930FMIState *s = b->fmi;
-    uint8_t flag = 0;
-    int64_t off;
+    uint8_t rec[NAND_RECORD_BYTES];
 
     memset(b->page, 0xff, sizeof(b->page));
     memset(b->meta, 0xff, sizeof(b->meta));
     if (chip < 0 || row >= NAND_PAGES_PER_CHIP || !s->blk) {
         return false;
     }
-    off = fmi_record_offset(chip, row);
-    if (blk_pread(s->blk, off + NAND_RECORD_FLAG, 1, &flag, 0) < 0 ||
-        flag != NAND_FLAG_PROGRAMMED) {
+    /*
+     * each synchronous read is a thread pool round trip that stalls the iop, so the
+     * whole record comes in one read; an erased page costs the same as a flag read.
+     */
+    if (blk_pread(s->blk, fmi_record_offset(chip, row), sizeof(rec), rec, 0) < 0) {
+        qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-fmi: backing read failed\n");
+        return false;
+    }
+    if (rec[NAND_RECORD_FLAG] != NAND_FLAG_PROGRAMMED) {
         if (s->trace_pages) {
             qemu_log("fmi%d: load chip %d row 0x%05x erased\n", b->index, chip, row);
         }
         return false;
     }
-    if (blk_pread(s->blk, off + NAND_RECORD_DATA, NAND_PAGE_BYTES, b->page, 0) < 0 ||
-        blk_pread(s->blk, off + NAND_RECORD_META, NAND_META_BYTES, b->meta, 0) < 0) {
-        qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-fmi: backing read failed\n");
-        memset(b->page, 0xff, sizeof(b->page));
-        memset(b->meta, 0xff, sizeof(b->meta));
-        return false;
-    }
+    memcpy(b->page, rec + NAND_RECORD_DATA, NAND_PAGE_BYTES);
+    memcpy(b->meta, rec + NAND_RECORD_META, NAND_META_BYTES);
     /* opt in page trace, cheap enough to leave compiled in */
     if (s->trace_pages) {
         qemu_log("fmi%d: load chip %d row 0x%05x meta %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
@@ -172,15 +172,21 @@ static void fmi_erase_block(S5L8930FMIBus *b, int chip, uint32_t row)
 {
     S5L8930FMIState *s = b->fmi;
     uint32_t first = row & ~(NAND_PAGES_PER_BLOCK - 1);
-    uint8_t erased = 0;
 
     if (chip < 0 || first >= NAND_PAGES_PER_CHIP || !s->blk || !blk_is_writable(s->blk)) {
         qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-fmi: erase dropped\n");
         return;
     }
-    for (uint32_t p = 0; p < NAND_PAGES_PER_BLOCK; p++) {
-        blk_pwrite(s->blk, fmi_record_offset(chip, first + p) + NAND_RECORD_FLAG, 1,
-                   &erased, 0);
+    /*
+     * the block's records are contiguous and a zero flag reads as erased, so one zero
+     * write erases them all; the ftl erases every free block after an unclean stop, and
+     * a request per page made that take tens of seconds. with discard=unmap on the drive
+     * the range becomes a hole, so erased blocks take no host space.
+     */
+    if (blk_pwrite_zeroes(s->blk, fmi_record_offset(chip, first),
+                          (int64_t)NAND_PAGES_PER_BLOCK * NAND_RECORD_BYTES,
+                          BDRV_REQ_MAY_UNMAP) < 0) {
+        qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-fmi: backing erase failed\n");
     }
 }
 
