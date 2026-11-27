@@ -18,6 +18,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/main-loop.h"
 #include "migration/vmstate.h"
 #include "hw/core/qdev-properties.h"
 #include "system/runstate.h"
@@ -213,6 +214,45 @@ static const MemoryRegionOps pmgr_ops = {
 };
 
 /*
+ * both cores read the timebase in their hottest loops (the kernel's mach_absolute_time,
+ * the iop scheduler on every pass), so its page is a lockless region: a timebase read is
+ * a pure clock computation and skips the bql, and tcg then also skips the retranslation
+ * it otherwise does for device accesses inside a block. every other register in the page
+ * moves timers and interrupts, so it takes the bql as an ordinary access would.
+ */
+static uint64_t pmgr_timer_page_read(void *opaque, hwaddr offset, unsigned size)
+{
+    S5L8930PMGRState *s = opaque;
+    hwaddr reg = PMGR_TIMER_PAGE + offset;
+
+    if (reg == PMGR_TIMER_LO) {
+        return (uint32_t)s5l8930_pmgr_timebase(s);
+    }
+    if (reg == PMGR_TIMER_HI) {
+        return s5l8930_pmgr_timebase(s) >> 32;
+    }
+    BQL_LOCK_GUARD();
+    return pmgr_read(s, reg, size);
+}
+
+static void pmgr_timer_page_write(void *opaque, hwaddr offset, uint64_t value,
+                                  unsigned size)
+{
+    BQL_LOCK_GUARD();
+    pmgr_write(opaque, PMGR_TIMER_PAGE + offset, value, size);
+}
+
+static const MemoryRegionOps pmgr_timer_page_ops = {
+    .read = pmgr_timer_page_read,
+    .write = pmgr_timer_page_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+/*
  * the clock tree llb leaves behind, from openiboot plat-a4/clock.c clock_init():
  * apll 800 mhz (the iphone 4 cpu clock), mpll 500 mhz, epll 1026 mhz, vpll 48 mhz
  * from the 48 mhz reference, then the 48 clock configuration words at 0x40.
@@ -302,6 +342,10 @@ static void pmgr_init(Object *obj)
 
     memory_region_init_io(&s->iomem, obj, &pmgr_ops, s, "s5l8930-pmgr",
                           S5L8930_PMGR_SIZE);
+    memory_region_init_io(&s->timer_page, obj, &pmgr_timer_page_ops, s,
+                          "s5l8930-pmgr-timer", PMGR_TIMER_PAGE_SIZE);
+    memory_region_enable_lockless_io(&s->timer_page);
+    memory_region_add_subregion_overlap(&s->iomem, PMGR_TIMER_PAGE, &s->timer_page, 1);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     s->wdt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pmgr_wdt_fire, s);
     s->tmr[0] = timer_new_ns(QEMU_CLOCK_VIRTUAL, pmgr_tmr0_cb, s);
