@@ -23,6 +23,8 @@
 #include "hw/arm/s5l8930/sdhci.h"
 #include "hw/arm/s5l8930/sdio-card.h"
 #include "hw/arm/s5l8930/bcm4329.h"
+#include "hw/arm/s5l8930/multitouch-n1.h"
+#include "hw/arm/s5l8930/skin.h"
 #include "hw/ssi/ssi.h"
 #include "chardev/char.h"
 
@@ -240,25 +242,14 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
         s->gpio = gpio;
     }
     {
-        /* host keys stand in for the five buttons wired to gpio port 0 */
-        DeviceState *keys = qdev_new("fourscore-button-keys");
-
-        object_property_add_child(OBJECT(dev), "button-keys", OBJECT(keys));
-        if (!qdev_realize_and_unref(keys, NULL, errp)) {
-            return;
-        }
-        qemu_register_resettable(OBJECT(keys));
-        for (int n = 0; n < 5; n++) {
-            qdev_connect_gpio_out_named(keys, "button", n,
-                                        qdev_get_gpio_in_named(s->gpio, "button", n));
-        }
-    }
-    {
         /*
          * the touch controller sits on spi1. its chip select is gpio 49, its
-         * interrupt gpio 21 and its reset gpio 20 (device tree multi-touch node)
+         * interrupt gpio 21 and its reset gpio 20 (device tree multi-touch node).
+         * the skin below owns the host pointer and feeds it
          */
-        DeviceState *touch = qdev_new("fourscore-multitouch-n1");
+        DeviceState *touch = qdev_new(TYPE_MULTITOUCH_N1);
+        DeviceState *skin;
+        const SkinLayout *layout;
 
         object_property_add_child(OBJECT(dev), "multitouch", OBJECT(touch));
         if (!ssi_realize_and_unref(touch, s->spi[1].bus, errp)) {
@@ -270,6 +261,25 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
                                     qdev_get_gpio_in_named(touch, SSI_GPIO_CS, 0));
         qdev_connect_gpio_out_named(s->gpio, "pin-out", 20,
                                     qdev_get_gpio_in_named(touch, "reset", 0));
+
+        /* the device frame: clicks on the panel touch it, clicks on drawn buttons press gpio port 0 */
+        skin = qdev_new(TYPE_FOURSCORE_SKIN);
+        object_property_add_child(OBJECT(dev), "skin", OBJECT(skin));
+        if (s->skin_layout) {
+            qdev_prop_set_string(skin, "layout", s->skin_layout);
+        }
+        object_property_set_link(OBJECT(skin), "touch", OBJECT(touch), &error_abort);
+        if (!qdev_realize_and_unref(skin, NULL, errp)) {
+            return;
+        }
+        qemu_register_resettable(OBJECT(skin));
+        for (int n = 0; n < SKIN_BUTTON_COUNT; n++) {
+            qdev_connect_gpio_out_named(skin, "button", n,
+                                        qdev_get_gpio_in_named(s->gpio, "button", n));
+        }
+        layout = fourscore_skin_layout(FOURSCORE_SKIN(skin));
+        s5l8930_displaypipe_set_frame(&s->displaypipe, layout->pixels, layout->width, layout->height,
+                                      layout->screen.x, layout->screen.y);
     }
     {
         DeviceState *iop = qdev_new("s5l8930-iop");
@@ -433,6 +443,8 @@ bool s5l8930_load_securerom(S5L8930State *s, const char *filename, Error **errp)
 static const Property s5l8930_properties[] = {
     DEFINE_PROP_LINK("dram", S5L8930State, dram, TYPE_MEMORY_REGION,
                      MemoryRegion *),
+    /* device frame layout (json) the console shows around the panel; empty for the bare panel */
+    DEFINE_PROP_STRING("skin-layout", S5L8930State, skin_layout),
 };
 
 static void s5l8930_class_init(ObjectClass *oc, const void *data)

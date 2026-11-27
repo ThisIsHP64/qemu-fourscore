@@ -45,6 +45,7 @@ struct FourscoreN90MachineState {
     S5L8930State *soc;
     char *stage;
     char *boot_bundle;
+    char *skin;
     uint32_t entry;
     /* first argument register at entry, the kernel's boot_args pointer */
     uint32_t entry_r0;
@@ -223,6 +224,9 @@ static void fourscore_n90_init(MachineState *machine)
                     "'this unit is not supported'", m->ecid);
     }
     object_property_set_uint(OBJECT(m->soc), "ecid", m->ecid, &error_abort);
+    if (m->skin) {
+        object_property_set_str(OBJECT(m->soc), "skin-layout", m->skin, &error_abort);
+    }
     /* a later stage expects the clock tree llb would have programmed */
     object_property_set_bool(OBJECT(m->soc), "preset-clocks",
                              m->stage != NULL || m->boot_bundle != NULL, &error_abort);
@@ -285,6 +289,19 @@ static void n90_set_boot_bundle(Object *obj, const char *value, Error **errp)
     m->boot_bundle = g_strdup(value);
 }
 
+static char *n90_get_skin(Object *obj, Error **errp)
+{
+    return g_strdup(FOURSCORE_N90_MACHINE(obj)->skin);
+}
+
+static void n90_set_skin(Object *obj, const char *value, Error **errp)
+{
+    FourscoreN90MachineState *m = FOURSCORE_N90_MACHINE(obj);
+
+    g_free(m->skin);
+    m->skin = g_strdup(value);
+}
+
 static void n90_get_ecid(Object *obj, Visitor *v, const char *name,
                          void *opaque, Error **errp)
 {
@@ -306,6 +323,7 @@ static void fourscore_n90_finalize(Object *obj)
 {
     g_free(FOURSCORE_N90_MACHINE(obj)->stage);
     g_free(FOURSCORE_N90_MACHINE(obj)->boot_bundle);
+    g_free(FOURSCORE_N90_MACHINE(obj)->skin);
 }
 
 static void fourscore_n90_class_init(ObjectClass *oc, const void *data)
@@ -328,6 +346,9 @@ static void fourscore_n90_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "boot-bundle", n90_get_boot_bundle, n90_set_boot_bundle);
     object_class_property_set_description(oc, "boot-bundle",
         "kernel boot bundle from fourscore-tools kernel-prep, started instead of the securerom");
+    object_class_property_add_str(oc, "skin", n90_get_skin, n90_set_skin);
+    object_class_property_set_description(oc, "skin",
+        "device frame layout (json) shown around the screen; its buttons take mouse clicks");
     object_class_property_add(oc, "ecid", "uint64", n90_get_ecid, n90_set_ecid,
                               NULL, NULL);
     object_class_property_set_description(oc, "ecid",

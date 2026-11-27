@@ -14,8 +14,9 @@
  * accepted and dropped. finger frames are type 0x44 path reports that the kext
  * forwards untouched to userspace, which parses them.
  *
- * the host mouse stands in for one finger: the left button is touching and the
- * absolute pointer position is the finger position.
+ * the host mouse stands in for one finger: the skin device (skin.c) owns the
+ * pointer and hands over the presses that land on the panel, with the position
+ * scaled onto the panel.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -29,8 +30,8 @@
 #include "hw/core/resettable.h"
 #include "hw/ssi/ssi.h"
 #include "ui/input.h"
+#include "hw/arm/s5l8930/multitouch-n1.h"
 
-#define TYPE_MULTITOUCH_N1 "fourscore-multitouch-n1"
 OBJECT_DECLARE_SIMPLE_TYPE(MultitouchN1State, MULTITOUCH_N1)
 
 /* the firmware blob and its calibration data arrive as single transfers */
@@ -82,7 +83,6 @@ struct MultitouchN1State {
     SSIPeripheral parent_obj;
 
     qemu_irq irq;
-    QemuInputHandlerState *handler;
     QEMUTimer *repeat;
 
     MTMode mode;
@@ -101,7 +101,7 @@ struct MultitouchN1State {
     unsigned q_head;
     unsigned q_count;
 
-    /* host pointer, normalised to the input layer absolute range */
+    /* finger position over the panel, normalised to the input layer absolute range */
     int ptr_x;
     int ptr_y;
     uint8_t frame_no;
@@ -551,41 +551,36 @@ static void mt_repeat(void *opaque)
     timer_mod(s->repeat, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + MT_REPEAT_MS);
 }
 
-static void mt_input_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *evt)
+void multitouch_n1_move(DeviceState *dev, int x, int y)
 {
     MultitouchN1State *s = MULTITOUCH_N1(dev);
 
-    switch (evt->type) {
-    case INPUT_EVENT_KIND_ABS:
-        if (evt->abs.axis == INPUT_AXIS_X) {
-            s->ptr_x = evt->abs.value;
-        } else if (evt->abs.axis == INPUT_AXIS_Y) {
-            s->ptr_y = evt->abs.value;
-        }
-        s->dirty = true;
-        break;
-    case INPUT_EVENT_KIND_BTN:
-        if (evt->btn.button != INPUT_BUTTON_LEFT || evt->btn.down == s->touching) {
-            break;
-        }
-        s->touching = evt->btn.down;
-        s->dirty = true;
-        if (!s->touching) {
-            /* the lift is a break frame at the last position, then an empty frame */
-            send_finger_frame(s, STAGE_BREAK, true);
-            send_finger_frame(s, 0, false);
-            s->made = false;
-            s->dirty = false;
-            timer_del(s->repeat);
-        }
-        break;
-    default:
-        break;
+    s->ptr_x = x;
+    s->ptr_y = y;
+    s->dirty = true;
+}
+
+void multitouch_n1_press(DeviceState *dev, bool down)
+{
+    MultitouchN1State *s = MULTITOUCH_N1(dev);
+
+    if (down == s->touching) {
+        return;
+    }
+    s->touching = down;
+    s->dirty = true;
+    if (!s->touching) {
+        /* the lift is a break frame at the last position, then an empty frame */
+        send_finger_frame(s, STAGE_BREAK, true);
+        send_finger_frame(s, 0, false);
+        s->made = false;
+        s->dirty = false;
+        timer_del(s->repeat);
     }
 }
 
 /* one frame per batch of pointer events, however many axes it carried */
-static void mt_input_sync(DeviceState *dev)
+void multitouch_n1_sync(DeviceState *dev)
 {
     MultitouchN1State *s = MULTITOUCH_N1(dev);
 
@@ -602,26 +597,17 @@ static void mt_input_sync(DeviceState *dev)
     }
 }
 
-static const QemuInputHandler mt_input_handler = {
-    .name = "fourscore touch",
-    .mask = INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_BTN,
-    .event = mt_input_event,
-    .sync = mt_input_sync,
-};
-
 static void mt_realize(SSIPeripheral *dev, Error **errp)
 {
     MultitouchN1State *s = MULTITOUCH_N1(dev);
 
     s->repeat = timer_new_ms(QEMU_CLOCK_VIRTUAL, mt_repeat, s);
-    s->handler = qemu_input_handler_register(DEVICE(dev), &mt_input_handler);
 }
 
 static void mt_unrealize(DeviceState *dev)
 {
     MultitouchN1State *s = MULTITOUCH_N1(dev);
 
-    qemu_input_handler_unregister(s->handler);
     timer_free(s->repeat);
 }
 

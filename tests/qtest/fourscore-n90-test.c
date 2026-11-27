@@ -1541,15 +1541,6 @@ static bool button_pin_high(QTestState *qts, int n)
     return qtest_readl(qts, GPIO_BASE + 4 * n) & 1;
 }
 
-static void host_key(QTestState *qts, const char *qcode, bool down)
-{
-    qtest_qmp_assert_success(qts,
-        "{'execute': 'input-send-event', 'arguments': {'events': ["
-        "{'type': 'key', 'data': {'down': %i,"
-        " 'key': {'type': 'qcode', 'data': %s}}}]}}",
-        down, qcode);
-}
-
 static void test_gpio_button_edges_latch(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -1616,80 +1607,6 @@ static void test_gpio_boot_hold_release_is_clean(void)
     g_assert_true(button_pin_high(qts, BTN_HOLD));
     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, 0);
     g_assert_false(vic_line_raw(qts, GPIO_IRQ));
-    qtest_quit(qts);
-}
-
-static void test_button_keys_follow_host_keys(void)
-{
-    QTestState *qts = qtest_init(N90_ARGS);
-    uint32_t bit = 1u << BTN_VOLDOWN;
-
-    qtest_writel(qts, GPIO_BASE + 4 * BTN_VOLDOWN, GPIO_PIN_BOTH_CFG);
-    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, bit);
-
-    host_key(qts, "pgdn", true);
-    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
-    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
-    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
-    host_key(qts, "pgdn", false);
-    /* a tap is stretched so the guest's deferred handler still sees it pressed */
-    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
-    qtest_clock_step(qts, 400 * SCALE_MS);
-    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
-    qtest_clock_step(qts, 101 * SCALE_MS);
-    g_assert_true(button_pin_high(qts, BTN_VOLDOWN));
-    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
-
-    /* keys that are not buttons change nothing */
-    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
-    host_key(qts, "a", true);
-    host_key(qts, "a", false);
-    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, 0);
-    qtest_quit(qts);
-}
-
-static void test_button_keys_long_hold_releases_at_once(void)
-{
-    QTestState *qts = qtest_init(N90_ARGS);
-
-    host_key(qts, "end", true);
-    qtest_clock_step(qts, 3 * NANOSECONDS_PER_SECOND);
-    host_key(qts, "end", false);
-    g_assert_true(button_pin_high(qts, BTN_HOLD));
-    qtest_quit(qts);
-}
-
-static void test_button_keys_repress_extends_tap(void)
-{
-    QTestState *qts = qtest_init(N90_ARGS);
-
-    /* the boot hold of the power button must be over before it is tested */
-    qtest_clock_step(qts, 4 * NANOSECONDS_PER_SECOND);
-    host_key(qts, "home", true);
-    host_key(qts, "home", false);
-    qtest_clock_step(qts, 300 * SCALE_MS);
-    host_key(qts, "home", true);
-    qtest_clock_step(qts, 300 * SCALE_MS);
-    /* the first tap's release timer must not cut the second press short */
-    g_assert_false(button_pin_high(qts, BTN_HOME));
-    host_key(qts, "home", false);
-    qtest_clock_step(qts, 1 * NANOSECONDS_PER_SECOND);
-    g_assert_true(button_pin_high(qts, BTN_HOME));
-    qtest_quit(qts);
-}
-
-static void test_button_keys_ringer_toggles(void)
-{
-    QTestState *qts = qtest_init(N90_ARGS);
-
-    g_assert_true(button_pin_high(qts, BTN_RINGER));
-    host_key(qts, "r", true);
-    host_key(qts, "r", false);
-    /* the switch stays flipped after the key is released */
-    g_assert_false(button_pin_high(qts, BTN_RINGER));
-    host_key(qts, "r", true);
-    host_key(qts, "r", false);
-    g_assert_true(button_pin_high(qts, BTN_RINGER));
     qtest_quit(qts);
 }
 
@@ -3189,6 +3106,277 @@ static void test_mt_touch_frames(void)
     qtest_quit(qts);
 }
 
+/* ---------------------------------------------------- device frame (skin) */
+
+/*
+ * a frame without an image: 800x1100, the panel at 80,70 (so it spans 80..719 x 70..1029), and the
+ * five buttons on the bezel around it
+ */
+#define SKIN_W              800
+#define SKIN_H              1100
+#define SKIN_SCREEN_X       80
+#define SKIN_SCREEN_Y       70
+#define SKIN_LAYOUT \
+    "{\"size\": [800, 1100], \"screen\": [80, 70], \"background\": \"#102030\",\n" \
+    " \"buttons\": {\"home\": [350, 1040, 100, 50], \"power\": [600, 0, 100, 30],\n" \
+    "  \"ringer\": [0, 100, 30, 60], \"volume-up\": [0, 200, 30, 60],\n" \
+    "  \"volume-down\": [0, 300, 30, 60]}}\n"
+
+typedef struct SkinFixture {
+    char *dir;
+    char *layout;
+} SkinFixture;
+
+static void skin_fixture_write(SkinFixture *f, const char *json)
+{
+    GError *err = NULL;
+
+    f->dir = g_dir_make_tmp("fourscore-skin-XXXXXX", &err);
+    g_assert_no_error(err);
+    f->layout = g_build_filename(f->dir, "skin.json", NULL);
+    g_file_set_contents(f->layout, json, -1, &err);
+    g_assert_no_error(err);
+}
+
+static void skin_fixture_remove(SkinFixture *f)
+{
+    g_unlink(f->layout);
+    g_rmdir(f->dir);
+    g_free(f->layout);
+    g_free(f->dir);
+}
+
+static QTestState *skin_init(SkinFixture *f)
+{
+    skin_fixture_write(f, SKIN_LAYOUT);
+    return qtest_initf(N90_ARGS ",skin=%s", f->layout);
+}
+
+/* the input layer value that lands on frame pixel p of a side of n pixels */
+static int skin_abs(int p, int n)
+{
+    return ((int64_t)p * 0x7fff + 0x7fff / 2) / n;
+}
+
+static void skin_pointer(QTestState *qts, int x, int y, int down)
+{
+    host_touch(qts, skin_abs(x, SKIN_W), skin_abs(y, SKIN_H), down);
+}
+
+static void skin_move(QTestState *qts, int x, int y)
+{
+    qtest_qmp_assert_success(qts,
+        "{'execute': 'input-send-event', 'arguments': {'events': ["
+        "{'type': 'abs', 'data': {'axis': 'x', 'value': %d}},"
+        "{'type': 'abs', 'data': {'axis': 'y', 'value': %d}}]}}",
+        skin_abs(x, SKIN_W), skin_abs(y, SKIN_H));
+}
+
+static void test_skin_click_presses_button(void)
+{
+    SkinFixture f;
+    QTestState *qts = skin_init(&f);
+    uint32_t bit = 1u << BTN_VOLDOWN;
+
+    qtest_writel(qts, GPIO_BASE + 4 * BTN_VOLDOWN, GPIO_PIN_BOTH_CFG);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, bit);
+
+    skin_pointer(qts, 15, 330, 1);
+    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
+    skin_pointer(qts, 15, 330, 0);
+    /* a click is stretched so the guest's deferred handler still sees it pressed */
+    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
+    qtest_clock_step(qts, 400 * SCALE_MS);
+    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
+    qtest_clock_step(qts, 101 * SCALE_MS);
+    g_assert_true(button_pin_high(qts, BTN_VOLDOWN));
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
+
+    /* the home button sits under the panel */
+    skin_pointer(qts, 400, 1060, 1);
+    g_assert_false(button_pin_high(qts, BTN_HOME));
+    g_assert_true(button_pin_high(qts, BTN_VOLUP));
+    qtest_quit(qts);
+    skin_fixture_remove(&f);
+}
+
+static void test_skin_long_hold_releases_at_once(void)
+{
+    SkinFixture f;
+    QTestState *qts = skin_init(&f);
+
+    /* the boot hold of the power button must be over before it is tested */
+    qtest_clock_step(qts, 4 * NANOSECONDS_PER_SECOND);
+    skin_pointer(qts, 650, 10, 1);
+    g_assert_false(button_pin_high(qts, BTN_HOLD));
+    qtest_clock_step(qts, 3 * NANOSECONDS_PER_SECOND);
+    /* letting go off the button still ends its press */
+    skin_pointer(qts, 400, 500, 0);
+    g_assert_true(button_pin_high(qts, BTN_HOLD));
+    qtest_quit(qts);
+    skin_fixture_remove(&f);
+}
+
+static void test_skin_repress_extends_tap(void)
+{
+    SkinFixture f;
+    QTestState *qts = skin_init(&f);
+
+    skin_pointer(qts, 400, 1060, 1);
+    skin_pointer(qts, 400, 1060, 0);
+    qtest_clock_step(qts, 300 * SCALE_MS);
+    skin_pointer(qts, 400, 1060, 1);
+    qtest_clock_step(qts, 300 * SCALE_MS);
+    /* the first click's release timer must not cut the second press short */
+    g_assert_false(button_pin_high(qts, BTN_HOME));
+    skin_pointer(qts, 400, 1060, 0);
+    qtest_clock_step(qts, 1 * NANOSECONDS_PER_SECOND);
+    g_assert_true(button_pin_high(qts, BTN_HOME));
+    qtest_quit(qts);
+    skin_fixture_remove(&f);
+}
+
+static void test_skin_ringer_toggles(void)
+{
+    SkinFixture f;
+    QTestState *qts = skin_init(&f);
+
+    g_assert_true(button_pin_high(qts, BTN_RINGER));
+    skin_pointer(qts, 10, 130, 1);
+    skin_pointer(qts, 10, 130, 0);
+    /* the switch stays flipped after the mouse is let go */
+    g_assert_false(button_pin_high(qts, BTN_RINGER));
+    skin_pointer(qts, 10, 130, 1);
+    skin_pointer(qts, 10, 130, 0);
+    g_assert_true(button_pin_high(qts, BTN_RINGER));
+    qtest_quit(qts);
+    skin_fixture_remove(&f);
+}
+
+/* reads the pending finger frame (packet number seq) into rx and returns its stage, x and y */
+static void skin_take_finger(QTestState *qts, uint8_t seq, int *stage, int *x, int *y)
+{
+    uint8_t tx[16], len[16], rx[128] = { 0 }, clear[128] = { 0 };
+    unsigned flen;
+
+    mt_e_packet(tx, 0xeb, seq, 0);
+    mt_xfer(qts, tx, len, 16);
+    g_assert_cmphex(len[0], ==, 0xea);
+    flen = len[1] | (len[2] << 8);
+    g_assert_cmpuint(flen, ==, 0x18 + 0x1c + 2);
+    clear[0] = 0xeb;
+    clear[1] = seq;
+    clear[2] = 1;
+    mt_xfer(qts, clear, rx, flen + 5);
+    g_assert_cmphex(rx[5], ==, 0x44);
+    *stage = rx[5 + 0x18 + 1];
+    *x = (int16_t)(rx[5 + 0x18 + 4] | (rx[5 + 0x18 + 5] << 8));
+    *y = (int16_t)(rx[5 + 0x18 + 6] | (rx[5 + 0x18 + 7] << 8));
+}
+
+static bool skin_touch_irq(QTestState *qts)
+{
+    return qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS) & (1u << MT_IRQ_PIN);
+}
+
+static void test_skin_bezel_click_does_nothing(void)
+{
+    SkinFixture f;
+    QTestState *qts = skin_init(&f);
+
+    qtest_clock_step(qts, 4 * NANOSECONDS_PER_SECOND);
+    qtest_writel(qts, GPIO_BASE + 4 * MT_IRQ_PIN, 0x20a);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, 1u << MT_IRQ_PIN);
+    mt_enter_firmware(qts);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, 1u << MT_IRQ_PIN);
+
+    /* a press on bare bezel, then dragged over the panel and a button, drives neither */
+    skin_pointer(qts, 40, 600, 1);
+    skin_move(qts, 400, 500);
+    skin_move(qts, 15, 330);
+    qtest_clock_step(qts, 100 * SCALE_MS);
+    g_assert_false(skin_touch_irq(qts));
+    for (int n = 0; n < 5; n++) {
+        g_assert_true(button_pin_high(qts, n));
+    }
+    skin_pointer(qts, 15, 330, 0);
+    g_assert_false(skin_touch_irq(qts));
+    qtest_quit(qts);
+    skin_fixture_remove(&f);
+}
+
+static void test_skin_screen_touch_maps_panel(void)
+{
+    SkinFixture f;
+    QTestState *qts = skin_init(&f);
+    int stage, x, y;
+
+    qtest_writel(qts, GPIO_BASE + 4 * MT_IRQ_PIN, 0x20a);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, 1u << MT_IRQ_PIN);
+    mt_enter_firmware(qts);
+
+    /* the panel's centre in the frame is the middle of the sensor surface, as on the bare panel */
+    skin_pointer(qts, SKIN_SCREEN_X + 320, SKIN_SCREEN_Y + 480, 1);
+    g_assert_true(skin_touch_irq(qts));
+    skin_take_finger(qts, 1, &stage, &x, &y);
+    g_assert_cmpint(stage, ==, 3);
+    g_assert_cmpint(x, >, 2000);
+    g_assert_cmpint(x, <, 3500);
+    g_assert_cmpint(y, >, 3000);
+    g_assert_cmpint(y, <, 5000);
+
+    /* dragged above the frame's top the finger stays on the panel's top edge, y runs upward */
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, 1u << MT_IRQ_PIN);
+    skin_move(qts, 0, 0);
+    skin_take_finger(qts, 2, &stage, &x, &y);
+    g_assert_cmpint(stage, ==, 4);
+    g_assert_cmpint(x, <, 0);
+    g_assert_cmpint(y, >, 7000);
+    qtest_quit(qts);
+    skin_fixture_remove(&f);
+}
+
+/* qemu must refuse to start with a layout that does not fit, and say why */
+static void skin_expect_refused(const char *json, const char *why)
+{
+    SkinFixture f;
+    g_autofree char *machine = NULL;
+    g_autofree char *err = NULL;
+    GError *gerr = NULL;
+    int status;
+
+    skin_fixture_write(&f, json);
+    machine = g_strdup_printf("fourscore-n90,skin=%s", f.layout);
+    {
+        const char *argv[] = {
+            qtest_qemu_binary(NULL), "-M", machine, "-display", "none", "-nodefaults",
+            "-S", "-accel", "qtest", "-qtest", "null", NULL,
+        };
+
+        g_assert_true(g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL,
+                                   NULL, &err, &status, &gerr));
+    }
+    g_assert_no_error(gerr);
+    g_assert_true(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+    g_assert_nonnull(strstr(err, why));
+    skin_fixture_remove(&f);
+}
+
+static void test_skin_bad_layouts_refused(void)
+{
+    skin_expect_refused("{\"size\": [700, 1000], \"screen\": [80, 70]}", "does not fit");
+    skin_expect_refused("{\"size\": [800, 1100], \"screen\": [80, 70], "
+                        "\"buttons\": {\"home\": [790, 1090, 20, 20]}}", "outside the frame");
+    skin_expect_refused("{\"size\": [800, 1100], \"screen\": [80, 70], "
+                        "\"buttons\": {\"menu\": [0, 0, 10, 10]}}", "unknown button");
+    skin_expect_refused("{\"size\": [800, 1100], \"screen\": [80, 70], \"colour\": 1}", "unknown key");
+    skin_expect_refused("{\"size\": [800, 1100], \"screen\": [80, 70], \"frame\": \"none.png\"}",
+                        "cannot read frame");
+    skin_expect_refused("{\"size\": [800, 1100], \"screen\": ", "skin: layout");
+}
+
 static void test_mt_reset_returns_to_rom(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -4011,14 +4199,14 @@ int main(int argc, char **argv)
                    test_gpio_button_level_pin_holds);
     qtest_add_func("/fourscore-n90/gpio-ic/boot-hold-release-is-clean",
                    test_gpio_boot_hold_release_is_clean);
-    qtest_add_func("/fourscore-n90/button-keys/follow-host-keys",
-                   test_button_keys_follow_host_keys);
-    qtest_add_func("/fourscore-n90/button-keys/long-hold-releases-at-once",
-                   test_button_keys_long_hold_releases_at_once);
-    qtest_add_func("/fourscore-n90/button-keys/repress-extends-tap",
-                   test_button_keys_repress_extends_tap);
-    qtest_add_func("/fourscore-n90/button-keys/ringer-toggles",
-                   test_button_keys_ringer_toggles);
+    qtest_add_func("/fourscore-n90/skin/click-presses-button", test_skin_click_presses_button);
+    qtest_add_func("/fourscore-n90/skin/long-hold-releases-at-once",
+                   test_skin_long_hold_releases_at_once);
+    qtest_add_func("/fourscore-n90/skin/repress-extends-tap", test_skin_repress_extends_tap);
+    qtest_add_func("/fourscore-n90/skin/ringer-toggles", test_skin_ringer_toggles);
+    qtest_add_func("/fourscore-n90/skin/bezel-click-does-nothing", test_skin_bezel_click_does_nothing);
+    qtest_add_func("/fourscore-n90/skin/screen-touch-maps-panel", test_skin_screen_touch_maps_panel);
+    qtest_add_func("/fourscore-n90/skin/bad-layouts-refused", test_skin_bad_layouts_refused);
     qtest_add_func("/fourscore-n90/uart/idle-state", test_uart_idle_state);
     qtest_add_func("/fourscore-n90/uart/unmasked-idle-port-is-quiet",
                    test_uart_unmasked_idle_port_is_quiet);

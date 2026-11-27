@@ -56,6 +56,14 @@ struct S5L8930DisplayPipeState {
     uint32_t fifo_words[S5L8930_DISPLAYPIPE_FIFO_WORDS];
     uint32_t fifo_count;
     uint8_t *scratch;
+    /*
+     * device frame around the panel (owned by the skin device, null for none), its size, where the
+     * panel sits in it, and whether the console surface still lacks it
+     */
+    const uint32_t *frame;
+    int frame_width, frame_height;
+    int screen_x, screen_y;
+    bool frame_stale;
     /* framebuffer iboot would have left on screen, reapplied on every reset; stride 0 means none */
     uint32_t boot_fb_addr, boot_fb_width, boot_fb_height, boot_fb_stride;
 };
@@ -66,5 +74,12 @@ struct S5L8930DisplayPipeState {
  */
 void s5l8930_displaypipe_set_boot_fb(S5L8930DisplayPipeState *s, uint32_t addr,
                                      uint32_t width, uint32_t height, uint32_t stride);
+
+/*
+ * shows the panel inside a device frame: the console becomes width x height, filled from pixels
+ * (xrgb8888, kept by the caller for the pipe's lifetime), with the panel at screen_x, screen_y
+ */
+void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *pixels, int width,
+                                   int height, int screen_x, int screen_y);
 
 #endif

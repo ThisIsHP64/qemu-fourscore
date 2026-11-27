@@ -1,4 +1,4 @@
-arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: files(
+arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
   'fourscore-n90.c',
   's5l8930.c',
   'iotrace.c',
@@ -23,7 +23,8 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: files(
   'usbip.c',
   'otg.c',
   'gpio.c',
-  'button-keys.c',
+  'skin.c',
+  'skin-layout.c',
   'multitouch-n1.c',
   'uart.c',
   'iop.c',
@@ -45,7 +46,7 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: files(
   'sgx/usse-alu.c',
   'sgx/usse-int.c',
   'sgx/usse-flow.c',
-))
+), png])
 
 # gpu pixel stage of the sgx535 renderer: built when vulkan and shaderc are both found, else the renderer
 # stays on the cpu. tests/unit uses sgx_vulkan too

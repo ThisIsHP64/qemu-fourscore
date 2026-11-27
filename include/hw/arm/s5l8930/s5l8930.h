@@ -133,6 +133,7 @@ struct S5L8930State {
 
     /* provided by the board so ram size stays a machine property */
     MemoryRegion *dram;
+    char *skin_layout;
 };
 
 /* loads the securerom image into the rom region; returns false and sets errp on failure */

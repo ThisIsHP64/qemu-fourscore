@@ -1,0 +1,103 @@
+/*
+ * fourscore device frame ("skin") around the emulated panel
+ *
+ * a skin is a picture of the phone with the panel cut out of it, plus the
+ * places of its buttons. the console shows the whole picture; the pointer
+ * touches the panel inside it or presses the drawn buttons.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_ARM_S5L8930_SKIN_H
+#define HW_ARM_S5L8930_SKIN_H
+
+#include "hw/core/qdev.h"
+#include "qom/object.h"
+#include "qemu/timer.h"
+#include "ui/input.h"
+
+#define TYPE_FOURSCORE_SKIN "fourscore-skin"
+OBJECT_DECLARE_SIMPLE_TYPE(FourscoreSkinState, FOURSCORE_SKIN)
+
+/* the five buttons in the order of the gpio block's "button" inputs */
+enum {
+    SKIN_BUTTON_HOME,
+    SKIN_BUTTON_POWER,
+    SKIN_BUTTON_VOLUME_UP,
+    SKIN_BUTTON_VOLUME_DOWN,
+    SKIN_BUTTON_RINGER,
+    SKIN_BUTTON_COUNT,
+};
+
+/* the largest frame accepted, so a bad file cannot ask for an absurd allocation */
+#define SKIN_MAX_SIDE 4096
+
+typedef struct SkinRect {
+    int x, y, w, h;
+} SkinRect;
+
+/* a parsed and checked skin: frame pixels are xrgb8888, alpha already flattened onto the background */
+typedef struct SkinLayout {
+    int width, height;
+    uint32_t *pixels;
+    SkinRect screen;
+    SkinRect button[SKIN_BUTTON_COUNT];
+    bool has_button[SKIN_BUTTON_COUNT];
+} SkinLayout;
+
+/*
+ * reads a skin description (json, see docs/kernel-boot.md "Device frame") and its frame image. the
+ * screen must be panel_w x panel_h and every rect must lie inside the frame. returns false and sets
+ * errp on any problem, leaving layout empty
+ */
+bool skin_layout_load(SkinLayout *layout, const char *path, int panel_w, int panel_h, Error **errp);
+
+/* a frame that is only the panel, with no buttons: the console without a skin */
+void skin_layout_bare(SkinLayout *layout, int panel_w, int panel_h);
+
+void skin_layout_free(SkinLayout *layout);
+
+/* the button whose rect holds the point, or -1 */
+int skin_layout_button_at(const SkinLayout *layout, int x, int y);
+
+/* one momentary button: when it went down and the timer that ends a short tap */
+typedef struct SkinHold {
+    FourscoreSkinState *owner;
+    int n;
+    int64_t down_ns;
+    bool down;
+    QEMUTimer *release;
+} SkinHold;
+
+typedef enum SkinGesture {
+    SKIN_GESTURE_NONE,
+    SKIN_GESTURE_TOUCH,
+    SKIN_GESTURE_BUTTON,
+    SKIN_GESTURE_IGNORED,
+} SkinGesture;
+
+struct FourscoreSkinState {
+    DeviceState parent_obj;
+
+    char *layout_path;
+    uint32_t min_hold_ms;
+    DeviceState *touch;
+
+    SkinLayout layout;
+    qemu_irq out[SKIN_BUTTON_COUNT];
+    QemuInputHandlerState *handler;
+    SkinHold hold[SKIN_BUTTON_RINGER];
+    bool ringer_on;
+
+    /* pointer in frame pixels, the left button as last reported, and what the current press drives */
+    int ptr_x, ptr_y;
+    bool btn_down;
+    bool press_pending;
+    SkinGesture gesture;
+    int gesture_button;
+};
+
+/* the frame the console should show and where the panel sits in it */
+const SkinLayout *fourscore_skin_layout(FourscoreSkinState *s);
+
+#endif

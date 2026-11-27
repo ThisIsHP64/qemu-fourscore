@@ -130,7 +130,8 @@ static bool dp_read_row(S5L8930DisplayPipeState *s, uint32_t addr, uint32_t stri
     return true;
 }
 
-static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds)
+/* draws window n with the panel's top left corner at ox, oy of the surface */
+static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds, int ox, int oy)
 {
     hwaddr base = WIN_BASE(n);
     uint32_t ctrl = dp_reg(s, base + WIN_CTRL);
@@ -157,7 +158,7 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds
     /* the source rows start at the window's own origin; only the panel position moves */
     w = x1 - x0;
     h = y1 - y0;
-    dst = surface_data(ds) + y0 * dst_stride + x0 * 4;
+    dst = surface_data(ds) + (oy + y0) * dst_stride + (ox + x0) * 4;
     /* a pitch too small for the row would make rows overlap; read them as packed instead */
     if (tiled && stride < DIV_ROUND_UP(w * bpp, TILE_ROW_BYTES) * TILE_BYTES) {
         stride = DIV_ROUND_UP(w * bpp, TILE_ROW_BYTES) * TILE_BYTES;
@@ -185,26 +186,74 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds
     }
 }
 
+/* the device frame never changes, so it is copied only into a new surface or after an invalidate */
+static void dp_draw_frame(S5L8930DisplayPipeState *s, DisplaySurface *ds)
+{
+    int stride = surface_stride(ds);
+
+    if (!s->frame) {
+        return;
+    }
+    for (int y = 0; y < s->frame_height; y++) {
+        memcpy(surface_data(ds) + y * stride, s->frame + (size_t)y * s->frame_width, s->frame_width * 4);
+    }
+}
+
 static bool dp_update_display(void *opaque)
 {
     S5L8930DisplayPipeState *s = opaque;
     DisplaySurface *ds = qemu_console_surface(s->con);
+    int stride;
 
-    if (surface_width(ds) != N90_PANEL_WIDTH || surface_height(ds) != N90_PANEL_HEIGHT) {
-        qemu_console_resize(s->con, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+    if (surface_width(ds) != s->frame_width || surface_height(ds) != s->frame_height) {
+        qemu_console_resize(s->con, s->frame_width, s->frame_height);
         ds = qemu_console_surface(s->con);
+        s->frame_stale = true;
     }
-    memset(surface_data(ds), 0, surface_stride(ds) * N90_PANEL_HEIGHT);
+    if (s->frame_stale) {
+        s->frame_stale = false;
+        dp_draw_frame(s, ds);
+        qemu_console_update(s->con, 0, 0, s->frame_width, s->frame_height);
+    }
+    stride = surface_stride(ds);
+    for (int y = 0; y < N90_PANEL_HEIGHT; y++) {
+        memset(surface_data(ds) + (s->screen_y + y) * stride + s->screen_x * 4, 0, N90_PANEL_WIDTH * 4);
+    }
     for (int n = 0; n < NUM_WINDOWS; n++) {
-        dp_draw_window(s, n, ds);
+        dp_draw_window(s, n, ds, s->screen_x, s->screen_y);
     }
-    qemu_console_update(s->con, 0, 0, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+    qemu_console_update(s->con, s->screen_x, s->screen_y, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
     return true;
+}
+
+static void dp_invalidate_display(void *opaque)
+{
+    S5L8930DisplayPipeState *s = opaque;
+
+    s->frame_stale = true;
 }
 
 static const GraphicHwOps dp_gfx_ops = {
     .gfx_update = dp_update_display,
+    .invalidate = dp_invalidate_display,
 };
+
+void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *pixels, int width,
+                                   int height, int screen_x, int screen_y)
+{
+    assert(width >= N90_PANEL_WIDTH && height >= N90_PANEL_HEIGHT);
+    assert(screen_x >= 0 && screen_x + N90_PANEL_WIDTH <= width);
+    assert(screen_y >= 0 && screen_y + N90_PANEL_HEIGHT <= height);
+    s->frame = pixels;
+    s->frame_width = width;
+    s->frame_height = height;
+    s->screen_x = screen_x;
+    s->screen_y = screen_y;
+    s->frame_stale = true;
+    if (s->con) {
+        qemu_console_resize(s->con, width, height);
+    }
+}
 
 /*
  * the ios driver's isr (kernel 0x80893ad0) reads the pipe status at 0x102c, ands it with the mask it
@@ -435,8 +484,13 @@ static void dp_realize(DeviceState *dev, Error **errp)
     S5L8930DisplayPipeState *s = S5L8930_DISPLAYPIPE(dev);
 
     s->scratch = g_malloc(N90_PANEL_WIDTH * 4);
+    if (!s->frame_width) {
+        /* until a device frame is set the console is just the panel */
+        s->frame_width = N90_PANEL_WIDTH;
+        s->frame_height = N90_PANEL_HEIGHT;
+    }
     s->con = qemu_graphic_console_create(dev, 0, &dp_gfx_ops, s);
-    qemu_console_resize(s->con, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+    qemu_console_resize(s->con, s->frame_width, s->frame_height);
     if (s->vblank_hz) {
         s->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dp_vblank_tick, s);
         timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND);
