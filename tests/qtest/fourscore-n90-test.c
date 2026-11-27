@@ -1596,6 +1596,45 @@ static void test_gpio_button_level_pin_holds(void)
     qtest_quit(qts);
 }
 
+static void test_gpio_quick_click_waits_for_read(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t bit = 1u << BTN_VOLUP;
+
+    qtest_writel(qts, GPIO_BASE + 4 * BTN_VOLUP, GPIO_PIN_BOTH_CFG);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, bit);
+    /* released before the driver read the pin: the first read still shows the press */
+    button_set(qts, BTN_VOLUP, 1);
+    button_set(qts, BTN_VOLUP, 0);
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
+    g_assert_false(button_pin_high(qts, BTN_VOLUP));
+    /* the release lands right after that read and interrupts as its own edge */
+    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
+    g_assert_true(button_pin_high(qts, BTN_VOLUP));
+    qtest_quit(qts);
+}
+
+static void test_gpio_unwatched_release_is_immediate(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t bit = 1u << BTN_HOME;
+
+    /* nobody listens on a masked pin, so a release is never held back */
+    qtest_writel(qts, GPIO_BASE + 4 * BTN_HOME, GPIO_PIN_BOTH_CFG);
+    button_set(qts, BTN_HOME, 1);
+    button_set(qts, BTN_HOME, 0);
+    g_assert_true(button_pin_high(qts, BTN_HOME));
+
+    /* a release waiting on a watched pin goes ahead once the driver masks it */
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, bit);
+    button_set(qts, BTN_HOME, 1);
+    button_set(qts, BTN_HOME, 0);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_MASK_SET, bit);
+    g_assert_true(button_pin_high(qts, BTN_HOME));
+    qtest_quit(qts);
+}
+
 static void test_gpio_boot_hold_release_is_clean(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -3387,11 +3426,7 @@ static void test_skin_click_presses_button(void)
     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
     qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
     skin_pointer(qts, 15, 330, 0);
-    /* a click is stretched so the guest's deferred handler still sees it pressed */
-    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
-    qtest_clock_step(qts, 400 * SCALE_MS);
-    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
-    qtest_clock_step(qts, 101 * SCALE_MS);
+    /* the guest already read the press, so the release follows the mouse at once */
     g_assert_true(button_pin_high(qts, BTN_VOLDOWN));
     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS), ==, bit);
 
@@ -3420,21 +3455,23 @@ static void test_skin_long_hold_releases_at_once(void)
     skin_fixture_remove(&f);
 }
 
-static void test_skin_repress_extends_tap(void)
+static void test_skin_double_click_two_presses(void)
 {
     SkinFixture f;
     QTestState *qts = skin_init(&f);
+    uint32_t bit = 1u << BTN_HOME;
 
-    skin_pointer(qts, 400, 1060, 1);
-    skin_pointer(qts, 400, 1060, 0);
-    qtest_clock_step(qts, 300 * SCALE_MS);
-    skin_pointer(qts, 400, 1060, 1);
-    qtest_clock_step(qts, 300 * SCALE_MS);
-    /* the first click's release timer must not cut the second press short */
-    g_assert_false(button_pin_high(qts, BTN_HOME));
-    skin_pointer(qts, 400, 1060, 0);
-    qtest_clock_step(qts, 1 * NANOSECONDS_PER_SECOND);
-    g_assert_true(button_pin_high(qts, BTN_HOME));
+    qtest_writel(qts, GPIO_BASE + 4 * BTN_HOME, GPIO_PIN_BOTH_CFG);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, bit);
+    /* two quick clicks, each read by the guest in between, are two whole presses */
+    for (int i = 0; i < 2; i++) {
+        skin_pointer(qts, 400, 1060, 1);
+        skin_pointer(qts, 400, 1060, 0);
+        g_assert_false(button_pin_high(qts, BTN_HOME));
+        g_assert_true(button_pin_high(qts, BTN_HOME));
+        qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, bit);
+    }
+    /* no virtual time passed: nothing is stretched by a clock */
     qtest_quit(qts);
     skin_fixture_remove(&f);
 }
@@ -3613,7 +3650,6 @@ static void test_skin_rotated_click_presses_button(void)
     g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
     g_assert_true(button_pin_high(qts, BTN_VOLUP));
     skin_pointer_rot90(qts, 15, 330, 0);
-    qtest_clock_step(qts, 600 * SCALE_MS);
     g_assert_true(button_pin_high(qts, BTN_VOLDOWN));
     /* the untransformed position of that click is on the panel, not a button */
     skin_rotation(qts, 0);
@@ -4512,12 +4548,16 @@ int main(int argc, char **argv)
                    test_gpio_button_masked_is_quiet);
     qtest_add_func("/fourscore-n90/gpio-ic/button-level-pin-holds",
                    test_gpio_button_level_pin_holds);
+    qtest_add_func("/fourscore-n90/gpio/quick-click-waits-for-read",
+                   test_gpio_quick_click_waits_for_read);
+    qtest_add_func("/fourscore-n90/gpio/unwatched-release-is-immediate",
+                   test_gpio_unwatched_release_is_immediate);
     qtest_add_func("/fourscore-n90/gpio-ic/boot-hold-release-is-clean",
                    test_gpio_boot_hold_release_is_clean);
     qtest_add_func("/fourscore-n90/skin/click-presses-button", test_skin_click_presses_button);
     qtest_add_func("/fourscore-n90/skin/long-hold-releases-at-once",
                    test_skin_long_hold_releases_at_once);
-    qtest_add_func("/fourscore-n90/skin/repress-extends-tap", test_skin_repress_extends_tap);
+    qtest_add_func("/fourscore-n90/skin/double-click-two-presses", test_skin_double_click_two_presses);
     qtest_add_func("/fourscore-n90/skin/ringer-toggles", test_skin_ringer_toggles);
     qtest_add_func("/fourscore-n90/skin/bezel-click-does-nothing", test_skin_bezel_click_does_nothing);
     qtest_add_func("/fourscore-n90/skin/screen-touch-maps-panel", test_skin_screen_touch_maps_panel);

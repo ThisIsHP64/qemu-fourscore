@@ -15,6 +15,13 @@
  * block raises its sysbus irq while any group has status. pins whose config word
  * has bits 3:2 equal to 1 are level sensitive and re-assert until the source drops.
  *
+ * a button press lasts exactly as long as the host holds it, with one exception
+ * that needs no time constant: the driver tells a press from a release by
+ * reading the pin after the edge interrupt, so a release that comes before the
+ * driver has read the pressed level would make the press invisible. while the
+ * guest listens on a both edge button pin, such a release waits for that read
+ * and takes effect right after it, which is the shortest press the guest can see.
+ *
  * a powered off phone only boots when the power (hold) button is pressed, so
  * the model holds it for boot-hold-ms after every reset, as a user would.
  *
@@ -78,6 +85,9 @@ struct S5L8930GPIOState {
     /* buttons held at power on, bit n for button n; the default is the power button */
     uint32_t boot_buttons;
     QEMUTimer *release_timer;
+    /* buttons pressed but not yet read by the guest, and those whose release waits for that read */
+    uint32_t btn_unseen;
+    uint32_t btn_release_pending;
 };
 
 /* guest pc and lr for the access log, zero outside a cpu thread */
@@ -171,6 +181,21 @@ static void gpio_ic_write(S5L8930GPIOState *s, hwaddr offset, uint32_t value)
     gpio_ic_update(s);
 }
 
+static void gpio_set_button(void *opaque, int n, int pressed);
+static bool gpio_button_watched(S5L8930GPIOState *s, int n);
+
+/* a waiting release whose pin the guest stopped watching (masked, reconfigured) goes ahead now */
+static void gpio_release_unwatched(S5L8930GPIOState *s)
+{
+    for (int n = 0; n < GPIO_NUM_BUTTONS; n++) {
+        if ((s->btn_release_pending & (1u << n)) && !gpio_button_watched(s, n)) {
+            s->btn_release_pending &= ~(1u << n);
+            s->btn_unseen &= ~(1u << n);
+            gpio_set_button(s, n, 0);
+        }
+    }
+}
+
 static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned size)
 {
     S5L8930GPIOState *s = opaque;
@@ -183,7 +208,16 @@ static uint64_t gpio_read(void *opaque, hwaddr offset, unsigned size)
     if ((v & PIN_MODE_MASK) == PIN_MODE_OUTPUT) {
         return v;
     }
-    return (v & ~PIN_LEVEL) | s->level[idx];
+    v = (v & ~PIN_LEVEL) | s->level[idx];
+    if (idx < GPIO_NUM_BUTTONS && (s->btn_unseen & (1u << idx))) {
+        /* the guest now has the pressed level; a release that waited for it goes ahead */
+        s->btn_unseen &= ~(1u << idx);
+        if (s->btn_release_pending & (1u << idx)) {
+            s->btn_release_pending &= ~(1u << idx);
+            gpio_set_button(s, idx, 0);
+        }
+    }
+    return v;
 }
 
 static void gpio_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
@@ -192,6 +226,7 @@ static void gpio_write(void *opaque, hwaddr offset, uint64_t value, unsigned siz
 
     if (offset >= GPIO_IC_BASE) {
         gpio_ic_write(s, offset, value);
+        gpio_release_unwatched(s);
         return;
     }
     s->regs[offset / 4] = value;
@@ -202,6 +237,7 @@ static void gpio_write(void *opaque, hwaddr offset, uint64_t value, unsigned siz
     if (offset / 4 < GPIO_IC_PINS) {
         gpio_ic_update(s);
     }
+    gpio_release_unwatched(s);
 }
 
 static const MemoryRegionOps gpio_ops = {
@@ -230,16 +266,35 @@ static void gpio_button_ic(S5L8930GPIOState *s, int n, bool pressed)
     gpio_ic_update(s);
 }
 
+/* true while the guest takes both edge interrupts from button n and so will read its pin */
+static bool gpio_button_watched(S5L8930GPIOState *s, int n)
+{
+    return (s->regs[n] & PIN_TYPE_MASK) == PIN_TYPE_BOTH && !(s->ic_mask[0] & (1u << n));
+}
+
 /* button n pressed (level 1) or released (level 0); the pin itself is active low */
 static void gpio_set_button(void *opaque, int n, int pressed)
 {
     S5L8930GPIOState *s = opaque;
     uint8_t level = pressed ? 0 : 1;
+    uint32_t bit = 1u << n;
 
+    if (pressed) {
+        /* pressed again before the guest saw the last press: keep the one press going */
+        s->btn_release_pending &= ~bit;
+    } else if ((s->btn_unseen & bit) && gpio_button_watched(s, n)) {
+        s->btn_release_pending |= bit;
+        return;
+    }
     if (s->level[n] == level) {
         return;
     }
     s->level[n] = level;
+    if (pressed) {
+        s->btn_unseen |= bit;
+    } else {
+        s->btn_unseen &= ~bit;
+    }
     gpio_button_ic(s, n, pressed);
 }
 
@@ -278,6 +333,8 @@ static void gpio_reset_hold(Object *obj, ResetType type)
     memset(s->ic_latched, 0, sizeof(s->ic_latched));
     memset(s->ic_line, 0, sizeof(s->ic_line));
     memset(s->ic_mask, 0xff, sizeof(s->ic_mask));
+    s->btn_unseen = 0;
+    s->btn_release_pending = 0;
     for (int n = 0; n < GPIO_NUM_BUTTONS; n++) {
         s->level[n] = 1;
     }
@@ -318,7 +375,7 @@ static const Property gpio_properties[] = {
 
 static const VMStateDescription gpio_vmstate = {
     .name = TYPE_S5L8930_GPIO,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, S5L8930GPIOState, GPIO_WORDS),
@@ -326,6 +383,8 @@ static const VMStateDescription gpio_vmstate = {
         VMSTATE_UINT32_ARRAY(ic_mask, S5L8930GPIOState, GPIO_IC_GROUPS),
         VMSTATE_UINT32_ARRAY(ic_latched, S5L8930GPIOState, GPIO_IC_GROUPS),
         VMSTATE_UINT32_ARRAY(ic_line, S5L8930GPIOState, GPIO_IC_GROUPS),
+        VMSTATE_UINT32_V(btn_unseen, S5L8930GPIOState, 3),
+        VMSTATE_UINT32_V(btn_release_pending, S5L8930GPIOState, 3),
         VMSTATE_END_OF_LIST()
     },
 };

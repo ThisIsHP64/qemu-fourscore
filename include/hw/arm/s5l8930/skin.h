@@ -13,7 +13,6 @@
 
 #include "hw/core/qdev.h"
 #include "qom/object.h"
-#include "qemu/timer.h"
 #include "ui/input.h"
 
 typedef struct S5L8930DisplayPipeState S5L8930DisplayPipeState;
@@ -63,15 +62,6 @@ void skin_layout_free(SkinLayout *layout);
 /* the button whose rect holds the point, or -1 */
 int skin_layout_button_at(const SkinLayout *layout, int x, int y);
 
-/* one momentary button: when it went down and the timer that ends a short tap */
-typedef struct SkinHold {
-    FourscoreSkinState *owner;
-    int n;
-    int64_t down_ns;
-    bool down;
-    QEMUTimer *release;
-} SkinHold;
-
 typedef enum SkinGesture {
     SKIN_GESTURE_NONE,
     SKIN_GESTURE_TOUCH,
@@ -83,7 +73,6 @@ struct FourscoreSkinState {
     DeviceState parent_obj;
 
     char *layout_path;
-    uint32_t min_hold_ms;
     DeviceState *touch;
     /* the window turns with the device, the accelerometer reports where gravity now points */
     S5L8930DisplayPipeState *display;
@@ -92,7 +81,6 @@ struct FourscoreSkinState {
     SkinLayout layout;
     qemu_irq out[SKIN_BUTTON_COUNT];
     QemuInputHandlerState *handler;
-    SkinHold hold[SKIN_BUTTON_RINGER];
     bool ringer_on;
 
     /* clockwise turn of the device: 0, 90, 180 or 270 */

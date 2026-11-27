@@ -20,10 +20,9 @@
  * keys are free because the machine has no keyboard for the guest.
  *
  * the five button outputs go to the gpio block's "button" inputs in the order
- * home, hold (power), volume up, volume down, ringer switch. the guest samples a
- * button from a deferred handler, long after the interrupt, so a click that is
- * released before the handler runs would read as no press at all. a momentary
- * output therefore stays pressed for at least min-hold-ms of virtual time.
+ * home, hold (power), volume up, volume down, ringer switch. a momentary button
+ * follows the mouse button exactly; the gpio block itself makes sure a click
+ * shorter than the guest's reaction still reads as a press.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -46,39 +45,9 @@ const SkinLayout *fourscore_skin_layout(FourscoreSkinState *s)
     return &s->layout;
 }
 
-static void skin_button_release(void *opaque)
-{
-    SkinHold *h = opaque;
-
-    h->down = false;
-    qemu_set_irq(h->owner->out[h->n], 0);
-}
-
-/* a momentary button went down or up; a quick click is stretched to min-hold-ms */
 static void skin_momentary(FourscoreSkinState *s, int n, bool down)
 {
-    SkinHold *h = &s->hold[n];
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int64_t end = h->down_ns + (int64_t)s->min_hold_ms * SCALE_MS;
-
-    if (down) {
-        /* a press during the stretched tail of the last one just extends it */
-        timer_del(h->release);
-        if (!h->down) {
-            h->down_ns = now;
-            h->down = true;
-            qemu_set_irq(s->out[n], 1);
-        }
-        return;
-    }
-    if (!h->down) {
-        return;
-    }
-    if (now >= end) {
-        skin_button_release(h);
-    } else {
-        timer_mod(h->release, end);
-    }
+    qemu_set_irq(s->out[n], down);
 }
 
 /* the pointer in frame pixels, from the input layer's absolute range over the whole frame */
@@ -298,11 +267,6 @@ static void skin_realize(DeviceState *dev, Error **errp)
     } else {
         skin_layout_bare(&s->layout, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
     }
-    for (int n = 0; n < SKIN_BUTTON_RINGER; n++) {
-        s->hold[n].owner = s;
-        s->hold[n].n = n;
-        s->hold[n].release = timer_new_ns(QEMU_CLOCK_VIRTUAL, skin_button_release, &s->hold[n]);
-    }
     s->handler = qemu_input_handler_register(dev, &skin_input_handler);
     /* the frame starts upright; this also hands the pose to the display and accelerometer */
     fourscore_skin_set_rotation(s, s->rotation);
@@ -313,22 +277,15 @@ static void skin_unrealize(DeviceState *dev)
     FourscoreSkinState *s = FOURSCORE_SKIN(dev);
 
     qemu_input_handler_unregister(s->handler);
-    for (int n = 0; n < SKIN_BUTTON_RINGER; n++) {
-        timer_free(s->hold[n].release);
-    }
     skin_layout_free(&s->layout);
 }
 
-/* the gpio block releases every button on reset, so the switch and the holds must agree */
+/* the gpio block releases every button on reset, so the switch must agree */
 static void skin_reset_hold(Object *obj, ResetType type)
 {
     FourscoreSkinState *s = FOURSCORE_SKIN(obj);
 
     s->ringer_on = false;
-    for (int n = 0; n < SKIN_BUTTON_RINGER; n++) {
-        s->hold[n].down = false;
-        timer_del(s->hold[n].release);
-    }
     /* the touch controller forgets its finger too; a press still held drives nothing more */
     s->press_pending = false;
     s->gesture = s->btn_down ? SKIN_GESTURE_IGNORED : SKIN_GESTURE_NONE;
@@ -374,7 +331,6 @@ static void skin_init(Object *obj)
 
 static const Property skin_properties[] = {
     DEFINE_PROP_STRING("layout", FourscoreSkinState, layout_path),
-    DEFINE_PROP_UINT32("min-hold-ms", FourscoreSkinState, min_hold_ms, 500),
     DEFINE_PROP_LINK("touch", FourscoreSkinState, touch, TYPE_DEVICE, DeviceState *),
     DEFINE_PROP_LINK("display", FourscoreSkinState, display, TYPE_S5L8930_DISPLAYPIPE,
                      S5L8930DisplayPipeState *),
