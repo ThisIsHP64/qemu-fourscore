@@ -81,7 +81,8 @@ struct FourscoreSkinState {
     SkinLayout layout;
     qemu_irq out[SKIN_BUTTON_COUNT];
     QemuInputHandlerState *handler;
-    bool ringer_on;
+    /* the ringer switch slid to silent; the gpio block drives its pin high then */
+    bool ringer_silent;
 
     /* clockwise turn of the device: 0, 90, 180 or 270 */
     uint32_t rotation;

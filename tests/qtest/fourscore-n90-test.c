@@ -1541,6 +1541,12 @@ static bool button_pin_high(QTestState *qts, int n)
     return qtest_readl(qts, GPIO_BASE + 4 * n) & 1;
 }
 
+/* a released button reads high, except the ringer switch, whose ring position reads low */
+static bool button_pin_at_rest(QTestState *qts, int n)
+{
+    return button_pin_high(qts, n) == (n != BTN_RINGER);
+}
+
 static void test_gpio_button_edges_latch(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -3481,14 +3487,15 @@ static void test_skin_ringer_toggles(void)
     SkinFixture f;
     QTestState *qts = skin_init(&f);
 
-    g_assert_true(button_pin_high(qts, BTN_RINGER));
-    skin_pointer(qts, 10, 130, 1);
-    skin_pointer(qts, 10, 130, 0);
-    /* the switch stays flipped after the mouse is let go */
+    /* the switch starts at ring, which ios reads from a low pin */
     g_assert_false(button_pin_high(qts, BTN_RINGER));
     skin_pointer(qts, 10, 130, 1);
     skin_pointer(qts, 10, 130, 0);
+    /* the switch stays at silent after the mouse is let go */
     g_assert_true(button_pin_high(qts, BTN_RINGER));
+    skin_pointer(qts, 10, 130, 1);
+    skin_pointer(qts, 10, 130, 0);
+    g_assert_false(button_pin_high(qts, BTN_RINGER));
     qtest_quit(qts);
     skin_fixture_remove(&f);
 }
@@ -3537,7 +3544,7 @@ static void test_skin_bezel_click_does_nothing(void)
     qtest_clock_step(qts, 100 * SCALE_MS);
     g_assert_false(skin_touch_irq(qts));
     for (int n = 0; n < 5; n++) {
-        g_assert_true(button_pin_high(qts, n));
+        g_assert_true(button_pin_at_rest(qts, n));
     }
     skin_pointer(qts, 15, 330, 0);
     g_assert_false(skin_touch_irq(qts));

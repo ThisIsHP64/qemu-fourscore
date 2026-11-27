@@ -6,7 +6,9 @@
  * pin level, which is the driven value for an output (bits 3:1 == 1) and the
  * board level for an input. the buttons on port 0 are active low, so they idle
  * high; every other input, including the board id straps, reads low as it does
- * on an n90 board.
+ * on an n90 board. the ringer switch is the exception among the buttons: ios
+ * reads its pin high as silent and low as ringing, so its "button" input means
+ * "switch at silent" and the pin rests low, which boots the phone ringing.
  *
  * the interrupt controller (register map taken from the ios gpioic driver) works
  * on 32 pin groups at 4 byte steps: 0x800 + 4g masks pins (write 1 to mask),
@@ -66,6 +68,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930GPIOState, S5L8930_GPIO)
 /* home, hold (power), volume up, volume down, ringer switch on port 0 */
 #define GPIO_NUM_BUTTONS 5
 #define GPIO_BUTTON_HOLD 1
+#define GPIO_BUTTON_RINGER 4
+/* buttons whose pin reads high while their input is asserted */
+#define GPIO_BUTTONS_ACTIVE_HIGH (1u << GPIO_BUTTON_RINGER)
 
 struct S5L8930GPIOState {
     SysBusDevice parent_obj;
@@ -272,11 +277,19 @@ static bool gpio_button_watched(S5L8930GPIOState *s, int n)
     return (s->regs[n] & PIN_TYPE_MASK) == PIN_TYPE_BOTH && !(s->ic_mask[0] & (1u << n));
 }
 
-/* button n pressed (level 1) or released (level 0); the pin itself is active low */
+/* pin level of button n while its input is asserted (pressed) or not */
+static uint8_t gpio_button_level(int n, bool pressed)
+{
+    bool active_high = GPIO_BUTTONS_ACTIVE_HIGH & (1u << n);
+
+    return pressed == active_high;
+}
+
+/* button n pressed (level 1) or released (level 0); most pins are active low */
 static void gpio_set_button(void *opaque, int n, int pressed)
 {
     S5L8930GPIOState *s = opaque;
-    uint8_t level = pressed ? 0 : 1;
+    uint8_t level = gpio_button_level(n, pressed);
     uint32_t bit = 1u << n;
 
     if (pressed) {
@@ -336,7 +349,7 @@ static void gpio_reset_hold(Object *obj, ResetType type)
     s->btn_unseen = 0;
     s->btn_release_pending = 0;
     for (int n = 0; n < GPIO_NUM_BUTTONS; n++) {
-        s->level[n] = 1;
+        s->level[n] = gpio_button_level(n, false);
     }
     gpio_ic_update(s);
     if (s->boot_hold_ms) {

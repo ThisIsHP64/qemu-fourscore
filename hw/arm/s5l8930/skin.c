@@ -7,7 +7,8 @@
  *   - on the panel it is a finger; while held it follows the pointer, clamped to
  *     the panel edges so a swipe that leaves the panel keeps its finger
  *   - on a drawn button it presses that button until the mouse is let go; the
- *     ringer is a sliding switch, so each press flips it instead
+ *     ringer is a sliding switch, so each press flips it between ring and
+ *     silent instead, starting at ring
  *   - anywhere else on the frame it does nothing until it is let go
  * the input layer gives each event kind to one handler only, which is why touch
  * and buttons share this one instead of listening each for themselves.
@@ -101,8 +102,8 @@ static void skin_press_begin(FourscoreSkinState *s)
     s->gesture = SKIN_GESTURE_BUTTON;
     s->gesture_button = n;
     if (n == SKIN_BUTTON_RINGER) {
-        s->ringer_on = !s->ringer_on;
-        qemu_set_irq(s->out[n], s->ringer_on);
+        s->ringer_silent = !s->ringer_silent;
+        qemu_set_irq(s->out[n], s->ringer_silent);
     } else {
         skin_momentary(s, n, true);
     }
@@ -285,7 +286,7 @@ static void skin_reset_hold(Object *obj, ResetType type)
 {
     FourscoreSkinState *s = FOURSCORE_SKIN(obj);
 
-    s->ringer_on = false;
+    s->ringer_silent = false;
     /* the touch controller forgets its finger too; a press still held drives nothing more */
     s->press_pending = false;
     s->gesture = s->btn_down ? SKIN_GESTURE_IGNORED : SKIN_GESTURE_NONE;
