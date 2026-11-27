@@ -104,30 +104,37 @@ static void sdl2_window_fit(struct sdl2_console *scon, int *w, int *h)
 }
 
 /*
- * maps a window position to surface pixels. the 2d renderer letterboxes the surface into the
- * window with its aspect kept (SDL_RenderSetLogicalSize), so a window of another shape has bars
- * that must not shift the pointer; the gl path stretches the surface over the whole window
+ * maps a mouse event position to surface pixels. the 2d renderer sets a logical size
+ * (SDL_RenderSetLogicalSize), and sdl then rewrites mouse event positions into that logical
+ * space itself, letterbox bars included, so they are surface pixels already (outside the
+ * surface over a bar). the gl path has no logical size and stretches the surface over the
+ * whole window, so its window positions scale by the window size
  */
-static void sdl2_window_to_surface(struct sdl2_console *scon, int wx, int wy, int *x, int *y)
+static void sdl2_event_to_surface(struct sdl2_console *scon, int ex, int ey, int *x, int *y)
 {
     int scr_w, scr_h;
     int surf_w = surface_width(scon->surface);
     int surf_h = surface_height(scon->surface);
 
-    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
     if (scon->real_renderer) {
-        double scale = MIN((double)scr_w / surf_w, (double)scr_h / surf_h);
-        double ox = (scr_w - surf_w * scale) / 2;
-        double oy = (scr_h - surf_h * scale) / 2;
-
-        *x = (int)((wx - ox) / scale);
-        *y = (int)((wy - oy) / scale);
+        *x = ex;
+        *y = ey;
     } else {
-        *x = (int64_t)wx * surf_w / scr_w;
-        *y = (int64_t)wy * surf_h / scr_h;
+        SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+        *x = (int64_t)ex * surf_w / MAX(scr_w, 1);
+        *y = (int64_t)ey * surf_h / MAX(scr_h, 1);
     }
     *x = MIN(MAX(*x, 0), surf_w - 1);
     *y = MIN(MAX(*y, 0), surf_h - 1);
+}
+
+/*
+ * the pointer in window pixels. sdl keeps its own pointer state in window space, unlike the
+ * event positions the 2d renderer rewrites, so this is what the window edge tests must use
+ */
+static void sdl2_pointer_in_window(int *wx, int *wy)
+{
+    SDL_GetMouseState(wx, wy);
 }
 
 void sdl2_window_create(struct sdl2_console *scon)
@@ -550,7 +557,7 @@ static void handle_mousemotion(SDL_Event *ev)
 {
     int max_x, max_y;
     struct sdl2_console *scon = get_scon_from_window(ev->motion.windowID);
-    int scr_w, scr_h, surf_w, surf_h, x, y, dx, dy;
+    int scr_w, scr_h, surf_w, surf_h, x, y, dx, dy, wx, wy;
 
     if (!scon || !qemu_console_is_graphic(scon->dcl.con)) {
         return;
@@ -560,22 +567,27 @@ static void handle_mousemotion(SDL_Event *ev)
     if (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
         max_x = scr_w - 1;
         max_y = scr_h - 1;
+        sdl2_pointer_in_window(&wx, &wy);
         if (gui_grab && !gui_fullscreen
-            && (ev->motion.x == 0 || ev->motion.y == 0 ||
-                ev->motion.x == max_x || ev->motion.y == max_y)) {
+            && (wx <= 0 || wy <= 0 || wx >= max_x || wy >= max_y)) {
             sdl_grab_end(scon);
         }
         if (!gui_grab &&
-            (ev->motion.x > 0 && ev->motion.x < max_x &&
-             ev->motion.y > 0 && ev->motion.y < max_y)) {
+            (wx > 0 && wx < max_x && wy > 0 && wy < max_y)) {
             sdl_grab_start(scon);
         }
     }
     surf_w = surface_width(scon->surface);
     surf_h = surface_height(scon->surface);
-    sdl2_window_to_surface(scon, ev->motion.x, ev->motion.y, &x, &y);
-    dx = (int64_t)ev->motion.xrel * surf_w / scr_w;
-    dy = (int64_t)ev->motion.yrel * surf_h / scr_h;
+    sdl2_event_to_surface(scon, ev->motion.x, ev->motion.y, &x, &y);
+    if (scon->real_renderer) {
+        /* sdl scales relative motion into the logical space too */
+        dx = ev->motion.xrel;
+        dy = ev->motion.yrel;
+    } else {
+        dx = (int64_t)ev->motion.xrel * surf_w / MAX(scr_w, 1);
+        dy = (int64_t)ev->motion.yrel * surf_h / MAX(scr_h, 1);
+    }
     if (gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
         sdl_send_mouse_event(scon, dx, dy, x, y, ev->motion.state);
     }
@@ -593,7 +605,7 @@ static void handle_mousebutton(SDL_Event *ev)
     }
 
     bev = &ev->button;
-    sdl2_window_to_surface(scon, bev->x, bev->y, &x, &y);
+    sdl2_event_to_surface(scon, bev->x, bev->y, &x, &y);
 
     if (!gui_grab && !qemu_input_is_absolute(scon->dcl.con)) {
         if (ev->type == SDL_MOUSEBUTTONUP && bev->button == SDL_BUTTON_LEFT) {
