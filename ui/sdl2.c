@@ -80,9 +80,60 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
     return NULL;
 }
 
+/*
+ * the window size for a surface: the surface's own size, or that scaled down with its aspect kept
+ * when it would not fit 90% of the usable desktop (a tall phone frame on a 1080p screen)
+ */
+static void sdl2_window_fit(struct sdl2_console *scon, int *w, int *h)
+{
+    int display = scon->real_window ? SDL_GetWindowDisplayIndex(scon->real_window) : 0;
+    SDL_Rect usable;
+    double scale;
+
+    *w = surface_width(scon->surface);
+    *h = surface_height(scon->surface);
+    if (display < 0 || SDL_GetDisplayUsableBounds(display, &usable) != 0 ||
+        usable.w <= 0 || usable.h <= 0) {
+        return;
+    }
+    scale = MIN(usable.w * 0.9 / *w, usable.h * 0.9 / *h);
+    if (scale < 1.0) {
+        *w = MAX(1, (int)(*w * scale));
+        *h = MAX(1, (int)(*h * scale));
+    }
+}
+
+/*
+ * maps a window position to surface pixels. the 2d renderer letterboxes the surface into the
+ * window with its aspect kept (SDL_RenderSetLogicalSize), so a window of another shape has bars
+ * that must not shift the pointer; the gl path stretches the surface over the whole window
+ */
+static void sdl2_window_to_surface(struct sdl2_console *scon, int wx, int wy, int *x, int *y)
+{
+    int scr_w, scr_h;
+    int surf_w = surface_width(scon->surface);
+    int surf_h = surface_height(scon->surface);
+
+    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+    if (scon->real_renderer) {
+        double scale = MIN((double)scr_w / surf_w, (double)scr_h / surf_h);
+        double ox = (scr_w - surf_w * scale) / 2;
+        double oy = (scr_h - surf_h * scale) / 2;
+
+        *x = (int)((wx - ox) / scale);
+        *y = (int)((wy - oy) / scale);
+    } else {
+        *x = (int64_t)wx * surf_w / scr_w;
+        *y = (int64_t)wy * surf_h / scr_h;
+    }
+    *x = MIN(MAX(*x, 0), surf_w - 1);
+    *y = MIN(MAX(*y, 0), surf_h - 1);
+}
+
 void sdl2_window_create(struct sdl2_console *scon)
 {
     int flags = 0;
+    int win_w, win_h;
 
     if (!scon->surface) {
         return;
@@ -103,11 +154,10 @@ void sdl2_window_create(struct sdl2_console *scon)
     }
 #endif
 
+    sdl2_window_fit(scon, &win_w, &win_h);
     scon->real_window = SDL_CreateWindow("", SDL_WINDOWPOS_UNDEFINED,
                                          SDL_WINDOWPOS_UNDEFINED,
-                                         surface_width(scon->surface),
-                                         surface_height(scon->surface),
-                                         flags);
+                                         win_w, win_h, flags);
     if (scon->opengl) {
         const char *driver = "opengl";
 
@@ -154,13 +204,14 @@ void sdl2_window_destroy(struct sdl2_console *scon)
 
 void sdl2_window_resize(struct sdl2_console *scon)
 {
+    int win_w, win_h;
+
     if (!scon->real_window) {
         return;
     }
 
-    SDL_SetWindowSize(scon->real_window,
-                      surface_width(scon->surface),
-                      surface_height(scon->surface));
+    sdl2_window_fit(scon, &win_w, &win_h);
+    SDL_SetWindowSize(scon->real_window, win_w, win_h);
 }
 
 static void sdl2_redraw(struct sdl2_console *scon)
@@ -522,8 +573,7 @@ static void handle_mousemotion(SDL_Event *ev)
     }
     surf_w = surface_width(scon->surface);
     surf_h = surface_height(scon->surface);
-    x = (int64_t)ev->motion.x * surf_w / scr_w;
-    y = (int64_t)ev->motion.y * surf_h / scr_h;
+    sdl2_window_to_surface(scon, ev->motion.x, ev->motion.y, &x, &y);
     dx = (int64_t)ev->motion.xrel * surf_w / scr_w;
     dy = (int64_t)ev->motion.yrel * surf_h / scr_h;
     if (gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
@@ -536,16 +586,14 @@ static void handle_mousebutton(SDL_Event *ev)
     int buttonstate = SDL_GetMouseState(NULL, NULL);
     SDL_MouseButtonEvent *bev;
     struct sdl2_console *scon = get_scon_from_window(ev->button.windowID);
-    int scr_w, scr_h, x, y;
+    int x, y;
 
     if (!scon || !qemu_console_is_graphic(scon->dcl.con)) {
         return;
     }
 
     bev = &ev->button;
-    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
-    x = (int64_t)bev->x * surface_width(scon->surface) / scr_w;
-    y = (int64_t)bev->y * surface_height(scon->surface) / scr_h;
+    sdl2_window_to_surface(scon, bev->x, bev->y, &x, &y);
 
     if (!gui_grab && !qemu_input_is_absolute(scon->dcl.con)) {
         if (ev->type == SDL_MOUSEBUTTONUP && bev->button == SDL_BUTTON_LEFT) {
@@ -921,6 +969,8 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
     SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
 #endif
     SDL_SetHint(SDL_HINT_GRAB_KEYBOARD, "1");
+    /* a surface scaled to the window stays smooth instead of dropping rows and columns */
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
 #ifdef SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED
     SDL_SetHint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, "0");
 #endif
