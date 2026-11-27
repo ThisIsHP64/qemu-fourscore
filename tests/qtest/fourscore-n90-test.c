@@ -1861,6 +1861,50 @@ static void test_pmu_rtc_follows_host_clock(void)
     qtest_quit(qts);
 }
 
+#define PMU_SHUTDOWN_CTRL   0x7b
+#define PMU_RESTART_FLAGS   0x81
+
+static void pmu_write8(QTestState *qts, uint8_t reg, uint8_t v)
+{
+    i2c_write_data(qts, 0, PMU_ADDR, reg, &v, 1);
+    qtest_writeb(qts, I2C_BASE(0) + I2C_STATUS, 0xff);
+}
+
+/* the event the pmu's power down write raises, and the reason it carries */
+static void pmu_expect_event(QTestState *qts, const char *event, const char *reason)
+{
+    QDict *ev = qtest_qmp_eventwait_ref(qts, event);
+    QDict *data = qdict_get_qdict(ev, "data");
+
+    g_assert_cmpstr(qdict_get_str(data, "reason"), ==, reason);
+    qobject_unref(ev);
+}
+
+/* the kernel's power off: scratch 0x81 = 0, then 0x7b = 0x0b ends the machine */
+static void test_pmu_power_off(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS " -no-shutdown");
+
+    pmu_write8(qts, PMU_RESTART_FLAGS, 0);
+    /* a write without the enter bit leaves the board running */
+    pmu_write8(qts, PMU_SHUTDOWN_CTRL, 0x08);
+    g_assert_false(qtest_qmp_event_ref(qts, "SHUTDOWN"));
+    pmu_write8(qts, PMU_SHUTDOWN_CTRL, 0x0b);
+    pmu_expect_event(qts, "SHUTDOWN", "guest-shutdown");
+    qtest_quit(qts);
+}
+
+/* a restart sets 0xe0 in scratch 0x81 first and resets the machine instead */
+static void test_pmu_restart(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    pmu_write8(qts, PMU_RESTART_FLAGS, 0xe0);
+    pmu_write8(qts, PMU_SHUTDOWN_CTRL, 0x0b);
+    pmu_expect_event(qts, "RESET", "guest-reset");
+    qtest_quit(qts);
+}
+
 static void test_pmu_rtc_fixed_base_ticks(void)
 {
     static const uint8_t junk[4] = { 0xde, 0xad, 0xbe, 0xef };
@@ -3950,6 +3994,8 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/i2c/pmu-burst", test_i2c_pmu_burst);
     qtest_add_func("/fourscore-n90/pmu/rtc-follows-host-clock",
                    test_pmu_rtc_follows_host_clock);
+    qtest_add_func("/fourscore-n90/pmu/power-off", test_pmu_power_off);
+    qtest_add_func("/fourscore-n90/pmu/restart", test_pmu_restart);
     qtest_add_func("/fourscore-n90/pmu/rtc-fixed-base-ticks",
                    test_pmu_rtc_fixed_base_ticks);
     qtest_add_func("/fourscore-n90/gpio-ic/masks-by-default",

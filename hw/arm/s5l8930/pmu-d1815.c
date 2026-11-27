@@ -18,6 +18,7 @@
 #include "qemu/bswap.h"
 #include "system/system.h"
 #include "system/rtc.h"
+#include "system/runstate.h"
 #include "migration/vmstate.h"
 #include "hw/i2c/i2c.h"
 #include "hw/core/qdev-properties.h"
@@ -64,6 +65,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(D1815PMUState, D1815_PMU)
  */
 #define D1815_RTC_COUNT      0x4c
 #define D1815_RTC_COUNT_LEN  4
+
+/*
+ * power off and restart, from the AppleDialogPMU restart routine (0x80734f98): it
+ * writes 0xe0 to scratch 0x81 for a restart or 0 for a power off, then 0x7b with
+ * bits 0 and 3 set (bit 2 too when a restart has an extra target), and spins until
+ * power drops. the write to 0x7b is where the board loses power, so it ends the
+ * machine; by then the kernel has synced the filesystems and the flash context.
+ */
+#define D1815_SHUTDOWN_CTRL     0x7b
+#define D1815_SHUTDOWN_ENTER    (1u << 0)
+#define D1815_RESTART_FLAGS     0x81
+#define D1815_RESTART_REQUEST   0xe0
 
 /* a healthy, nearly full battery: 4100 mv */
 #define D1815_DEFAULT_VBAT_MV 4100
@@ -176,6 +189,13 @@ static int d1815_send(I2CSlave *i2c, uint8_t data)
         /* the result is split: low nibble in the first register, high byte in the second */
         s->regs[D1815_ADC_RESULT] = val & 0xf;
         s->regs[D1815_ADC_RESULT + 1] = val >> 4;
+    }
+    if (s->ptr == D1815_SHUTDOWN_CTRL && (data & D1815_SHUTDOWN_ENTER)) {
+        if ((s->regs[D1815_RESTART_FLAGS] & D1815_RESTART_REQUEST) == D1815_RESTART_REQUEST) {
+            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        } else {
+            qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+        }
     }
     d1815_update_irq(s);
     s->ptr++;
