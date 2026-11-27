@@ -1219,6 +1219,13 @@ static void test_sdio_bcm_scan_finds_ap(void)
     /* the first ie is the ssid again */
     g_assert_cmpuint(bss[128], ==, 0);
     g_assert_cmpuint(bss[129], ==, 9);
+    /* then rates (8) and ds channel (1), then the 802.11d country: us, channels 1 to 11 */
+    {
+        static const uint8_t country[] = { 7, 6, 'U', 'S', ' ', 1, 11, 30 };
+        const uint8_t *ie = bss + 128 + (2 + 9) + (2 + 8) + (2 + 1);
+
+        g_assert_cmpmem(ie, sizeof(country), country, sizeof(country));
+    }
     qtest_quit(qts);
     close(sv[0]);
 }

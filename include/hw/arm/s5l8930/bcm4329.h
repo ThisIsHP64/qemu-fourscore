@@ -45,6 +45,8 @@ struct BCM4329State {
     bool debug;
     /* the one open access point the firmware sees while a netdev backs it */
     char *ap_ssid;
+    /* iso 3166 code in the access point's 802.11d country element */
+    char *ap_country;
     uint8_t ap_channel;
 
     /* ethernet frames to and from the host side network backend */

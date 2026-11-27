@@ -88,7 +88,7 @@
 /* wl_bss_info version 109: 128 fixed bytes, the driver wants ie_offset > 123 */
 #define WL_BSS_INFO_VER   109
 #define WL_BSS_INFO_FIXED 128
-#define WL_BSS_MAX        (WL_BSS_INFO_FIXED + 64)
+#define WL_BSS_MAX        (WL_BSS_INFO_FIXED + 96)
 /* wl_scan_results: buflen, version, count, then bss infos */
 #define WL_SCAN_RESULTS_HDR 12
 #define WL_SCAN_RESULTS_SUCCESS 0
@@ -105,6 +105,9 @@
 #define AP_CAPABILITY    0x0421
 /* 54 mbit/s in 500 kbit/s units */
 #define AP_RATE          108
+/* channels 1 to 11 are legal in every 2.4 ghz regulatory domain, at the fcc's 30 dbm cap */
+#define AP_COUNTRY_CHANNELS  11
+#define AP_COUNTRY_MAX_DBM   30
 
 /* a scan and a join each take a little virtual time, as on air */
 #define SCAN_TIME_MS     150
@@ -222,6 +225,17 @@ static size_t fw_build_bss_info(BCM4329State *s, uint8_t *out)
     ie_len += fw_put_ie(ie + ie_len, 0, (const uint8_t *)s->ap_ssid, ssid_len);
     ie_len += fw_put_ie(ie + ie_len, 1, ap_rates, 8);
     ie_len += fw_put_ie(ie + ie_len, 3, &ch, 1);
+    /*
+     * 802.11d country: setup assistant suggests the country the nearby access
+     * points advertise when there is no sim to ask, as a real phone does at home
+     */
+    {
+        uint8_t country[6] = {
+            s->ap_country[0], s->ap_country[1], ' ', 1,
+            MAX(AP_COUNTRY_CHANNELS, ch), AP_COUNTRY_MAX_DBM,
+        };
+        ie_len += fw_put_ie(ie + ie_len, 7, country, sizeof(country));
+    }
     ie_len += fw_put_ie(ie + ie_len, 42, &erp, 1);
     ie_len += fw_put_ie(ie + ie_len, 50, ap_rates + 8, sizeof(ap_rates) - 8);
 
@@ -687,6 +701,14 @@ void bcm4329_fw_realize(BCM4329State *s, Error **errp)
     }
     if (!s->ap_ssid[0] || strlen(s->ap_ssid) > BCM4329_SSID_MAX) {
         error_setg(errp, "bcm4329: ap-ssid must be 1 to %d bytes", BCM4329_SSID_MAX);
+        return;
+    }
+    if (!s->ap_country) {
+        s->ap_country = g_strdup(BCM4329_DEFAULT_COUNTRY);
+    }
+    if (strlen(s->ap_country) != 2 || !g_ascii_isupper(s->ap_country[0]) ||
+        !g_ascii_isupper(s->ap_country[1])) {
+        error_setg(errp, "bcm4329: ap-country must be a two letter upper case iso 3166 code");
         return;
     }
     if (s->ap_channel < 1 || s->ap_channel > NUM_2G_CHANNELS) {

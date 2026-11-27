@@ -21,6 +21,8 @@
 #define BCM4329_FW_VERSION "wl0: Fourscore BCM4329 model version 4.218.248.0\n"
 /* the access point's name unless the ap-ssid property gives another */
 #define BCM4329_DEFAULT_SSID "Fourscore"
+/* the access point advertises this country, which setup assistant offers first */
+#define BCM4329_DEFAULT_COUNTRY "US"
 
 #define BCM_DPRINTF(s, fmt, ...) do {                 \
         if ((s)->debug) {                             \

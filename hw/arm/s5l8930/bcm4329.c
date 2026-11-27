@@ -853,6 +853,7 @@ static const Property bcm_properties[] = {
     DEFINE_PROP_MACADDR("mac", BCM4329State, mac),
     DEFINE_PROP_NETDEV("netdev", BCM4329State, conf.peers),
     DEFINE_PROP_STRING("ap-ssid", BCM4329State, ap_ssid),
+    DEFINE_PROP_STRING("ap-country", BCM4329State, ap_country),
     DEFINE_PROP_UINT8("ap-channel", BCM4329State, ap_channel, 6),
     /* logs backplane register accesses, ioctls and the boot */
     DEFINE_PROP_BOOL("debug", BCM4329State, debug, false),
