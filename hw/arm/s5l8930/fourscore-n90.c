@@ -227,6 +227,9 @@ static void fourscore_n90_init(MachineState *machine)
     if (m->skin) {
         object_property_set_str(OBJECT(m->soc), "skin-layout", m->skin, &error_abort);
     }
+    if (machine->audiodev) {
+        object_property_set_str(OBJECT(m->soc), "audiodev", machine->audiodev, &error_abort);
+    }
     /* a later stage expects the clock tree llb would have programmed */
     object_property_set_bool(OBJECT(m->soc), "preset-clocks",
                              m->stage != NULL || m->boot_bundle != NULL, &error_abort);
@@ -339,6 +342,7 @@ static void fourscore_n90_class_init(ObjectClass *oc, const void *data)
     mc->min_cpus = 2;
     mc->max_cpus = 2;
     mc->default_cpus = 2;
+    machine_add_audiodev_property(mc);
 
     object_class_property_add_str(oc, "stage", n90_get_stage, n90_set_stage);
     object_class_property_set_description(oc, "stage",

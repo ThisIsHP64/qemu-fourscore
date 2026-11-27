@@ -12,6 +12,13 @@
  * the input layer gives each event kind to one handler only, which is why touch
  * and buttons share this one instead of listening each for themselves.
  *
+ * the device can be turned in 90 degree steps with the r (clockwise) and l
+ * (counter clockwise) keys or the "rotation" property. the whole window turns,
+ * so the pointer is mapped back onto the upright frame before any of the above,
+ * and the accelerometer is told where gravity now points; ios then rotates its
+ * interface on its own, exactly as for a real phone turned in the hand. the
+ * keys are free because the machine has no keyboard for the guest.
+ *
  * the five button outputs go to the gpio block's "button" inputs in the order
  * home, hold (power), volume up, volume down, ringer switch. the guest samples a
  * button from a deferred handler, long after the interrupt, so a click that is
@@ -27,7 +34,10 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/irq.h"
 #include "hw/core/resettable.h"
+#include "qapi/visitor.h"
+#include "standard-headers/linux/input-event-codes.h"
 #include "hw/arm/s5l8930/displaypipe.h"
+#include "hw/arm/s5l8930/lis331dlh.h"
 #include "hw/arm/s5l8930/multitouch-n1.h"
 #include "hw/arm/s5l8930/skin.h"
 
@@ -150,17 +160,93 @@ static void skin_press_end(FourscoreSkinState *s)
     s->gesture = SKIN_GESTURE_NONE;
 }
 
+/* maps the pointer from the turned window back onto the upright frame */
+static void skin_unrotate_pointer(FourscoreSkinState *s)
+{
+    int rx = s->raw_x, ry = s->raw_y;
+
+    switch (s->rotation) {
+    case 90:
+        s->ptr_x = ry;
+        s->ptr_y = INPUT_EVENT_ABS_MAX - rx;
+        break;
+    case 180:
+        s->ptr_x = INPUT_EVENT_ABS_MAX - rx;
+        s->ptr_y = INPUT_EVENT_ABS_MAX - ry;
+        break;
+    case 270:
+        s->ptr_x = INPUT_EVENT_ABS_MAX - ry;
+        s->ptr_y = rx;
+        break;
+    default:
+        s->ptr_x = rx;
+        s->ptr_y = ry;
+        break;
+    }
+}
+
+void fourscore_skin_set_rotation(FourscoreSkinState *s, uint32_t degrees)
+{
+    s->rotation = degrees % 360 / 90 * 90;
+    skin_unrotate_pointer(s);
+    if (s->display) {
+        s5l8930_displaypipe_set_rotation(s->display, s->rotation);
+    }
+    if (s->accel) {
+        lis331dlh_set_rotation(s->accel, s->rotation);
+    }
+}
+
+static uint32_t skin_modifier_bit(unsigned int key)
+{
+    switch (key) {
+    case KEY_LEFTCTRL:
+    case KEY_RIGHTCTRL:
+        return 1u << 0;
+    case KEY_LEFTALT:
+    case KEY_RIGHTALT:
+        return 1u << 1;
+    case KEY_LEFTMETA:
+    case KEY_RIGHTMETA:
+        return 1u << 2;
+    default:
+        return 0;
+    }
+}
+
+static void skin_key_event(FourscoreSkinState *s, const QemuInputKeyEvent *key)
+{
+    uint32_t bit = skin_modifier_bit(key->key);
+
+    if (bit) {
+        s->modifiers = key->down ? (s->modifiers | bit) : (s->modifiers & ~bit);
+        return;
+    }
+    if (!key->down || s->modifiers) {
+        return;
+    }
+    if (key->key == KEY_R) {
+        fourscore_skin_set_rotation(s, s->rotation + 90);
+    } else if (key->key == KEY_L) {
+        fourscore_skin_set_rotation(s, s->rotation + 270);
+    }
+}
+
 static void skin_input_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *evt)
 {
     FourscoreSkinState *s = FOURSCORE_SKIN(dev);
 
     switch (evt->type) {
+    case INPUT_EVENT_KIND_KEY:
+        skin_key_event(s, &evt->key);
+        break;
     case INPUT_EVENT_KIND_ABS:
         if (evt->abs.axis == INPUT_AXIS_X) {
-            s->ptr_x = evt->abs.value;
+            s->raw_x = evt->abs.value;
         } else if (evt->abs.axis == INPUT_AXIS_Y) {
-            s->ptr_y = evt->abs.value;
+            s->raw_y = evt->abs.value;
         }
+        skin_unrotate_pointer(s);
         if (s->gesture == SKIN_GESTURE_TOUCH) {
             skin_touch_move(s);
         }
@@ -196,7 +282,7 @@ static void skin_input_sync(DeviceState *dev)
 
 static const QemuInputHandler skin_input_handler = {
     .name = "fourscore skin",
-    .mask = INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_BTN,
+    .mask = INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_KEY,
     .event = skin_input_event,
     .sync = skin_input_sync,
 };
@@ -218,6 +304,8 @@ static void skin_realize(DeviceState *dev, Error **errp)
         s->hold[n].release = timer_new_ns(QEMU_CLOCK_VIRTUAL, skin_button_release, &s->hold[n]);
     }
     s->handler = qemu_input_handler_register(dev, &skin_input_handler);
+    /* the frame starts upright; this also hands the pose to the display and accelerometer */
+    fourscore_skin_set_rotation(s, s->rotation);
 }
 
 static void skin_unrealize(DeviceState *dev)
@@ -246,17 +334,51 @@ static void skin_reset_hold(Object *obj, ResetType type)
     s->gesture = s->btn_down ? SKIN_GESTURE_IGNORED : SKIN_GESTURE_NONE;
 }
 
+static void skin_get_rotation(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    uint32_t value = FOURSCORE_SKIN(obj)->rotation;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void skin_set_rotation_prop(Object *obj, Visitor *v, const char *name, void *opaque,
+                                   Error **errp)
+{
+    FourscoreSkinState *s = FOURSCORE_SKIN(obj);
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value % 90 || value >= 360) {
+        error_setg(errp, "rotation must be 0, 90, 180 or 270");
+        return;
+    }
+    if (DEVICE(obj)->realized) {
+        fourscore_skin_set_rotation(s, value);
+    } else {
+        s->rotation = value;
+    }
+}
+
 static void skin_init(Object *obj)
 {
     FourscoreSkinState *s = FOURSCORE_SKIN(obj);
 
     qdev_init_gpio_out_named(DEVICE(obj), s->out, "button", SKIN_BUTTON_COUNT);
+    object_property_add(obj, "rotation", "uint32", skin_get_rotation, skin_set_rotation_prop,
+                        NULL, NULL);
+    object_property_set_description(obj, "rotation",
+                                    "clockwise turn of the device in degrees: 0, 90, 180 or 270");
 }
 
 static const Property skin_properties[] = {
     DEFINE_PROP_STRING("layout", FourscoreSkinState, layout_path),
     DEFINE_PROP_UINT32("min-hold-ms", FourscoreSkinState, min_hold_ms, 500),
     DEFINE_PROP_LINK("touch", FourscoreSkinState, touch, TYPE_DEVICE, DeviceState *),
+    DEFINE_PROP_LINK("display", FourscoreSkinState, display, TYPE_S5L8930_DISPLAYPIPE,
+                     S5L8930DisplayPipeState *),
+    DEFINE_PROP_LINK("accel", FourscoreSkinState, accel, TYPE_LIS331DLH, LIS331DLHState *),
 };
 
 static void skin_class_init(ObjectClass *klass, const void *data)

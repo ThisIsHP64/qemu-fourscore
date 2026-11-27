@@ -64,6 +64,12 @@ struct S5L8930DisplayPipeState {
     int frame_width, frame_height;
     int screen_x, screen_y;
     bool frame_stale;
+    /*
+     * clockwise turn of the whole picture (0, 90, 180 or 270). a turned picture is composed upright
+     * in a private surface first and then copied turned into the console surface
+     */
+    uint32_t rotation;
+    DisplaySurface *upright;
     /* framebuffer iboot would have left on screen, reapplied on every reset; stride 0 means none */
     uint32_t boot_fb_addr, boot_fb_width, boot_fb_height, boot_fb_stride;
 };
@@ -81,5 +87,8 @@ void s5l8930_displaypipe_set_boot_fb(S5L8930DisplayPipeState *s, uint32_t addr,
  */
 void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *pixels, int width,
                                    int height, int screen_x, int screen_y);
+
+/* turns the console picture (frame and panel) clockwise by 0, 90, 180 or 270 degrees */
+void s5l8930_displaypipe_set_rotation(S5L8930DisplayPipeState *s, uint32_t degrees);
 
 #endif

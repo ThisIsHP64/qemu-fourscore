@@ -16,6 +16,9 @@
 #include "qemu/timer.h"
 #include "ui/input.h"
 
+typedef struct S5L8930DisplayPipeState S5L8930DisplayPipeState;
+typedef struct LIS331DLHState LIS331DLHState;
+
 #define TYPE_FOURSCORE_SKIN "fourscore-skin"
 OBJECT_DECLARE_SIMPLE_TYPE(FourscoreSkinState, FOURSCORE_SKIN)
 
@@ -82,6 +85,9 @@ struct FourscoreSkinState {
     char *layout_path;
     uint32_t min_hold_ms;
     DeviceState *touch;
+    /* the window turns with the device, the accelerometer reports where gravity now points */
+    S5L8930DisplayPipeState *display;
+    LIS331DLHState *accel;
 
     SkinLayout layout;
     qemu_irq out[SKIN_BUTTON_COUNT];
@@ -89,7 +95,16 @@ struct FourscoreSkinState {
     SkinHold hold[SKIN_BUTTON_RINGER];
     bool ringer_on;
 
-    /* pointer in frame pixels, the left button as last reported, and what the current press drives */
+    /* clockwise turn of the device: 0, 90, 180 or 270 */
+    uint32_t rotation;
+    /* host modifier keys held, so shortcuts like ctrl-alt-r never turn the device */
+    uint32_t modifiers;
+
+    /*
+     * pointer in the input layer's absolute range over the window as shown (raw) and over the
+     * upright frame (ptr), the left button as last reported, and what the current press drives
+     */
+    int raw_x, raw_y;
     int ptr_x, ptr_y;
     bool btn_down;
     bool press_pending;
@@ -99,5 +114,8 @@ struct FourscoreSkinState {
 
 /* the frame the console should show and where the panel sits in it */
 const SkinLayout *fourscore_skin_layout(FourscoreSkinState *s);
+
+/* turns the device to a clockwise angle (0, 90, 180 or 270): window, pointer and accelerometer follow */
+void fourscore_skin_set_rotation(FourscoreSkinState *s, uint32_t degrees);
 
 #endif

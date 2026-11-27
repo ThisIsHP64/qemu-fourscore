@@ -25,6 +25,7 @@
 #include "hw/arm/s5l8930/bcm4329.h"
 #include "hw/arm/s5l8930/multitouch-n1.h"
 #include "hw/arm/s5l8930/skin.h"
+#include "hw/arm/s5l8930/lis331dlh.h"
 #include "hw/ssi/ssi.h"
 #include "chardev/char.h"
 
@@ -187,7 +188,15 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
                            s5l8930_irq(s, S5L8930_SPI_IRQ(i)));
     }
 
-    /* the audio engine never starts while the i2s interfaces read back idle */
+    /*
+     * the audio engine never starts while the i2s interfaces read back idle.
+     * i2s0 carries the cs42l61 codec (speaker and headphones), so it alone
+     * gets the host audio backend
+     */
+    if (s->audiodev &&
+        !object_property_set_str(OBJECT(&s->i2s[0]), "audiodev", s->audiodev, errp)) {
+        return;
+    }
     for (int i = 0; i < S5L8930_NUM_I2S; i++) {
         if (!s5l8930_map(SYS_BUS_DEVICE(&s->i2s[i]), S5L8930_I2S_BASE(i), errp)) {
             return;
@@ -248,6 +257,7 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
          * the skin below owns the host pointer and feeds it
          */
         DeviceState *touch = qdev_new(TYPE_MULTITOUCH_N1);
+        I2CSlave *accel;
         DeviceState *skin;
         const SkinLayout *layout;
 
@@ -262,6 +272,14 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
         qdev_connect_gpio_out_named(s->gpio, "pin-out", 20,
                                     qdev_get_gpio_in_named(touch, "reset", 0));
 
+        /*
+         * the accelerometer is what ios turns its interface by; the skin tells it how the host
+         * has turned the device. its interrupt lines (gpio 36, 38) only carry shake events, which
+         * the model never raises, so they stay unconnected and idle
+         */
+        accel = i2c_slave_create_simple(s->i2c[S5L8930_ACCEL_I2C_BUS].bus, TYPE_LIS331DLH,
+                                        S5L8930_ACCEL_I2C_ADDR);
+
         /* the device frame: clicks on the panel touch it, clicks on drawn buttons press gpio port 0 */
         skin = qdev_new(TYPE_FOURSCORE_SKIN);
         object_property_add_child(OBJECT(dev), "skin", OBJECT(skin));
@@ -269,6 +287,8 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
             qdev_prop_set_string(skin, "layout", s->skin_layout);
         }
         object_property_set_link(OBJECT(skin), "touch", OBJECT(touch), &error_abort);
+        object_property_set_link(OBJECT(skin), "display", OBJECT(&s->displaypipe), &error_abort);
+        object_property_set_link(OBJECT(skin), "accel", OBJECT(accel), &error_abort);
         if (!qdev_realize_and_unref(skin, NULL, errp)) {
             return;
         }
@@ -321,6 +341,9 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
     s5l8930_fmi_connect_cdma(&s->fmi, &s->cdma);
     /* only the touch controller's spi1 moves bulk data by dma on this board */
     s5l8930_spi_connect_cdma(&s->spi[1], &s->cdma, S5L8930_SPI_BASE(1));
+    for (int i = 0; i < S5L8930_NUM_I2S; i++) {
+        s5l8930_i2s_connect_cdma(&s->i2s[i], &s->cdma, S5L8930_I2S_BASE(i));
+    }
 
     /*
      * the wi-fi chip is the only card on the sdio host; the iop firmware drives the
@@ -445,6 +468,7 @@ static const Property s5l8930_properties[] = {
                      MemoryRegion *),
     /* device frame layout (json) the console shows around the panel; empty for the bare panel */
     DEFINE_PROP_STRING("skin-layout", S5L8930State, skin_layout),
+    DEFINE_PROP_STRING("audiodev", S5L8930State, audiodev),
 };
 
 static void s5l8930_class_init(ObjectClass *oc, const void *data)

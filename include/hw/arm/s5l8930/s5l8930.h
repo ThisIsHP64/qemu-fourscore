@@ -86,6 +86,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930State, S5L8930)
 #define S5L8930_AUDIO_I2C_BUS   0
 #define S5L8930_MIKEY_I2C_ADDR  0x39
 #define S5L8930_CODEC_I2C_ADDR  0x4a
+/* lis331dlh accelerometer, device tree /arm-io/i2c2/accelerometer */
+#define S5L8930_ACCEL_I2C_BUS   2
+#define S5L8930_ACCEL_I2C_ADDR  0x19
 /* sdio host of the bcm4329 wi-fi chip, device tree /arm-io/sdio */
 #define S5L8930_SDIO_BASE       0x80000000
 #define S5L8930_SDIO_IRQ        38
@@ -134,6 +137,8 @@ struct S5L8930State {
     /* provided by the board so ram size stays a machine property */
     MemoryRegion *dram;
     char *skin_layout;
+    /* host audio backend id for the speaker path (i2s0); NULL keeps it silent */
+    char *audiodev;
 };
 
 /* loads the securerom image into the rom region; returns false and sets errp on failure */

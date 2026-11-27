@@ -199,31 +199,123 @@ static void dp_draw_frame(S5L8930DisplayPipeState *s, DisplaySurface *ds)
     }
 }
 
+/* the console size for the current frame and rotation */
+static void dp_out_size(S5L8930DisplayPipeState *s, int *w, int *h)
+{
+    bool sideways = s->rotation == 90 || s->rotation == 270;
+
+    *w = sideways ? s->frame_height : s->frame_width;
+    *h = sideways ? s->frame_width : s->frame_height;
+}
+
+/*
+ * copies the rect x, y, w, h of the upright picture turned into the console surface and reports
+ * the console area it landed on
+ */
+static void dp_rotate_rect(S5L8930DisplayPipeState *s, DisplaySurface *src, DisplaySurface *dst,
+                           int x, int y, int w, int h)
+{
+    int fw = s->frame_width, fh = s->frame_height;
+    int sstride = surface_stride(src) / 4, dstride = surface_stride(dst) / 4;
+    const uint32_t *in = (const uint32_t *)surface_data(src);
+    uint32_t *out = (uint32_t *)surface_data(dst);
+
+    for (int sy = y; sy < y + h; sy++) {
+        const uint32_t *row = in + (size_t)sy * sstride;
+
+        switch (s->rotation) {
+        case 90:
+            for (int sx = x; sx < x + w; sx++) {
+                out[(size_t)sx * dstride + (fh - 1 - sy)] = row[sx];
+            }
+            break;
+        case 180: {
+            uint32_t *orow = out + (size_t)(fh - 1 - sy) * dstride + (fw - 1);
+
+            for (int sx = x; sx < x + w; sx++) {
+                orow[-sx] = row[sx];
+            }
+            break;
+        }
+        default:
+            for (int sx = x; sx < x + w; sx++) {
+                out[(size_t)(fw - 1 - sx) * dstride + sy] = row[sx];
+            }
+            break;
+        }
+    }
+    switch (s->rotation) {
+    case 90:
+        qemu_console_update(s->con, fh - (y + h), x, h, w);
+        break;
+    case 180:
+        qemu_console_update(s->con, fw - (x + w), fh - (y + h), w, h);
+        break;
+    default:
+        qemu_console_update(s->con, y, fw - (x + w), h, w);
+        break;
+    }
+}
+
 static bool dp_update_display(void *opaque)
 {
     S5L8930DisplayPipeState *s = opaque;
     DisplaySurface *ds = qemu_console_surface(s->con);
-    int stride;
+    DisplaySurface *target;
+    int stride, out_w, out_h;
 
-    if (surface_width(ds) != s->frame_width || surface_height(ds) != s->frame_height) {
-        qemu_console_resize(s->con, s->frame_width, s->frame_height);
+    dp_out_size(s, &out_w, &out_h);
+    if (surface_width(ds) != out_w || surface_height(ds) != out_h) {
+        qemu_console_resize(s->con, out_w, out_h);
         ds = qemu_console_surface(s->con);
         s->frame_stale = true;
     }
+    if (s->rotation && (!s->upright || surface_width(s->upright) != s->frame_width ||
+                        surface_height(s->upright) != s->frame_height)) {
+        if (s->upright) {
+            qemu_free_displaysurface(s->upright);
+        }
+        s->upright = qemu_create_displaysurface(s->frame_width, s->frame_height);
+        s->frame_stale = true;
+    }
+    /* upright pictures are composed straight into the console, turned ones go through the copy */
+    target = s->rotation ? s->upright : ds;
     if (s->frame_stale) {
         s->frame_stale = false;
-        dp_draw_frame(s, ds);
-        qemu_console_update(s->con, 0, 0, s->frame_width, s->frame_height);
+        dp_draw_frame(s, target);
+        if (s->rotation) {
+            dp_rotate_rect(s, target, ds, 0, 0, s->frame_width, s->frame_height);
+        } else {
+            qemu_console_update(s->con, 0, 0, s->frame_width, s->frame_height);
+        }
     }
-    stride = surface_stride(ds);
+    stride = surface_stride(target);
     for (int y = 0; y < N90_PANEL_HEIGHT; y++) {
-        memset(surface_data(ds) + (s->screen_y + y) * stride + s->screen_x * 4, 0, N90_PANEL_WIDTH * 4);
+        memset(surface_data(target) + (s->screen_y + y) * stride + s->screen_x * 4, 0,
+               N90_PANEL_WIDTH * 4);
     }
     for (int n = 0; n < NUM_WINDOWS; n++) {
-        dp_draw_window(s, n, ds, s->screen_x, s->screen_y);
+        dp_draw_window(s, n, target, s->screen_x, s->screen_y);
     }
-    qemu_console_update(s->con, s->screen_x, s->screen_y, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+    if (s->rotation) {
+        dp_rotate_rect(s, target, ds, s->screen_x, s->screen_y, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+    } else {
+        qemu_console_update(s->con, s->screen_x, s->screen_y, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+    }
     return true;
+}
+
+void s5l8930_displaypipe_set_rotation(S5L8930DisplayPipeState *s, uint32_t degrees)
+{
+    int w, h;
+
+    s->rotation = degrees % 360 / 90 * 90;
+    s->frame_stale = true;
+    if (s->con && s->frame_width) {
+        /* the window takes its new shape right away instead of at the next refresh */
+        dp_out_size(s, &w, &h);
+        qemu_console_resize(s->con, w, h);
+    }
 }
 
 static void dp_invalidate_display(void *opaque)
@@ -251,7 +343,10 @@ void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *p
     s->screen_y = screen_y;
     s->frame_stale = true;
     if (s->con) {
-        qemu_console_resize(s->con, width, height);
+        int w, h;
+
+        dp_out_size(s, &w, &h);
+        qemu_console_resize(s->con, w, h);
     }
 }
 
@@ -503,6 +598,10 @@ static void dp_unrealize(DeviceState *dev)
 
     g_free(s->scratch);
     s->scratch = NULL;
+    if (s->upright) {
+        qemu_free_displaysurface(s->upright);
+        s->upright = NULL;
+    }
     timer_free(s->vblank_timer);
     s->vblank_timer = NULL;
 }

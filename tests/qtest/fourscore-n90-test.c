@@ -1929,6 +1929,78 @@ static void test_i2c_codec_burst_readback(void)
     qtest_quit(qts);
 }
 
+/* ------------------------------------------------- accelerometer on i2c2 */
+
+#define ACCEL_BUS           2
+#define ACCEL_ADDR          0x19
+
+static void accel_sample(QTestState *qts, int16_t xyz[3])
+{
+    uint8_t raw[6];
+
+    /* bit 7 of the register address asks for auto increment, as the driver's 6 byte read does */
+    i2c_read_data(qts, ACCEL_BUS, ACCEL_ADDR, 0xa8, raw, sizeof(raw));
+    g_assert_cmphex(i2c_status(qts, ACCEL_BUS) & I2C_STATUS_NAK, ==, 0);
+    qtest_writeb(qts, I2C_BASE(ACCEL_BUS) + I2C_STATUS, 0xff);
+    for (int i = 0; i < 3; i++) {
+        xyz[i] = (int16_t)(raw[2 * i] | (raw[2 * i + 1] << 8));
+    }
+}
+
+static void test_accel_identity_and_boot(void)
+{
+    static const uint8_t boot = 0x80;
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t got = 0;
+
+    i2c_read_data(qts, ACCEL_BUS, ACCEL_ADDR, 0x0f, &got, 1);
+    g_assert_cmphex(i2c_status(qts, ACCEL_BUS) & I2C_STATUS_NAK, ==, 0);
+    g_assert_cmphex(got, ==, 0x32);
+    qtest_writeb(qts, I2C_BASE(ACCEL_BUS) + I2C_STATUS, 0xff);
+    /* the driver polls ctrl_reg2 until the memory reboot bit drops; it must drop at once */
+    i2c_write_data(qts, ACCEL_BUS, ACCEL_ADDR, 0x21, &boot, 1);
+    qtest_writeb(qts, I2C_BASE(ACCEL_BUS) + I2C_STATUS, 0xff);
+    got = 0xff;
+    i2c_read_data(qts, ACCEL_BUS, ACCEL_ADDR, 0x21, &got, 1);
+    g_assert_cmphex(got, ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_accel_gravity_follows_rotation(void)
+{
+    static const struct {
+        int rotation;
+        int16_t xyz[3];
+    } poses[] = {
+        /* upright portrait: device y = -1 g is chip x = +1 g (1000 mg, 12 bit left aligned) */
+        { 0, { 16000, 0, 0 } },
+        { 90, { 0, 16000, 0 } },
+        { 180, { -16000, 0, 0 } },
+        { 270, { 0, -16000, 0 } },
+    };
+    QTestState *qts = qtest_init(N90_ARGS);
+    int16_t xyz[3];
+    uint8_t lo[2];
+
+    for (unsigned i = 0; i < G_N_ELEMENTS(poses); i++) {
+        qtest_qmp_assert_success(qts,
+            "{'execute': 'qom-set', 'arguments': {'path': '/machine/soc/skin',"
+            " 'property': 'rotation', 'value': %d}}", poses[i].rotation);
+        accel_sample(qts, xyz);
+        g_assert_cmpint(xyz[0], ==, poses[i].xyz[0]);
+        g_assert_cmpint(xyz[1], ==, poses[i].xyz[1]);
+        g_assert_cmpint(xyz[2], ==, poses[i].xyz[2]);
+    }
+    /* without bit 7 the pointer stays put: both bytes come from out_x_l */
+    qtest_qmp_assert_success(qts,
+        "{'execute': 'qom-set', 'arguments': {'path': '/machine/soc/skin',"
+        " 'property': 'rotation', 'value': 0}}");
+    i2c_read_data(qts, ACCEL_BUS, ACCEL_ADDR, 0x28, lo, sizeof(lo));
+    g_assert_cmphex(lo[0], ==, 16000 & 0xff);
+    g_assert_cmphex(lo[1], ==, 16000 & 0xff);
+    qtest_quit(qts);
+}
+
 /* ------------------------------------------------------------------ i2s */
 
 #define I2S_BASE(n)         (0x84500400 + (n) * 0x1000)
@@ -1961,6 +2033,135 @@ static void test_i2s_config_readback(void)
     g_assert_cmphex(qtest_readl(qts, I2S_BASE(0) + 0x410), ==, 0x300);
     /* the controllers are independent */
     g_assert_cmphex(qtest_readl(qts, I2S_BASE(1) + 0x410), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * playback: applecdma streams 16 bit stereo into the i2s0 transmit fifo on channel 26 and appends
+ * each period over the previous terminator while the channel still runs. without an audiodev the
+ * fifo drains at 44.1 khz x 4 bytes of virtual time, so the clock paces the whole transfer
+ */
+#define I2S_TXCOM           0x08
+#define I2S_TXDATA          0x10
+#define I2S_FIFO_BYTES      8192
+#define AUDIO_CH            26
+#define AUDIO_IRQ           (0x30 + AUDIO_CH)
+#define AUDIO_SETTINGS      0x000400a6u
+#define CDMA_STATUS_RUNNING (1u << 16)
+#define CDMA_DONE_ACK       0x180000u
+#define AUDIO_RING          0x41000000u
+#define AUDIO_BUF           0x41100000u
+
+static void audio_entry(QTestState *qts, uint32_t at, uint32_t next, uint32_t flags,
+                        uint32_t addr, uint32_t len)
+{
+    qtest_writel(qts, at + 8, addr);
+    qtest_writel(qts, at + 12, len);
+    qtest_writel(qts, at, next);
+    qtest_writel(qts, at + 4, flags);
+}
+
+static void test_i2s_cdma_paced_playback(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    const uint32_t e0 = AUDIO_RING, e1 = AUDIO_RING + 32, e2 = AUDIO_RING + 64;
+
+    /* command a: 16 kb, more than the fifo holds, then a terminator */
+    audio_entry(qts, e0, e1, 0x303, AUDIO_BUF, 16384);
+    audio_entry(qts, e1, e2, 0, 0, 0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x04, AUDIO_SETTINGS);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x08, I2S_BASE(0) + I2S_TXDATA);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x14, e0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), 0x19);
+
+    /* the fifo fills and stalls the channel until transmit starts */
+    qtest_clock_step(qts, 100 * SCALE_MS);
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH)) & CDMA_STATUS_RUNNING, ==,
+                    CDMA_STATUS_RUNNING);
+    g_assert_false(vic_line_raw(qts, AUDIO_IRQ));
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 6);
+
+    /* command b is appended over the terminator while a still streams, then restarted */
+    audio_entry(qts, e2, 0, 0, 0, 0);
+    audio_entry(qts, e1, e2, 0x303, AUDIO_BUF + 16384, 4096);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), 0x19);
+
+    /* 8 kb drain in about 46 ms, so a is not done after 30 ms */
+    qtest_clock_step(qts, 30 * SCALE_MS);
+    g_assert_false(vic_line_raw(qts, AUDIO_IRQ));
+    /* by 60 ms command a ended: done interrupt, chain register on b, and the channel goes on */
+    qtest_clock_step(qts, 30 * SCALE_MS);
+    g_assert_true(vic_line_raw(qts, AUDIO_IRQ));
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH) + 0x14), ==, e1);
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH)) & CDMA_STATUS_RUNNING, ==,
+                    CDMA_STATUS_RUNNING);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), qtest_readl(qts, CDMA_CH(AUDIO_CH)) | CDMA_DONE_ACK);
+    g_assert_false(vic_line_raw(qts, AUDIO_IRQ));
+
+    /* b's 4 kb follow at the same pace; a rewind would replay a and still be running */
+    qtest_clock_step(qts, 40 * SCALE_MS);
+    g_assert_true(vic_line_raw(qts, AUDIO_IRQ));
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH)) & CDMA_STATUS_RUNNING, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH) + 0x14), ==, e2);
+    qtest_quit(qts);
+}
+
+static void test_i2s_stop_flushes_fifo(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    const uint32_t e0 = AUDIO_RING, e1 = AUDIO_RING + 32;
+
+    audio_entry(qts, e0, e1, 0x303, AUDIO_BUF, I2S_FIFO_BYTES + 4096);
+    audio_entry(qts, e1, 0, 0, 0, 0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x04, AUDIO_SETTINGS);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x08, I2S_BASE(0) + I2S_TXDATA);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x14, e0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), 0x19);
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH)) & CDMA_STATUS_RUNNING, ==,
+                    CDMA_STATUS_RUNNING);
+    /* enable alone (without the dma request bit) does not drain */
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 2);
+    qtest_clock_step(qts, 100 * SCALE_MS);
+    g_assert_false(vic_line_raw(qts, AUDIO_IRQ));
+    /* a full start then stop drops the queued samples, so the stalled rest moves in at once */
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 6);
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 0);
+    g_assert_true(vic_line_raw(qts, AUDIO_IRQ));
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH)) & CDMA_STATUS_RUNNING, ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_cdma_stop_reports_position(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    const uint32_t e0 = AUDIO_RING, e1 = AUDIO_RING + 32, e2 = AUDIO_RING + 64;
+    uint32_t ctrl, mar;
+
+    /* two 8 kb commands; the fifo takes the first, the second stalls mid entry */
+    audio_entry(qts, e0, e1, 0x303, AUDIO_BUF, I2S_FIFO_BYTES);
+    audio_entry(qts, e1, e2, 0x303, AUDIO_BUF + 0x10000, I2S_FIFO_BYTES);
+    audio_entry(qts, e2, 0, 0, 0, 0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x04, AUDIO_SETTINGS);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x08, I2S_BASE(0) + I2S_TXDATA);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x14, e0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), 0x19);
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 6);
+    qtest_clock_step(qts, 20 * SCALE_MS);
+    g_assert_true(vic_line_raw(qts, AUDIO_IRQ));
+
+    /* applecdma's stop: flush with the status (done bit included) or'd in, poll, then abort */
+    ctrl = qtest_readl(qts, CDMA_CH(AUDIO_CH));
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), ctrl | CDMA_CTRL_FLUSH);
+    ctrl = qtest_readl(qts, CDMA_CH(AUDIO_CH));
+    g_assert_cmphex(ctrl & CDMA_STATUS_FLUSHED, ==, CDMA_STATUS_FLUSHED);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), ctrl | CDMA_CTRL_ABORT);
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH)) & CDMA_STATUS_RUNNING, ==, 0);
+
+    /* the chain register names the entry in progress and the address lies inside it */
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH) + 0x14), ==, e1);
+    mar = qtest_readl(qts, CDMA_CH(AUDIO_CH) + 0x10);
+    g_assert_cmphex(mar, >, AUDIO_BUF + 0x10000);
+    g_assert_cmphex(mar, <, AUDIO_BUF + 0x10000 + I2S_FIFO_BYTES);
     qtest_quit(qts);
 }
 
@@ -3377,6 +3578,120 @@ static void test_skin_bad_layouts_refused(void)
     skin_expect_refused("{\"size\": [800, 1100], \"screen\": ", "skin: layout");
 }
 
+/* the skin turned clockwise by 90 degrees: the window is 1100x800 */
+static void skin_pointer_rot90(QTestState *qts, int x, int y, int down)
+{
+    /* upright frame pixel x, y lands at SKIN_H - 1 - y, x of the turned window */
+    host_touch(qts, skin_abs(SKIN_H - 1 - y, SKIN_H), skin_abs(x, SKIN_W), down);
+}
+
+static void skin_rotation(QTestState *qts, int degrees)
+{
+    qtest_qmp_assert_success(qts,
+        "{'execute': 'qom-set', 'arguments': {'path': '/machine/soc/skin',"
+        " 'property': 'rotation', 'value': %d}}", degrees);
+}
+
+static int64_t skin_get_rotation(QTestState *qts)
+{
+    QDict *rsp = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': {'path': '/machine/soc/skin',"
+                           " 'property': 'rotation'}}");
+    int64_t v = qdict_get_int(rsp, "return");
+
+    qobject_unref(rsp);
+    return v;
+}
+
+static void test_skin_rotated_click_presses_button(void)
+{
+    SkinFixture f;
+    QTestState *qts = skin_init(&f);
+
+    skin_rotation(qts, 90);
+    /* volume down sits at 15, 330 of the upright frame */
+    skin_pointer_rot90(qts, 15, 330, 1);
+    g_assert_false(button_pin_high(qts, BTN_VOLDOWN));
+    g_assert_true(button_pin_high(qts, BTN_VOLUP));
+    skin_pointer_rot90(qts, 15, 330, 0);
+    qtest_clock_step(qts, 600 * SCALE_MS);
+    g_assert_true(button_pin_high(qts, BTN_VOLDOWN));
+    /* the untransformed position of that click is on the panel, not a button */
+    skin_rotation(qts, 0);
+    skin_pointer_rot90(qts, 15, 330, 1);
+    g_assert_true(button_pin_high(qts, BTN_VOLDOWN));
+    skin_pointer_rot90(qts, 15, 330, 0);
+    qtest_quit(qts);
+    skin_fixture_remove(&f);
+}
+
+static void skin_key(QTestState *qts, const char *qcode)
+{
+    qtest_qmp_assert_success(qts,
+        "{'execute': 'send-key', 'arguments': {'keys': [{'type': 'qcode', 'data': %s}]}}", qcode);
+    /* send-key releases (and queues later keys) on the virtual clock */
+    qtest_clock_step(qts, 200 * SCALE_MS);
+}
+
+static void test_skin_rotation_keys_and_bounds(void)
+{
+    SkinFixture f;
+    QTestState *qts = skin_init(&f);
+    QDict *rsp;
+
+    g_assert_cmpint(skin_get_rotation(qts), ==, 0);
+    skin_key(qts, "r");
+    g_assert_cmpint(skin_get_rotation(qts), ==, 90);
+    skin_key(qts, "l");
+    skin_key(qts, "l");
+    g_assert_cmpint(skin_get_rotation(qts), ==, 270);
+    /* a shortcut with ctrl held does not turn the device */
+    qtest_qmp_assert_success(qts,
+        "{'execute': 'send-key', 'arguments': {'keys': ["
+        "{'type': 'qcode', 'data': 'ctrl'}, {'type': 'qcode', 'data': 'r'}]}}");
+    qtest_clock_step(qts, 200 * SCALE_MS);
+    g_assert_cmpint(skin_get_rotation(qts), ==, 270);
+    skin_key(qts, "r");
+    g_assert_cmpint(skin_get_rotation(qts), ==, 0);
+    rsp = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': {'path': '/machine/soc/skin',"
+                    " 'property': 'rotation', 'value': 45}}");
+    g_assert_true(qdict_haskey(rsp, "error"));
+    qobject_unref(rsp);
+    qtest_quit(qts);
+    skin_fixture_remove(&f);
+}
+
+static void test_skin_rotation_turns_console(void)
+{
+    static const char header[] = "P6\n1100 800\n255\n";
+    SkinFixture f;
+    QTestState *qts = skin_init(&f);
+    g_autofree char *path = NULL;
+    g_autofree uint8_t *ppm = NULL;
+    g_autoptr(GError) err = NULL;
+    gsize len;
+    int fd = g_file_open_tmp("n90-rot-XXXXXX", &path, &err);
+    const uint8_t *rgb, *bezel, *panel;
+
+    g_assert_no_error(err);
+    close(fd);
+    skin_rotation(qts, 90);
+    g_free(qtest_hmp(qts, "screendump %s", path));
+    g_assert_true(g_file_get_contents(path, (gchar **)&ppm, &len, &err));
+    unlink(path);
+    g_assert_cmpuint(len, ==, strlen(header) + 1100 * 800 * 3);
+    g_assert_cmpint(memcmp(ppm, header, strlen(header)), ==, 0);
+    rgb = ppm + strlen(header);
+    /* upright 10, 1090 (bottom left bezel) lands at 9, 10; upright 400, 500 (panel) at 599, 400 */
+    bezel = rgb + (10 * 1100 + 9) * 3;
+    panel = rgb + (400 * 1100 + 599) * 3;
+    g_assert_cmphex(bezel[0], ==, 0x10);
+    g_assert_cmphex(bezel[1], ==, 0x20);
+    g_assert_cmphex(bezel[2], ==, 0x30);
+    g_assert_cmphex(panel[0] | panel[1] | panel[2], ==, 0);
+    qtest_quit(qts);
+    skin_fixture_remove(&f);
+}
+
 static void test_mt_reset_returns_to_rom(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -4207,6 +4522,10 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/skin/bezel-click-does-nothing", test_skin_bezel_click_does_nothing);
     qtest_add_func("/fourscore-n90/skin/screen-touch-maps-panel", test_skin_screen_touch_maps_panel);
     qtest_add_func("/fourscore-n90/skin/bad-layouts-refused", test_skin_bad_layouts_refused);
+    qtest_add_func("/fourscore-n90/skin/rotated-click-presses-button",
+                   test_skin_rotated_click_presses_button);
+    qtest_add_func("/fourscore-n90/skin/rotation-keys-and-bounds", test_skin_rotation_keys_and_bounds);
+    qtest_add_func("/fourscore-n90/skin/rotation-turns-console", test_skin_rotation_turns_console);
     qtest_add_func("/fourscore-n90/uart/idle-state", test_uart_idle_state);
     qtest_add_func("/fourscore-n90/uart/unmasked-idle-port-is-quiet",
                    test_uart_unmasked_idle_port_is_quiet);
@@ -4228,6 +4547,12 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/i2s/running-after-mode-write",
                    test_i2s_running_after_mode_write);
     qtest_add_func("/fourscore-n90/i2s/config-readback", test_i2s_config_readback);
+    qtest_add_func("/fourscore-n90/i2s/cdma-paced-playback", test_i2s_cdma_paced_playback);
+    qtest_add_func("/fourscore-n90/i2s/stop-flushes-fifo", test_i2s_stop_flushes_fifo);
+    qtest_add_func("/fourscore-n90/cdma/stop-reports-position", test_cdma_stop_reports_position);
+    qtest_add_func("/fourscore-n90/accel/identity-and-boot", test_accel_identity_and_boot);
+    qtest_add_func("/fourscore-n90/accel/gravity-follows-rotation",
+                   test_accel_gravity_follows_rotation);
     qtest_add_func("/fourscore-n90/i2c/nak-absent-address",
                    test_i2c_nak_absent_address);
     qtest_add_func("/fourscore-n90/i2c/other-buses-have-no-pmu",

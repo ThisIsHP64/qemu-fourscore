@@ -20,6 +20,15 @@
  * transfers run to completion as soon as both the channel and its peripheral
  * are ready; peripherals call s5l8930_cdma_kick() when they become ready.
  *
+ * applecdma keeps each channel's chain as a ring: a command ends with an entry
+ * flagged 0x300 followed by a terminator, and the next command is appended by
+ * overwriting that terminator, possibly while the channel still runs. so a
+ * channel started that way raises its done interrupt at every command end and
+ * only stops when it really reaches a terminator. its chain register follows
+ * the entry being executed and +0x10 reads the current memory address: after
+ * stopping a channel the driver checks that this address lies inside that
+ * entry (or at the end of the one before) and panics otherwise.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -39,6 +48,7 @@
 #define CH_SETTINGS     0x04
 #define CH_FIFO         0x08
 #define CH_REMAINING    0x0c
+#define CH_MEM_ADDR     0x10
 #define CH_CHAIN        0x14
 
 #define GLOBAL_ACTIVATE   0x00
@@ -198,6 +208,19 @@ static void cdma_finish(S5L8930CDMAState *s, int n)
     cdma_update_irq(s, n);
 }
 
+/* true when the entry the channel would execute next is not a terminator */
+static bool cdma_more_queued(S5L8930CDMAState *s, int n)
+{
+    uint32_t flags;
+
+    if (!s->chan[n].cur_entry ||
+        dma_memory_read(&address_space_memory, s->chan[n].cur_entry + 4, &flags,
+                        sizeof(flags), MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        return false;
+    }
+    return le32_to_cpu(flags) != 0;
+}
+
 /* moves data for one channel until it completes or its peripheral stalls */
 static void cdma_run_channel(S5L8930CDMAState *s, int n)
 {
@@ -218,6 +241,18 @@ static void cdma_run_channel(S5L8930CDMAState *s, int n)
             uint8_t entry[ENTRY_SIZE];
             uint32_t flags;
 
+            if (c->seg_last && c->report_end && cdma_more_queued(s, n)) {
+                /*
+                 * a command ended but the driver already appended the next one
+                 * over the old terminator: report the finished command (the
+                 * handler retires entries up to the chain register) and go on
+                 */
+                c->chain = c->cur_entry;
+                c->seg_last = false;
+                c->done_pending = true;
+                cdma_update_irq(s, n);
+                continue;
+            }
             if (c->seg_last || !c->cur_entry) {
                 cdma_finish(s, n);
                 return;
@@ -245,6 +280,9 @@ static void cdma_run_channel(S5L8930CDMAState *s, int n)
                 c->seg_addr = ldl_le_p(entry + 8);
                 c->seg_left = ldl_le_p(entry + 12);
                 c->seg_last = flags & FLAG_LAST;
+                if (c->report_end) {
+                    c->chain = c->cur_entry;
+                }
             }
             c->cur_entry = ldl_le_p(entry);
             continue;
@@ -499,6 +537,8 @@ static uint64_t cdma_chan_read(void *opaque, hwaddr offset, unsigned size)
         return c->fifo_addr;
     case CH_REMAINING:
         return c->remaining;
+    case CH_MEM_ADDR:
+        return c->seg_addr;
     case CH_CHAIN:
         return c->chain;
     default:
@@ -539,6 +579,17 @@ static void cdma_chan_write(void *opaque, hwaddr offset, uint64_t value, unsigne
             cdma_start(s, n, v);
             return;
         } else if ((v & CTRL_START_PLAIN) == CTRL_START_PLAIN) {
+            if (c->running && c->report_end) {
+                /*
+                 * applecdma writes the start command after every append, also
+                 * while its earlier commands still stream (paced audio). the
+                 * engine just carries on through the chain; rewinding to the
+                 * chain register would replay finished data
+                 */
+                c->start_cmd = v | CTRL_DONE_ACK;
+                cdma_run_channel(s, n);
+                return;
+            }
             /* the driver waits for the completion interrupt, so it counts as enabled */
             c->flushed = false;
             c->report_end = true;
@@ -555,6 +606,18 @@ static void cdma_chan_write(void *opaque, hwaddr offset, uint64_t value, unsigne
             c->flushed = false;
         } else if (v & CTRL_DONE_ACK) {
             c->done_pending = false;
+            /*
+             * the driver builds control writes from the status it read, so a stop request
+             * can carry the done bit of a command that just ended; it must still stop
+             */
+            if (v & CTRL_ABORT) {
+                c->running = false;
+                c->m2m_armed = false;
+                c->flushed = false;
+            } else if (v & CTRL_FLUSH) {
+                c->running = false;
+                c->flushed = true;
+            }
         } else if (v & CTRL_M2M_CFG) {
             c->m2m_cfg = v;
         } else if (v & CTRL_ABORT) {
