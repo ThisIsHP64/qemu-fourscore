@@ -2217,6 +2217,159 @@ static void test_cdma_stop_reports_position(void)
     qtest_quit(qts);
 }
 
+/*
+ * recording: applecdma pulls 16 bit stereo out of the i2s0 receive fifo on channel 27. without an
+ * audiodev the fifo fills with silence at 44.1 khz x 4 bytes of virtual time, so the clock paces it
+ */
+#define I2S_RXCOM           0x34
+#define I2S_RXDATA          0x38
+#define MIC_CH              27
+#define MIC_IRQ             (0x30 + MIC_CH)
+/* the transmit settings without the to-peripheral direction bit */
+#define MIC_SETTINGS        (AUDIO_SETTINGS & ~0x2u)
+#define MIC_RING            0x41200000u
+#define MIC_BUF             0x41300000u
+#define MIC_FILL            0xa5a5a5a5u
+
+static void mic_start_channel(QTestState *qts, uint32_t len)
+{
+    const uint32_t e0 = MIC_RING, e1 = MIC_RING + 32;
+
+    for (uint32_t off = 0; off < len; off += 4) {
+        qtest_writel(qts, MIC_BUF + off, MIC_FILL);
+    }
+    audio_entry(qts, e0, e1, 0x303, MIC_BUF, len);
+    audio_entry(qts, e1, 0, 0, 0, 0);
+    qtest_writel(qts, CDMA_CH(MIC_CH) + 0x04, MIC_SETTINGS);
+    qtest_writel(qts, CDMA_CH(MIC_CH) + 0x08, I2S_BASE(0) + I2S_RXDATA);
+    qtest_writel(qts, CDMA_CH(MIC_CH) + 0x14, e0);
+    qtest_writel(qts, CDMA_CH(MIC_CH), 0x19);
+}
+
+static void test_i2s_cdma_paced_capture(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* 50 ms of samples */
+    mic_start_channel(qts, 8820);
+
+    /* nothing arrives before the guest starts receive */
+    qtest_clock_step(qts, 100 * SCALE_MS);
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(MIC_CH)) & CDMA_STATUS_RUNNING, ==,
+                    CDMA_STATUS_RUNNING);
+    g_assert_cmphex(qtest_readl(qts, MIC_BUF), ==, MIC_FILL);
+    qtest_writel(qts, I2S_BASE(0) + I2S_RXCOM, 6);
+
+    /* after 30 ms the start holds recorded silence but the command is not done */
+    qtest_clock_step(qts, 30 * SCALE_MS);
+    g_assert_cmphex(qtest_readl(qts, MIC_BUF), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, MIC_BUF + 8816), ==, MIC_FILL);
+    g_assert_false(vic_line_raw(qts, MIC_IRQ));
+
+    /* by 60 ms all 50 ms of samples arrived and the channel finished */
+    qtest_clock_step(qts, 30 * SCALE_MS);
+    g_assert_true(vic_line_raw(qts, MIC_IRQ));
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(MIC_CH)) & CDMA_STATUS_RUNNING, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, MIC_BUF + 8816), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_i2s_rx_stop_halts_capture(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t mar;
+
+    mic_start_channel(qts, 4 * I2S_FIFO_BYTES);
+    /* enable alone (without the dma request bit) records nothing */
+    qtest_writel(qts, I2S_BASE(0) + I2S_RXCOM, 2);
+    qtest_clock_step(qts, 50 * SCALE_MS);
+    g_assert_cmphex(qtest_readl(qts, MIC_BUF), ==, MIC_FILL);
+
+    qtest_writel(qts, I2S_BASE(0) + I2S_RXCOM, 6);
+    qtest_clock_step(qts, 20 * SCALE_MS);
+    qtest_writel(qts, I2S_BASE(0) + I2S_RXCOM, 0);
+    mar = qtest_readl(qts, CDMA_CH(MIC_CH) + 0x10);
+    g_assert_cmphex(mar, >, MIC_BUF);
+
+    /* once stopped no more samples arrive; the channel waits for the driver's abort */
+    qtest_clock_step(qts, 50 * SCALE_MS);
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(MIC_CH) + 0x10), ==, mar);
+    g_assert_false(vic_line_raw(qts, MIC_IRQ));
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(MIC_CH)) & CDMA_STATUS_RUNNING, ==,
+                    CDMA_STATUS_RUNNING);
+    qtest_quit(qts);
+}
+
+static void test_i2s_tx_and_rx_together(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    const uint32_t e0 = AUDIO_RING, e1 = AUDIO_RING + 32;
+
+    /* 16 kb of playback (~93 ms) and 4 kb of recording (~23 ms) on one interface */
+    audio_entry(qts, e0, e1, 0x303, AUDIO_BUF, 16384);
+    audio_entry(qts, e1, 0, 0, 0, 0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x04, AUDIO_SETTINGS);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x08, I2S_BASE(0) + I2S_TXDATA);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x14, e0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), 0x19);
+    mic_start_channel(qts, 4096);
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 6);
+    qtest_writel(qts, I2S_BASE(0) + I2S_RXCOM, 6);
+
+    /* the fifos are separate: recording ends on its own clock while playback still runs */
+    qtest_clock_step(qts, 40 * SCALE_MS);
+    g_assert_true(vic_line_raw(qts, MIC_IRQ));
+    g_assert_false(vic_line_raw(qts, AUDIO_IRQ));
+    g_assert_cmphex(qtest_readl(qts, MIC_BUF), ==, 0);
+    qtest_clock_step(qts, 80 * SCALE_MS);
+    g_assert_true(vic_line_raw(qts, AUDIO_IRQ));
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH)) & CDMA_STATUS_RUNNING, ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * applecdma points the transmit and receive channels at the same ring pages: iokit clips output
+ * ahead of the transmit position and the received words land behind it. if receive ever got ahead
+ * of transmit, the speaker would play the fresh microphone samples back
+ */
+static void test_i2s_rx_trails_tx_on_shared_ring(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    const uint32_t len = 4 * I2S_FIFO_BYTES;
+    const uint32_t t0 = AUDIO_RING, t1 = AUDIO_RING + 32;
+    const uint32_t r0 = MIC_RING, r1 = MIC_RING + 32;
+
+    audio_entry(qts, t0, t1, 0x303, AUDIO_BUF, len);
+    audio_entry(qts, t1, 0, 0, 0, 0);
+    audio_entry(qts, r0, r1, 0x303, AUDIO_BUF, len);
+    audio_entry(qts, r1, 0, 0, 0, 0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x04, AUDIO_SETTINGS);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x08, I2S_BASE(0) + I2S_TXDATA);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x14, t0);
+    qtest_writel(qts, CDMA_CH(MIC_CH) + 0x04, MIC_SETTINGS);
+    qtest_writel(qts, CDMA_CH(MIC_CH) + 0x08, I2S_BASE(0) + I2S_RXDATA);
+    qtest_writel(qts, CDMA_CH(MIC_CH) + 0x14, r0);
+    /* receive is enabled first, the order most likely to let it run ahead */
+    qtest_writel(qts, I2S_BASE(0) + I2S_RXCOM, 6);
+    qtest_writel(qts, CDMA_CH(MIC_CH), 0x19);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), 0x19);
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 6);
+
+    for (unsigned i = 0; i < 18; i++) {
+        uint32_t tx = qtest_readl(qts, CDMA_CH(AUDIO_CH) + 0x10);
+        uint32_t rx = qtest_readl(qts, CDMA_CH(MIC_CH) + 0x10);
+
+        if (qtest_readl(qts, CDMA_CH(AUDIO_CH)) & CDMA_STATUS_RUNNING) {
+            g_assert_cmphex(rx, <=, tx);
+        }
+        qtest_clock_step(qts, 10 * SCALE_MS);
+    }
+    /* both finished: receive got exactly as many words as transmit sent */
+    g_assert_true(vic_line_raw(qts, AUDIO_IRQ));
+    g_assert_true(vic_line_raw(qts, MIC_IRQ));
+    qtest_quit(qts);
+}
+
 static void test_i2c_audio_parts_only_on_bus0(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -4603,6 +4756,11 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/i2s/config-readback", test_i2s_config_readback);
     qtest_add_func("/fourscore-n90/i2s/cdma-paced-playback", test_i2s_cdma_paced_playback);
     qtest_add_func("/fourscore-n90/i2s/stop-flushes-fifo", test_i2s_stop_flushes_fifo);
+    qtest_add_func("/fourscore-n90/i2s/cdma-paced-capture", test_i2s_cdma_paced_capture);
+    qtest_add_func("/fourscore-n90/i2s/rx-stop-halts-capture", test_i2s_rx_stop_halts_capture);
+    qtest_add_func("/fourscore-n90/i2s/tx-and-rx-together", test_i2s_tx_and_rx_together);
+    qtest_add_func("/fourscore-n90/i2s/rx-trails-tx-on-shared-ring",
+                   test_i2s_rx_trails_tx_on_shared_ring);
     qtest_add_func("/fourscore-n90/cdma/stop-reports-position", test_cdma_stop_reports_position);
     qtest_add_func("/fourscore-n90/accel/identity-and-boot", test_accel_identity_and_boot);
     qtest_add_func("/fourscore-n90/accel/gravity-follows-rotation",
