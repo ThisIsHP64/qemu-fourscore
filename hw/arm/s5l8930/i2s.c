@@ -11,11 +11,17 @@
  * playback: the driver starts transmit by writing 6 (enable | dma request) to
  * txcom (+0x08) and stops it with 0. cdma channel 26 streams 16 bit stereo
  * samples into the transmit fifo at +0x10 (device tree i2s0 dma-channels). the
- * fifo here only accepts what fits, and the host audio voice (or, without an
- * audiodev, a timer running at the sample rate) drains it and kicks the dma
- * engine, so the guest is paced by the audio clock exactly like on hardware.
- * the sample rate is not visible in the i2s registers (mclk comes from pmgr),
- * hence the sample-rate property.
+ * fifo takes one fifo of samples ahead, then exactly the programmed rate of the
+ * virtual clock, moved every millisecond, as the hardware's word clock would.
+ * ios times its input reads from the progress of these transfers, so letting
+ * the host's bursty draining pace them made recordings splice by a few hundred
+ * samples many times a second. the host audio voice (or, without an audiodev, a
+ * timer running at the sample rate) drains the fifo on its own; when it falls a
+ * whole fifo behind, the oldest samples are dropped.
+ * the sample rate is not visible in the i2s registers: ios writes the bit clock
+ * of the interface to a pmgr word (rate-reg), 64 bit clocks per frame, before it
+ * starts a stream. each start reads it, and a new rate reopens the host voices.
+ * the sample-rate property covers controllers without that word.
  *
  * recording mirrors it: the driver's stop path clears rxcom (+0x34) next to
  * txcom, each behind its own direction flag, and cdma channel 27 pulls 16 bit
@@ -45,6 +51,15 @@
 #define I2S_COM_DMA         (1u << 2)
 
 #define I2S_FRAME_BYTES     4
+/* how often the word clock moves the dma engine; ~44 frames at 44.1 khz */
+#define I2S_PACE_PERIOD_NS  (1 * SCALE_MS)
+/* the guest may run one transmit fifo ahead of its word clock */
+#define I2S_TX_LEAD         S5L8930_I2S_FIFO_SIZE
+/* half the microphone fifo, ~46 ms at 44.1 khz: more than one host burst */
+#define I2S_MIC_PREFILL     (S5L8930_I2S_RX_FIFO_SIZE / 2)
+#define I2S_BITS_PER_FRAME  64
+#define I2S_MIN_RATE        8000
+#define I2S_MAX_RATE        192000
 #define I2S_TIMER_PERIOD_NS (10 * SCALE_MS)
 
 static bool i2s_com_enabled(S5L8930I2SState *s, hwaddr com)
@@ -131,26 +146,71 @@ static size_t i2s_fifo_move(S5L8930I2SFifo *to, S5L8930I2SFifo *from, size_t len
  * which keeps the receive channel behind the transmit channel as on hardware.
  * running receive on a clock of its own let it overtake transmit, and the
  * speaker then played the fresh microphone samples.
+ *
+ * the host hands over microphone and speaker samples in separate bursts, out of
+ * phase with each other, so the microphone backlog swings around zero; filling
+ * every short moment with silence chopped recordings into grains. the
+ * microphone therefore waits for a backlog of I2S_MIC_PREFILL before it feeds
+ * the clock, and only an actual shortfall makes it wait again.
  */
 static void i2s_rx_clock(S5L8930I2SState *s, size_t len)
 {
-    size_t from_mic;
+    size_t from_mic = 0;
 
     if (!s->rx_on) {
         return;
     }
     len = MIN(len, i2s_fifo_free(&s->rx));
-    from_mic = i2s_fifo_move(&s->rx, &s->mic, QEMU_ALIGN_DOWN(MIN(len, s->mic.len), I2S_FRAME_BYTES));
+    if (s->voice_in && !s->mic_primed && s->mic.len >= I2S_MIC_PREFILL) {
+        s->mic_primed = true;
+    }
+    if (s->mic_primed) {
+        from_mic = i2s_fifo_move(&s->rx, &s->mic,
+                                 QEMU_ALIGN_DOWN(MIN(len, s->mic.len), I2S_FRAME_BYTES));
+        if (from_mic < len) {
+            s->mic_primed = false;
+        }
+    }
     i2s_fifo_put(&s->rx, NULL, len - from_mic);
+}
+
+/* bytes the guest may still push: one fifo ahead of the word clock while it runs */
+static size_t i2s_tx_credit(S5L8930I2SState *s)
+{
+    uint64_t allowed = I2S_TX_LEAD;
+
+    if (s->tx_on) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t frames = muldiv64(MAX(now - s->tx_start_ns, 0), s->rate, NANOSECONDS_PER_SECOND);
+
+        allowed += frames * I2S_FRAME_BYTES;
+    }
+    return allowed > s->tx_pushed ? allowed - s->tx_pushed : 0;
 }
 
 static size_t i2s_dma_push(void *opaque, const uint8_t *buf, size_t len)
 {
     S5L8930I2SState *s = opaque;
-    size_t got = i2s_fifo_put(&s->tx, buf, len);
+    size_t got = MIN(len, i2s_tx_credit(s));
+    size_t free = i2s_fifo_free(&s->tx);
 
+    if (got > free) {
+        size_t over = QEMU_ALIGN_UP(got - free, I2S_FRAME_BYTES);
+
+        i2s_fifo_take(&s->tx, NULL, MIN(over, (size_t)s->tx.len));
+    }
+    got = i2s_fifo_put(&s->tx, buf, got);
+    s->tx_pushed += got;
     i2s_rx_clock(s, got);
     return got;
+}
+
+static void i2s_pace_tick(void *opaque)
+{
+    S5L8930I2SState *s = opaque;
+
+    i2s_kick(s);
+    timer_mod(s->pace_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + I2S_PACE_PERIOD_NS);
 }
 
 static size_t i2s_dma_pull(void *opaque, uint8_t *buf, size_t len)
@@ -163,9 +223,9 @@ static size_t i2s_dma_pull(void *opaque, uint8_t *buf, size_t len)
 /* frames of the sample clock elapsed since *last, advancing *last by exactly that many */
 static uint64_t i2s_clock_frames(S5L8930I2SState *s, int64_t now, int64_t *last)
 {
-    uint64_t frames = muldiv64(now - *last, s->sample_rate, NANOSECONDS_PER_SECOND);
+    uint64_t frames = muldiv64(now - *last, s->rate, NANOSECONDS_PER_SECOND);
 
-    *last += muldiv64(frames, NANOSECONDS_PER_SECOND, s->sample_rate);
+    *last += muldiv64(frames, NANOSECONDS_PER_SECOND, s->rate);
     return frames;
 }
 
@@ -267,6 +327,66 @@ static void i2s_update_source(S5L8930I2SState *s)
     }
 }
 
+static void i2s_mic_open(S5L8930I2SState *s);
+static void i2s_mic_close(S5L8930I2SState *s);
+
+static bool i2s_open_voice(S5L8930I2SState *s)
+{
+    struct audsettings as = {
+        .freq = s->rate,
+        .nchannels = 2,
+        .fmt = AUDIO_FORMAT_S16,
+    };
+
+    /* an open voice is reconfigured in place, so the host stream follows a new rate */
+    s->voice = audio_be_open_out(s->audio_be, s->voice, "s5l8930-i2s", s, i2s_audio_out_cb, &as);
+    return s->voice != NULL;
+}
+
+/* the rate ios programmed for this interface, or the fixed one without a clock word */
+static uint32_t i2s_programmed_rate(S5L8930I2SState *s)
+{
+    uint32_t bclk, rate;
+
+    if (!s->pmgr || !s->rate_reg) {
+        return s->sample_rate;
+    }
+    bclk = s5l8930_pmgr_reg(s->pmgr, s->rate_reg);
+    rate = bclk / I2S_BITS_PER_FRAME;
+    if (rate < I2S_MIN_RATE || rate > I2S_MAX_RATE) {
+        return s->sample_rate;
+    }
+    return rate;
+}
+
+/* called as a stream starts: moves the voices and timers to the programmed rate */
+static void i2s_follow_rate(S5L8930I2SState *s)
+{
+    uint32_t rate = i2s_programmed_rate(s);
+    bool mic = s->voice_in != NULL;
+
+    if (rate == s->rate) {
+        return;
+    }
+    s->rate = rate;
+    if (s->voice) {
+        if (!i2s_open_voice(s)) {
+            warn_report_once("s5l8930-i2s: cannot reopen the host audio voice at %u hz", rate);
+        } else if (s->tx_on) {
+            /* a reopened voice starts idle */
+            audio_be_set_active_out(s->audio_be, s->voice, true);
+        }
+    }
+    if (mic) {
+        i2s_mic_close(s);
+        i2s_mic_open(s);
+    }
+    /* frame counting restarts at the new rate */
+    s->sink_last_ns = s->source_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->tx_start_ns = s->sink_last_ns;
+    s->tx_pushed = s->tx.len;
+}
+
 /* starts or stops draining the transmit fifo to follow txcom */
 static void i2s_update_tx(S5L8930I2SState *s)
 {
@@ -276,7 +396,15 @@ static void i2s_update_tx(S5L8930I2SState *s)
         return;
     }
     s->tx_on = on;
-    if (!on) {
+    if (on) {
+        i2s_follow_rate(s);
+        /* what the fifo took before the start counts against the lead */
+        s->tx_start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        s->tx_pushed = s->tx.len;
+        timer_mod(s->pace_timer, s->tx_start_ns + I2S_PACE_PERIOD_NS);
+    } else {
+        timer_del(s->pace_timer);
+        s->tx_pushed = 0;
         /* a stopped interface drops what it had queued, like the hardware fifo flush */
         i2s_fifo_take(&s->tx, NULL, s->tx.len);
     }
@@ -302,7 +430,7 @@ static void i2s_update_tx(S5L8930I2SState *s)
 static void i2s_mic_open(S5L8930I2SState *s)
 {
     struct audsettings as = {
-        .freq = s->sample_rate,
+        .freq = s->rate,
         .nchannels = 2,
         .fmt = AUDIO_FORMAT_S16,
     };
@@ -325,6 +453,7 @@ static void i2s_mic_close(S5L8930I2SState *s)
         s->voice_in = NULL;
     }
     i2s_fifo_take(&s->mic, NULL, s->mic.len);
+    s->mic_primed = false;
 }
 
 /* starts or stops filling the receive fifo (and the host microphone) to follow rxcom */
@@ -337,6 +466,7 @@ static void i2s_update_rx(S5L8930I2SState *s)
     }
     s->rx_on = on;
     if (on) {
+        i2s_follow_rate(s);
         i2s_mic_open(s);
     } else {
         i2s_mic_close(s);
@@ -447,9 +577,13 @@ static void i2s_init(Object *obj)
 
     memory_region_init_io(&s->iomem, obj, &i2s_ops, s, "s5l8930-i2s", S5L8930_I2S_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
-    s->tx.size = S5L8930_I2S_FIFO_SIZE;
+    /* one fifo of lead plus room for the host to lag a while without drops */
+    s->tx.size = S5L8930_I2S_RX_FIFO_SIZE;
+    s->pace_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, i2s_pace_tick, s);
     s->rx.size = S5L8930_I2S_RX_FIFO_SIZE;
-    s->mic.size = S5L8930_I2S_FIFO_SIZE;
+    /* room for the prefill plus a host burst on top of it */
+    s->mic.size = S5L8930_I2S_RX_FIFO_SIZE;
+
     s->sink_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, i2s_sink_tick, s);
     s->source_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, i2s_source_tick, s);
 }
@@ -458,6 +592,7 @@ static void i2s_finalize(Object *obj)
 {
     S5L8930I2SState *s = S5L8930_I2S(obj);
 
+    timer_free(s->pace_timer);
     timer_free(s->sink_timer);
     timer_free(s->source_timer);
 }
@@ -465,16 +600,11 @@ static void i2s_finalize(Object *obj)
 static void i2s_realize(DeviceState *dev, Error **errp)
 {
     S5L8930I2SState *s = S5L8930_I2S(dev);
-    struct audsettings as = {
-        .freq = s->sample_rate,
-        .nchannels = 2,
-        .fmt = AUDIO_FORMAT_S16,
-    };
-
-    if (!s->sample_rate || s->sample_rate > 192000) {
+    if (s->sample_rate < I2S_MIN_RATE || s->sample_rate > I2S_MAX_RATE) {
         error_setg(errp, "s5l8930-i2s: sample-rate %u out of range", s->sample_rate);
         return;
     }
+    s->rate = s->sample_rate;
     /* only a controller given an audiodev talks to the host; the others run on timers */
     if (!s->audio_be) {
         return;
@@ -482,8 +612,7 @@ static void i2s_realize(DeviceState *dev, Error **errp)
     if (!audio_be_check(&s->audio_be, errp)) {
         return;
     }
-    s->voice = audio_be_open_out(s->audio_be, NULL, "s5l8930-i2s", s, i2s_audio_out_cb, &as);
-    if (!s->voice) {
+    if (!i2s_open_voice(s)) {
         error_setg(errp, "s5l8930-i2s: cannot open the host audio voice");
     }
 }
@@ -511,6 +640,8 @@ static int i2s_post_load(void *opaque, int version_id)
     if (!i2s_fifo_valid(&s->tx) || !i2s_fifo_valid(&s->rx)) {
         return -EINVAL;
     }
+    /* the voices restart at the rate ios last programmed */
+    s->rate = s->sample_rate;
     /* tx_on and rx_on mirror txcom and rxcom; recompute them so voices and timers follow */
     s->tx_on = !i2s_com_enabled(s, I2S_TXCOM);
     s->rx_on = !i2s_com_enabled(s, I2S_RXCOM);
@@ -521,13 +652,14 @@ static int i2s_post_load(void *opaque, int version_id)
 
 static const VMStateDescription i2s_vmstate = {
     .name = TYPE_S5L8930_I2S,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,
     .post_load = i2s_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, S5L8930I2SState, S5L8930_I2S_SIZE / 4),
-        /* the transmit fifo only ever uses its first S5L8930_I2S_FIFO_SIZE bytes */
+        /* versions 2 and 3 used only the first S5L8930_I2S_FIFO_SIZE bytes of the transmit fifo */
         VMSTATE_STATIC_BUFFER(tx.buf, S5L8930I2SState, 2, NULL, 0, S5L8930_I2S_FIFO_SIZE),
+        VMSTATE_BUFFER_START_MIDDLE_V(tx.buf, S5L8930I2SState, S5L8930_I2S_FIFO_SIZE, 4),
         VMSTATE_UINT32_V(tx.head, S5L8930I2SState, 2),
         VMSTATE_UINT32_V(tx.len, S5L8930I2SState, 2),
         VMSTATE_INT64_V(sink_last_ns, S5L8930I2SState, 2),
@@ -542,6 +674,8 @@ static const VMStateDescription i2s_vmstate = {
 static const Property i2s_properties[] = {
     DEFINE_AUDIO_PROPERTIES(S5L8930I2SState, audio_be),
     DEFINE_PROP_UINT32("sample-rate", S5L8930I2SState, sample_rate, 44100),
+    DEFINE_PROP_LINK("pmgr", S5L8930I2SState, pmgr, TYPE_S5L8930_PMGR, S5L8930PMGRState *),
+    DEFINE_PROP_UINT32("rate-reg", S5L8930I2SState, rate_reg, 0),
 };
 
 static void i2s_class_init(ObjectClass *klass, const void *data)

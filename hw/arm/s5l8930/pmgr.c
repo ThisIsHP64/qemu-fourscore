@@ -31,6 +31,14 @@ static int64_t pmgr_now_ns(void)
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
+uint32_t s5l8930_pmgr_reg(S5L8930PMGRState *s, hwaddr offset)
+{
+    if (offset >= S5L8930_PMGR_SIZE || (offset & 3)) {
+        return 0;
+    }
+    return qatomic_read(&s->regs[offset / 4]);
+}
+
 uint64_t s5l8930_pmgr_timebase(S5L8930PMGRState *s)
 {
     return muldiv64(pmgr_now_ns() - s->timebase_start_ns, S5L8930_TIMEBASE_HZ,

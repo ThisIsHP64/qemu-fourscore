@@ -29,6 +29,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930PMGRState, S5L8930_PMGR)
 #define PMGR_GATE_BASE           0x1000
 #define PMGR_GATE_END            0x2000
 /* the timebase, timer and watchdog page, served without the bql (see pmgr.c) */
+#define S5L8930_I2S0_BCLK_REG    0x104
 #define PMGR_TIMER_PAGE          0x2000
 #define PMGR_TIMER_PAGE_SIZE     0x1000
 #define PMGR_TIMER_LO            0x2000
@@ -69,5 +70,7 @@ struct S5L8930PMGRState {
 };
 
 uint64_t s5l8930_pmgr_timebase(S5L8930PMGRState *s);
+/* a stored configuration word, for devices whose clock ios programs in the pmgr */
+uint32_t s5l8930_pmgr_reg(S5L8930PMGRState *s, hwaddr offset);
 
 #endif

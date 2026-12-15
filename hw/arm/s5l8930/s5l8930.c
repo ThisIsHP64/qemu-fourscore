@@ -204,6 +204,11 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
         !object_property_set_str(OBJECT(&s->i2s[0]), "audiodev", s->audiodev, errp)) {
         return;
     }
+    /* ios programs the i2s0 bit clock into pmgr +0x104 (44.1 khz x 64, 22.05 khz for voice control) */
+    if (!object_property_set_link(OBJECT(&s->i2s[0]), "pmgr", OBJECT(&s->pmgr), errp) ||
+        !object_property_set_uint(OBJECT(&s->i2s[0]), "rate-reg", S5L8930_I2S0_BCLK_REG, errp)) {
+        return;
+    }
     for (int i = 0; i < S5L8930_NUM_I2S; i++) {
         if (!s5l8930_map(SYS_BUS_DEVICE(&s->i2s[i]), S5L8930_I2S_BASE(i), errp)) {
             return;

@@ -2158,6 +2158,80 @@ static void test_i2s_cdma_paced_playback(void)
     qtest_quit(qts);
 }
 
+/*
+ * ios programs the i2s0 bit clock into pmgr +0x104 before a stream starts, 64 clocks per stereo
+ * frame; voice control drops it to 22.05 khz. the transmit fifo must then drain at that rate, or
+ * the host plays the session's samples at twice their speed
+ */
+#define PMGR_I2S0_BCLK (0xbf100000 + 0x104)
+
+static void test_i2s_follows_pmgr_bit_clock(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    const uint32_t e0 = AUDIO_RING, e1 = AUDIO_RING + 32;
+
+    qtest_writel(qts, PMGR_I2S0_BCLK, 22050 * 64);
+    audio_entry(qts, e0, e1, 0x303, AUDIO_BUF, 16384);
+    audio_entry(qts, e1, 0, 0, 0, 0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x04, AUDIO_SETTINGS);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x08, I2S_BASE(0) + I2S_TXDATA);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x14, e0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), 0x19);
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 6);
+
+    /* the fifo takes 8 kb at once; the other 8 kb need ~93 ms at 22.05 khz, ~46 ms at 44.1 */
+    qtest_clock_step(qts, 70 * SCALE_MS);
+    g_assert_false(vic_line_raw(qts, AUDIO_IRQ));
+    qtest_clock_step(qts, 50 * SCALE_MS);
+    g_assert_true(vic_line_raw(qts, AUDIO_IRQ));
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 0);
+
+    /* the next stream starts back at 44.1 khz: 8 kb past the fifo drain within 60 ms */
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), qtest_readl(qts, CDMA_CH(AUDIO_CH)) | CDMA_DONE_ACK);
+    qtest_writel(qts, PMGR_I2S0_BCLK, 44100 * 64);
+    audio_entry(qts, e0, e1, 0x303, AUDIO_BUF, 16384);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x14, e0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), 0x19);
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 6);
+    qtest_clock_step(qts, 60 * SCALE_MS);
+    g_assert_true(vic_line_raw(qts, AUDIO_IRQ));
+    qtest_quit(qts);
+}
+
+/*
+ * ios times its input reads from how far the transmit dma has got, so the transfer must move
+ * with the word clock in small steady steps; moving it in host sized bursts made recordings
+ * splice. after one fifo of lead, every millisecond moves about 176 bytes (44.1 khz x 4)
+ */
+static void test_i2s_dma_moves_every_millisecond(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    const uint32_t e0 = AUDIO_RING, e1 = AUDIO_RING + 32;
+    uint32_t last;
+
+    audio_entry(qts, e0, e1, 0x303, AUDIO_BUF, 65536);
+    audio_entry(qts, e1, 0, 0, 0, 0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x04, AUDIO_SETTINGS);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x08, I2S_BASE(0) + I2S_TXDATA);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x14, e0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), 0x19);
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 6);
+
+    /* the lead goes at once */
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(AUDIO_CH) + 0x10), ==, AUDIO_BUF + I2S_FIFO_BYTES);
+    last = AUDIO_BUF + I2S_FIFO_BYTES;
+    for (int ms = 1; ms <= 30; ms++) {
+        uint32_t now;
+
+        qtest_clock_step(qts, SCALE_MS);
+        now = qtest_readl(qts, CDMA_CH(AUDIO_CH) + 0x10);
+        g_assert_cmpuint(now - last, >=, 168);
+        g_assert_cmpuint(now - last, <=, 184);
+        last = now;
+    }
+    qtest_quit(qts);
+}
+
 static void test_i2s_stop_flushes_fifo(void)
 {
     QTestState *qts = qtest_init(N90_ARGS);
@@ -5612,6 +5686,9 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/i2s/running-after-mode-write",
                    test_i2s_running_after_mode_write);
     qtest_add_func("/fourscore-n90/i2s/config-readback", test_i2s_config_readback);
+    qtest_add_func("/fourscore-n90/i2s/follows-pmgr-bit-clock", test_i2s_follows_pmgr_bit_clock);
+    qtest_add_func("/fourscore-n90/i2s/dma-moves-every-millisecond",
+                   test_i2s_dma_moves_every_millisecond);
     qtest_add_func("/fourscore-n90/i2s/cdma-paced-playback", test_i2s_cdma_paced_playback);
     qtest_add_func("/fourscore-n90/i2s/stop-flushes-fifo", test_i2s_stop_flushes_fifo);
     qtest_add_func("/fourscore-n90/i2s/cdma-paced-capture", test_i2s_cdma_paced_capture);
