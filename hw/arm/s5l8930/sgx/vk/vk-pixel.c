@@ -175,24 +175,30 @@ static bool compile_prog(SGXVkProgCache *c, Prog *p, char *err, size_t errlen)
 }
 
 /*
- * builds the pipeline at once when its spir-v is on disk: the driver takes well under a millisecond then, so
- * the draw asking for it can use it in this render instead of falling back to the cpu. false when the module
- * is not cached, *ok tells whether the pipeline was built
+ * builds the pipeline at once when its spir-v is on disk and the driver holds its compiled form, so the draw
+ * asking for it can use it in this render instead of falling back to the cpu. a pipeline the driver would have
+ * to compile goes to the compile threads like an uncached one: on a render it holds the guest's job past the
+ * kext's hang check. false when nothing was settled here, *ok tells whether the pipeline was built
  */
 static bool build_cached(SGXVkProgCache *c, Prog *p, bool *ok)
 {
     uint32_t *spv = NULL;
     size_t nwords = 0;
-    char err[512];
+    char err[512] = "";
+    SGXVkCachedBuild r;
 
     if (!spv_load(c, p->src, &spv, &nwords)) {
         return false;
     }
-    *ok = sgx_vk_pipeline_init(c->vk, &p->pipe, spv, nwords, PX_NBUFFERS, RASTER_PUSH, err, sizeof(err));
+    r = sgx_vk_pipeline_init_cached(c->vk, &p->pipe, spv, nwords, PX_NBUFFERS, RASTER_PUSH, err, sizeof(err));
+    free(spv);
+    if (r == SGX_VK_PIPE_NEEDS_COMPILE) {
+        return false;
+    }
+    *ok = r == SGX_VK_PIPE_BUILT;
     if (!*ok) {
         fprintf(stderr, "sgx gpu: pipeline %016" PRIx64 " failed: %s\n", p->hash, err);
     }
-    free(spv);
     return true;
 }
 

@@ -597,8 +597,9 @@ bool sgx_vk_compile_opt(SGXVk *vk, const char *name, const char *glsl, bool opti
     return ok;
 }
 
-bool sgx_vk_pipeline_init(SGXVk *vk, SGXVkPipeline *p, const uint32_t *spv, size_t nwords, uint32_t nbuffers,
-                          uint32_t push_size, char *err, size_t errlen)
+/* VK_PIPELINE_COMPILE_REQUIRED leaves err empty and nothing built; any other failure says why in err */
+static VkResult pipeline_create(SGXVk *vk, SGXVkPipeline *p, const uint32_t *spv, size_t nwords, uint32_t nbuffers,
+                                uint32_t push_size, VkPipelineCreateFlags flags, char *err, size_t errlen)
 {
     VkDescriptorSetLayoutBinding bind[SGX_VK_MAX_BINDINGS];
     VkShaderModule module = VK_NULL_HANDLE;
@@ -606,7 +607,8 @@ bool sgx_vk_pipeline_init(SGXVk *vk, SGXVkPipeline *p, const uint32_t *spv, size
 
     memset(p, 0, sizeof(*p));
     if (nbuffers > SGX_VK_MAX_BINDINGS) {
-        return fail(err, errlen, "%u bindings is more than %u", nbuffers, SGX_VK_MAX_BINDINGS);
+        fail(err, errlen, "%u bindings is more than %u", nbuffers, SGX_VK_MAX_BINDINGS);
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     for (uint32_t i = 0; i < nbuffers; i++) {
         bind[i] = (VkDescriptorSetLayoutBinding){
@@ -646,6 +648,7 @@ bool sgx_vk_pipeline_init(SGXVk *vk, SGXVkPipeline *p, const uint32_t *spv, size
     if (res == VK_SUCCESS) {
         VkComputePipelineCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .flags = flags,
             .stage = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 .stage = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -660,11 +663,38 @@ bool sgx_vk_pipeline_init(SGXVk *vk, SGXVkPipeline *p, const uint32_t *spv, size
     }
     if (res != VK_SUCCESS) {
         sgx_vk_pipeline_destroy(vk, p);
-        return fail(err, errlen, "creating a compute pipeline: %d", res);
+        if (res != VK_PIPELINE_COMPILE_REQUIRED) {
+            fail(err, errlen, "creating a compute pipeline: %d", res);
+        }
+        return res;
     }
     p->nbuffers = nbuffers;
     p->push_size = push_size;
-    return true;
+    return VK_SUCCESS;
+}
+
+bool sgx_vk_pipeline_init(SGXVk *vk, SGXVkPipeline *p, const uint32_t *spv, size_t nwords, uint32_t nbuffers,
+                          uint32_t push_size, char *err, size_t errlen)
+{
+    return pipeline_create(vk, p, spv, nwords, nbuffers, push_size, 0, err, errlen) == VK_SUCCESS;
+}
+
+SGXVkCachedBuild sgx_vk_pipeline_init_cached(SGXVk *vk, SGXVkPipeline *p, const uint32_t *spv, size_t nwords,
+                                             uint32_t nbuffers, uint32_t push_size, char *err, size_t errlen)
+{
+    VkResult res;
+
+    /* without the device's word that it will not compile, only a compile thread may build the pipeline */
+    if (!vk->info.cache_control) {
+        memset(p, 0, sizeof(*p));
+        return SGX_VK_PIPE_NEEDS_COMPILE;
+    }
+    res = pipeline_create(vk, p, spv, nwords, nbuffers, push_size,
+                          VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, err, errlen);
+    if (res == VK_SUCCESS) {
+        return SGX_VK_PIPE_BUILT;
+    }
+    return res == VK_PIPELINE_COMPILE_REQUIRED ? SGX_VK_PIPE_NEEDS_COMPILE : SGX_VK_PIPE_FAILED;
 }
 
 void sgx_vk_pipeline_destroy(SGXVk *vk, SGXVkPipeline *p)
@@ -852,7 +882,12 @@ static bool open_device(SGXVk *vk, char *err, size_t errlen)
                                                .pNext = &p12 };
     VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p11 };
     float prio = 1.0f;
-    const char *exts[] = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME };
+    const char *exts[2] = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME };
+    uint32_t nexts = 1;
+    VkPhysicalDevicePipelineCreationCacheControlFeatures cc = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES,
+    };
+    VkPhysicalDeviceFeatures2 feats2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &cc };
     VkResult res;
 
     vkGetPhysicalDeviceProperties(vk->phys, &props);
@@ -869,6 +904,14 @@ static bool open_device(SGXVk *vk, char *err, size_t errlen)
     vk->info.quad_compute = (p11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
                             (p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);
     vk->queue_family = compute_family(vk->phys);
+    /* the instance is vulkan 1.2, so cache control comes from its extension rather than 1.3 core */
+    if (has_extension(vk->phys, VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME)) {
+        vkGetPhysicalDeviceFeatures2(vk->phys, &feats2);
+        vk->info.cache_control = cc.pipelineCreationCacheControl;
+    }
+    if (vk->info.cache_control) {
+        exts[nexts++] = VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME;
+    }
 
     VkPhysicalDeviceFeatures enable = { .shaderFloat64 = feats.shaderFloat64, .shaderInt64 = feats.shaderInt64 };
     VkDeviceQueueCreateInfo qi = {
@@ -881,7 +924,8 @@ static bool open_device(SGXVk *vk, char *err, size_t errlen)
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qi,
-        .enabledExtensionCount = 1,
+        .pNext = vk->info.cache_control ? &cc : NULL,
+        .enabledExtensionCount = nexts,
         .ppEnabledExtensionNames = exts,
         .pEnabledFeatures = &enable,
     };

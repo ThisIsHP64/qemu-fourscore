@@ -219,8 +219,11 @@ static bool render_both(RenderFn fn, const SGXRenderJob *job, const SGXMem *mem,
     g_assert_cmpuint(gs.skipped_draws, ==, stats->skipped_draws);
     g_assert_cmpuint(gs.draws, ==, stats->draws);
     g_assert_cmpuint(gs.pixels, ==, stats->pixels);
+    /* a render that does not wait for compiles may leave draws to the cpu, by design */
     if (!gpu->test_flags) {
-        g_assert_cmpuint(gs.cpu_fallback_draws, ==, 0);
+        if (gpu->wait) {
+            g_assert_cmpuint(gs.cpu_fallback_draws, ==, 0);
+        }
         g_assert_cmpuint(gs.gpu_reruns, ==, 0);
     }
     if (fb) {
@@ -1213,8 +1216,11 @@ static void remove_tree(const char *path)
     g_rmdir(path);
 }
 
-/* a later run that finds its spir-v on disk builds the pipelines at once, so even without waiting no draw
- * falls back to the cpu */
+/*
+ * a run that does not wait never builds a pipeline the driver would have to compile on the render's thread:
+ * with the modules on disk from an earlier run, each draw runs on the gpu or falls back to the cpu with the
+ * same picture, and once the compiles are done every draw runs on the gpu
+ */
 static void test_gpu_cached_no_wait(void)
 {
     g_autofree char *dir = g_dir_make_tmp("sgx-vk-XXXXXX", NULL);
@@ -1236,9 +1242,19 @@ static void test_gpu_cached_no_wait(void)
         /* the first run waits so the modules reach the disk; the second starts with nothing in memory */
         sgx_vk_pixel_set_wait(gpu, run == 0);
         f = syn_layered(0, &stats);
-        g_assert_cmpuint(stats.gpu_draws, ==, stats.draws);
-        g_assert_cmpuint(stats.cpu_fallback_draws, ==, 0);
+        g_assert_cmpuint(stats.gpu_draws + stats.cpu_fallback_draws, ==, stats.draws);
+        if (run == 0) {
+            g_assert_cmpuint(stats.cpu_fallback_draws, ==, 0);
+        }
         g_free(f);
+        if (run == 1) {
+            /* the compile threads finish what the first render queued; waiting now only blocks on those */
+            sgx_vk_pixel_set_wait(gpu, true);
+            f = syn_layered(0, &stats);
+            g_assert_cmpuint(stats.gpu_draws, ==, stats.draws);
+            g_assert_cmpuint(stats.cpu_fallback_draws, ==, 0);
+            g_free(f);
+        }
         sgx_vk_pixel_free(gpu);
     }
     gpu = keep;

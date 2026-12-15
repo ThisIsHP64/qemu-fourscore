@@ -100,6 +100,51 @@ static void test_batch_order(void)
     sgx_vk_free(vk);
 }
 
+/*
+ * a cache-only build either builds a whole pipeline or leaves nothing behind, and never compiles: the driver
+ * may answer that a compile is required at any time (lavapipe always does), so only that contract is checked,
+ * and that a device without cache control is never asked
+ */
+static void test_cached_build(void)
+{
+    char err[256] = "";
+    SGXVk *vk = open_vk();
+    SGXVkPipeline full, cached;
+    SGXVkCachedBuild r;
+    uint32_t *spv;
+    size_t nwords;
+
+    if (!vk) {
+        return;
+    }
+    g_assert_true(sgx_vk_compile(vk, "add", add_glsl, &spv, &nwords, err, sizeof(err)));
+    r = sgx_vk_pipeline_init_cached(vk, &cached, spv, nwords, 1, 8, err, sizeof(err));
+    g_assert_cmpint(r, !=, SGX_VK_PIPE_FAILED);
+    if (r == SGX_VK_PIPE_BUILT) {
+        g_assert_true(cached.pipe != VK_NULL_HANDLE);
+    } else {
+        g_assert_true(cached.pipe == VK_NULL_HANDLE && cached.layout == VK_NULL_HANDLE);
+    }
+    sgx_vk_pipeline_destroy(vk, &cached);
+
+    g_assert_true(sgx_vk_pipeline_init(vk, &full, spv, nwords, 1, 8, err, sizeof(err)));
+    r = sgx_vk_pipeline_init_cached(vk, &cached, spv, nwords, 1, 8, err, sizeof(err));
+    if (!sgx_vk_info(vk)->cache_control) {
+        g_assert_cmpint(r, ==, SGX_VK_PIPE_NEEDS_COMPILE);
+    }
+    if (r == SGX_VK_PIPE_BUILT) {
+        g_assert_true(cached.pipe != VK_NULL_HANDLE && cached.nbuffers == 1 && cached.push_size == 8);
+    } else {
+        g_assert_cmpint(r, ==, SGX_VK_PIPE_NEEDS_COMPILE);
+        g_assert_true(cached.pipe == VK_NULL_HANDLE && cached.layout == VK_NULL_HANDLE);
+    }
+    g_assert_cmpstr(err, ==, "");
+    sgx_vk_pipeline_destroy(vk, &cached);
+    sgx_vk_pipeline_destroy(vk, &full);
+    g_free(spv);
+    sgx_vk_free(vk);
+}
+
 /* uploads larger than the staging ring grow it; many small ones that fill it flush the batch on the way */
 static void test_staging_growth(void)
 {
@@ -195,5 +240,6 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/vk/staging-growth", test_staging_growth);
     g_test_add_func("/sgx/vk/errors", test_errors);
     g_test_add_func("/sgx/vk/pipeline-cache", test_pipeline_cache);
+    g_test_add_func("/sgx/vk/cached-build", test_cached_build);
     return g_test_run();
 }

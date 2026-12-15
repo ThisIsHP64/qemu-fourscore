@@ -44,6 +44,7 @@ typedef struct SGXVkInfo {
     bool preserve32;     /* signed zeros, infinities and nans kept in f32 maths on request */
     bool preserve64;
     bool denorm32;       /* f32 denormals kept on request */
+    bool cache_control;  /* pipelines can be built on condition that the driver need not compile them */
 } SGXVkInfo;
 
 /*
@@ -70,6 +71,19 @@ bool sgx_vk_compile_opt(SGXVk *vk, const char *name, const char *glsl, bool opti
                         size_t *nwords, char *err, size_t errlen);
 bool sgx_vk_pipeline_init(SGXVk *vk, SGXVkPipeline *p, const uint32_t *spv, size_t nwords, uint32_t nbuffers,
                           uint32_t push_size, char *err, size_t errlen);
+
+typedef enum SGXVkCachedBuild {
+    SGX_VK_PIPE_BUILT,          /* the driver had the compiled pipeline and built it */
+    SGX_VK_PIPE_NEEDS_COMPILE,  /* building would compile, or the device cannot tell: nothing was built */
+    SGX_VK_PIPE_FAILED,         /* the device refused the pipeline, the reason is in err */
+} SGXVkCachedBuild;
+
+/*
+ * builds the pipeline only when the driver's caches already hold it, so the caller's thread never waits for
+ * a driver compile, which takes seconds for a large shader whenever a driver update has emptied the caches
+ */
+SGXVkCachedBuild sgx_vk_pipeline_init_cached(SGXVk *vk, SGXVkPipeline *p, const uint32_t *spv, size_t nwords,
+                                             uint32_t nbuffers, uint32_t push_size, char *err, size_t errlen);
 void sgx_vk_pipeline_destroy(SGXVk *vk, SGXVkPipeline *p);
 
 /*

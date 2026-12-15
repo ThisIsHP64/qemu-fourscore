@@ -120,6 +120,8 @@
 /* the largest frame the renderer accepts (the iphone 4 panel is 640 x 960) and how many failures are logged */
 #define SGX_RENDER_MAX_DIM      2048u
 #define SGX_RENDER_LOG_LIMIT    8
+/* a render this long (microseconds) is logged with its time split, since longer ones make the kext call the core hung */
+#define SGX_SLOW_RENDER_US      100000
 /* decoded texture bytes kept between renders: a few screens of full size layers */
 #define SGX_TEX_STORE_LIMIT     (256u << 20)
 
@@ -378,6 +380,26 @@ static void sgx_render_failed(S5L8930SGXState *s, const char *why)
 }
 
 /*
+ * a render that holds the worker long enough for the kext to call the core hung, with where its time went,
+ * so a stall can be traced to the stage (and the device) that caused it
+ */
+static void sgx_note_slow_render(S5L8930SGXState *s, const SGXRenderJob *job, const SGXRenderStats *st,
+                                 int64_t us)
+{
+    if (us < SGX_SLOW_RENDER_US || s->slow_renders++ >= SGX_RENDER_LOG_LIMIT) {
+        return;
+    }
+    info_report("s5l8930-sgx535: render %u took %" PRId64 " ms on a %ux%u target: front %" PRIu64
+                " pixel %" PRIu64 " (gpu %" PRIu64 ": plan %" PRIu64 " save %" PRIu64 " copy %" PRIu64
+                " wait %" PRIu64 ") io %" PRIu64 " ms; %u draws, %u on the gpu, %u fallback, %u reruns, "
+                "%u pixels",
+                s->renders, us / 1000, sgx_job_frame_width(job), sgx_job_frame_height(job),
+                st->front_us / 1000, st->pixel_us / 1000, st->gpu_us / 1000, st->plan_us / 1000,
+                st->save_us / 1000, st->copy_us / 1000, st->wait_us / 1000, st->io_us / 1000, st->draws,
+                st->gpu_draws, st->cpu_fallback_draws, st->gpu_reruns, st->pixels);
+}
+
+/*
  * draws a render or transfer packet into its target surface with the software renderer. the job completes
  * either way: a packet that cannot be drawn only costs the picture, never the guest's stamps.
  */
@@ -416,6 +438,7 @@ static void sgx_render_packet(S5L8930SGXState *s, SGXCommand *c, uint32_t packet
     } else if (!ended || stats.errors) {
         sgx_render_failed(s, stats.errors ? stats.last_error : "vdm stream not walked to its end");
     }
+    sgx_note_slow_render(s, &job, &stats, g_get_monotonic_time() - start);
     s->render_us += g_get_monotonic_time() - start;
     s->gpu_us += stats.gpu_us;
     s->front_us += stats.front_us;
@@ -796,6 +819,7 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->draws = 0;
     s->draws_skipped = 0;
     s->render_errors = 0;
+    s->slow_renders = 0;
     s->render_us = 0;
     s->gpu_us = 0;
     s->front_us = 0;

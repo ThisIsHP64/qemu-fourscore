@@ -44,6 +44,7 @@ struct S5L8930SGXState {
     uint32_t draws;
     uint32_t draws_skipped;
     uint32_t render_errors;
+    uint32_t slow_renders;  /* renders logged as slow, so a stalling scene does not flood the log */
     uint64_t render_us;
     bool render;
     uint32_t render_threads;
