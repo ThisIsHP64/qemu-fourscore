@@ -139,6 +139,15 @@ if have_block
   tests += {'test-crypto-pbkdf': [io]}
 endif
 
+if is_variable('vxd_avcodec')
+  tests += {
+    'test-vxd-h264': ['../../hw/arm/s5l8930/vxd/h264-headers.c', '../../hw/arm/s5l8930/vxd/decode.c',
+                      vxd_avcodec],
+    'test-vxd-render': ['../../hw/arm/s5l8930/vxd/h264-headers.c', '../../hw/arm/s5l8930/vxd/decode.c',
+                        vxd_avcodec, qom],
+  }
+endif
+
 if is_variable('sgx_vulkan_found') and sgx_vulkan_found
   tests += {
     'test-sgx-vk': ['../../hw/arm/s5l8930/sgx/vk/vk-context.c', '../../hw/arm/s5l8930/sgx/vk/vk-pixel.c',

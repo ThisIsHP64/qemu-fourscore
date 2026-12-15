@@ -382,6 +382,33 @@ static void test_rotation(void)
         memset(back, 0, fw * fh * 4);
         g_assert_true(sgx_pbe_surface_load(&mem, words, fw, fh, 0, fh, back, NULL));
         g_assert_cmpint(memcmp(back, frame, fw * fh * 4), ==, 0);
+
+        /* a store of some frame rows writes exactly those pixels and nothing around them */
+        memset(surface, 0, SIZE);
+        g_assert_true(sgx_pbe_surface_store(&mem, words, fw, fh, 3, 8, frame, NULL));
+        {
+            uint32_t written = 0;
+
+            for (uint32_t i = 0; i < SIZE / 4; i++) {
+                uint32_t v;
+
+                memcpy(&v, surface + i * 4, 4);
+                if (v) {
+                    uint32_t fy = (v & 0xffffff) / fw;
+
+                    g_assert_cmpuint(fy, >=, 3);
+                    g_assert_cmpuint(fy, <, 8);
+                    written++;
+                }
+            }
+            g_assert_cmpuint(written, ==, 5 * fw);
+        }
+        /* and a load of some rows reads only those */
+        memset(back, 0, fw * fh * 4);
+        g_assert_true(sgx_pbe_surface_load(&mem, words, fw, fh, 3, 8, back, NULL));
+        g_assert_cmpint(memcmp(back + 3 * fw, frame + 3 * fw, 5 * fw * 4), ==, 0);
+        g_assert_cmphex(back[2 * fw], ==, 0);
+        g_assert_cmphex(back[8 * fw], ==, 0);
     }
     g_free(surface);
     g_free(frame);

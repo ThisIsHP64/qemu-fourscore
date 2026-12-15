@@ -22,8 +22,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE)
 #define S5L8930_CLCD_SIZE         0x2000
 #define S5L8930_CLCD_REGS         (S5L8930_CLCD_SIZE / 4)
 
-/* room for a few packets of the largest kind the ios driver sends (27 address and value pairs) */
-#define S5L8930_DISPLAYPIPE_FIFO_WORDS 256
+/*
+ * room for two packets of the largest size a header can name (1023 words); during video the driver sends
+ * 546 word packets, and a packet that does not fit is lost along with the window update in it
+ */
+#define S5L8930_DISPLAYPIPE_FIFO_WORDS 2048
 
 /* the iphone 4 retina panel */
 #define N90_PANEL_WIDTH   640

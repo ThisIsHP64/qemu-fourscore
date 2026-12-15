@@ -67,6 +67,8 @@ static void s5l8930_init(Object *obj)
     object_initialize_child(obj, "cdma", &s->cdma, TYPE_S5L8930_CDMA);
     object_initialize_child(obj, "fmi", &s->fmi, TYPE_S5L8930_FMI);
     object_initialize_child(obj, "sgx", &s->sgx, TYPE_S5L8930_SGX);
+    object_initialize_child(obj, "vxd", &s->vxd, TYPE_S5L8930_VXD);
+    object_initialize_child(obj, "m2scaler", &s->m2scaler, TYPE_S5L8930_M2SCALER);
     object_property_add_alias(obj, "nand-drive", OBJECT(&s->fmi), "drive");
     object_property_add_alias(obj, "preset-clocks", OBJECT(&s->pmgr), "preset-clocks");
     for (int i = 0; i < S5L8930_NUM_SPI; i++) {
@@ -180,6 +182,11 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
     }
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->sgx), 0, s5l8930_irq(s, S5L8930_SGX_IRQ));
 
+    if (!s5l8930_map(SYS_BUS_DEVICE(&s->vxd), S5L8930_VXD_BASE, errp)) {
+        return;
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->vxd), 0, s5l8930_irq(s, S5L8930_VXD_IRQ));
+
     for (int i = 0; i < S5L8930_NUM_SPI; i++) {
         if (!s5l8930_map(SYS_BUS_DEVICE(&s->spi[i]), S5L8930_SPI_BASE(i), errp)) {
             return;
@@ -223,6 +230,13 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
         return;
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->displaypipe), 1, S5L8930_CLCD_BASE);
+    object_property_set_link(OBJECT(&s->m2scaler), "dart",
+                             OBJECT(&s->dart[S5L8930_CLCD_DART]), &error_abort);
+    qdev_prop_set_uint32(DEVICE(&s->m2scaler), "dart-sid", S5L8930_M2SCALER_DART_SID);
+    if (!s5l8930_map(SYS_BUS_DEVICE(&s->m2scaler), S5L8930_M2SCALER_BASE, errp)) {
+        return;
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->m2scaler), 0, s5l8930_irq(s, S5L8930_M2SCALER_IRQ));
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->displaypipe), 0,
                        s5l8930_irq(s, S5L8930_DISPLAYPIPE_IRQ));
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->displaypipe), 1,

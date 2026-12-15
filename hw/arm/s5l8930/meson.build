@@ -31,6 +31,11 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
   'iop.c',
   'sgx535.c',
   'sgx535-dump.c',
+  'm2scaler.c',
+  'vxd375.c',
+  'vxd375-dump.c',
+  'vxd375-render.c',
+  'vxd/h264-headers.c',
   'sgx/job.c',
   'sgx/pbe.c',
   'sgx/pds-exec.c',
@@ -48,6 +53,15 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
   'sgx/usse-int.c',
   'sgx/usse-flow.c',
 ), png])
+
+# host decoding for the vxd375 video decoder: built when libavcodec is found, else the core still
+# answers every picture but leaves the output surfaces untouched. tests/unit uses vxd_avcodec too
+vxd_avcodec = declare_dependency()
+vxd_avcodec_libs = [dependency('libavcodec', required: false), dependency('libavutil', required: false)]
+if vxd_avcodec_libs[0].found() and vxd_avcodec_libs[1].found()
+  vxd_avcodec = declare_dependency(dependencies: vxd_avcodec_libs, compile_args: ['-DCONFIG_VXD_AVCODEC'])
+endif
+arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files('vxd/decode.c'), vxd_avcodec])
 
 # gpu pixel stage of the sgx535 renderer: built when vulkan and shaderc are both found, else the renderer
 # stays on the cpu. tests/unit uses sgx_vulkan too

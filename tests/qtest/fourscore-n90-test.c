@@ -2877,6 +2877,32 @@ static void test_displaypipe_fifo_plain_header(void)
 }
 
 /* a malformed packet is dropped whole, completes its swap and does not desynchronise the next header */
+/*
+ * during video the driver sends 546 word packets (273 register writes); one that size must land whole,
+ * since a dropped packet loses the window update with it
+ */
+static void test_displaypipe_fifo_large_packet(void)
+{
+    uint32_t words[546];
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    for (unsigned i = 0; i < G_N_ELEMENTS(words) / 2; i++) {
+        /* fill registers of the video block, then the window stride last */
+        words[2 * i] = 0x00010000 | (0x3100 + 4 * i);
+        words[2 * i + 1] = 0x1000 + i;
+    }
+    words[G_N_ELEMENTS(words) - 2] = 0x00010000 | (DP_WIN_A + DP_WIN_STRIDE);
+    words[G_N_ELEMENTS(words) - 1] = 0x2800;
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    dp_fifo_send(qts, 7, words, G_N_ELEMENTS(words));
+    dp_fifo_commit(qts);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_FIFO_TOKEN), ==, 7);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + 0x3100), ==, 0x1000);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + 0x3100 + 4 * 271), ==, 0x1000 + 271);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_STRIDE), ==, 0x2800);
+    qtest_quit(qts);
+}
+
 static void test_displaypipe_fifo_bad_packets(void)
 {
     const uint32_t odd[] = { 0x00010000 | (DP_WIN_A + DP_WIN_ADDR), 0x1234, 0x00010000 };
@@ -2989,6 +3015,269 @@ static void test_dart_unmapped_is_black(void)
     /* a zero second level word is an unmapped page */
     qtest_writel(qts, DART_L2_TABLE, 0);
     g_assert_cmphex(dp_first_red(qts), ==, 0);
+    qtest_quit(qts);
+}
+
+/* -------------------------------------------------------- video plane */
+
+/*
+ * the display pipe's yuv plane (0x3000 block) draws a two plane 4:2:0 picture under the windows, with
+ * the guest's own offsets and matrix: the path upright video takes to the panel
+ */
+#define DP_VID_OFFSETS      0x3020
+#define DP_VID_MATRIX       0x3024
+#define DP_VID_CTRL         0x3070
+#define DP_VID_LUMA         0x307c
+#define DP_VID_CHROMA       0x3080
+#define DP_VID_LUMA_PITCH   0x3088
+#define DP_VID_CHROMA_PITCH 0x308c
+#define DP_VID_SRC_SIZE     0x3094
+#define DP_VID_DST_SIZE     0x309c
+#define DP_VID_DST_CORNER   0x30a0
+#define DP_VID_LUMA_ADDR    0x5f000000ULL
+#define DP_VID_CHROMA_ADDR  0x5f001000ULL
+
+static void test_displaypipe_video_plane(void)
+{
+    /* the bt.601 video range matrix the driver loads, rows r, g, b by columns y, cb, cr in 4.12 */
+    static const uint32_t matrix[9] = { 0x12a1, 0, 0x1989, 0x12a1, 0xf9bc, 0xf2fe, 0x12a1, 0x2046, 0 };
+    /* a 2x2 picture: white, black over grey, grey; neutral chroma */
+    static const uint8_t luma[] = { 235, 16, 0, 0, 126, 126 };
+    static const uint8_t chroma[] = { 128, 128 };
+    QTestState *qts = qtest_init(N90_ARGS);
+    g_autofree uint8_t *ppm = NULL;
+    const uint8_t *rgb;
+    gsize len;
+
+    qtest_memwrite(qts, DP_VID_LUMA_ADDR, luma, 2);
+    qtest_memwrite(qts, DP_VID_LUMA_ADDR + 0x40, luma + 4, 2);
+    qtest_memwrite(qts, DP_VID_CHROMA_ADDR, chroma, sizeof(chroma));
+    for (unsigned i = 0; i < 9; i++) {
+        qtest_writel(qts, DISPLAYPIPE_BASE + DP_VID_MATRIX + 4 * i, matrix[i]);
+    }
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_VID_OFFSETS, 0xf0808000);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_VID_LUMA, DP_VID_LUMA_ADDR);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_VID_CHROMA, DP_VID_CHROMA_ADDR);
+    /* the low six bits of the pitches are flags */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_VID_LUMA_PITCH, 0x40 | 2);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_VID_CHROMA_PITCH, 0x40);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_VID_SRC_SIZE, (2u << 16) | 2);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_VID_DST_SIZE, (2u << 16) | 2);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_VID_DST_CORNER, (1u << 16) | 1);
+    /* everything programmed but the plane off: black panel */
+    g_assert_cmphex(dp_first_red(qts), ==, 0);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_VID_CTRL, 0x101);
+    dp_dump(qts, &ppm, &len);
+    rgb = ppm + strlen(DP_PPM_HEADER);
+    g_assert_cmphex(rgb[0], ==, 0);
+    g_assert_cmphex(rgb[(640 + 1) * 3], ==, 0xff);
+    g_assert_cmphex(rgb[(640 + 1) * 3 + 1], ==, 0xff);
+    g_assert_cmphex(rgb[(640 + 1) * 3 + 2], ==, 0xff);
+    g_assert_cmphex(rgb[(640 + 2) * 3], ==, 0);
+    g_assert_cmphex(rgb[(2 * 640 + 1) * 3], ==, 0x80);
+    g_assert_cmphex(rgb[(2 * 640 + 2) * 3 + 2], ==, 0x80);
+    g_assert_cmphex(rgb[(640 + 3) * 3], ==, 0);
+    qtest_quit(qts);
+}
+
+/* ------------------------------------------------------------ m2 scaler */
+
+/*
+ * the m2 scaler blits one surface into another through stream 2 of dart2, converting yuv to bgra
+ * with the guest's matrix and scaling between the two sizes
+ */
+#define M2S_BASE            0x89300000ULL
+#define M2S_CONTROL         0x04
+#define M2S_ENABLE          0x08
+#define M2S_INT_STATUS      0x0c
+#define M2S_SRC_FORMAT      0x10
+#define M2S_SRC_PLANE0      0x14
+#define M2S_SRC_PLANE1      0x18
+#define M2S_SRC_PITCH       0x1c
+#define M2S_SRC_SIZE        0x24
+#define M2S_DST_FORMAT      0x30
+#define M2S_DST_PLANE0      0x34
+#define M2S_DST_PITCH       0x3c
+#define M2S_DST_SIZE        0x40
+#define M2S_TRANSFORM       0x58
+#define M2S_MATRIX          0x220
+#define M2S_IRQ             11
+#define M2S_SRC_ADDR        0x5f000000ULL
+#define M2S_DST_ADDR        0x5f010000ULL
+
+static uint32_t m2s_counter(QTestState *qts, const char *name)
+{
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': { 'path': %s, "
+                           "'property': %s } }", SOC_PATH "/m2scaler", name);
+    uint32_t v;
+
+    g_assert(qdict_haskey(rsp, "return"));
+    v = qdict_get_int(rsp, "return");
+    qobject_unref(rsp);
+    return v;
+}
+
+/* starts a job with the given control flags and waits until the worker has completed it, the jobs counter at n */
+static void m2s_go(QTestState *qts, uint32_t control, uint32_t n)
+{
+    qtest_writel(qts, M2S_BASE + M2S_CONTROL, control | 1);
+    for (int i = 0; i < 5000 && m2s_counter(qts, "jobs") < n; i++) {
+        g_usleep(1000);
+    }
+    g_assert_cmpuint(m2s_counter(qts, "jobs"), ==, n);
+}
+
+static void test_m2scaler_reset(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* step 1: the reset bit clears itself; the driver polls it with a byte read */
+    qtest_writel(qts, M2S_BASE + M2S_CONTROL, 2);
+    g_assert_cmphex(qtest_readb(qts, M2S_BASE + M2S_CONTROL), ==, 0);
+    /* step 2: the driver waits for bit 0 of 0x10 to read back set */
+    qtest_writel(qts, M2S_BASE + M2S_SRC_FORMAT, 1);
+    g_assert_cmphex(qtest_readl(qts, M2S_BASE + M2S_SRC_FORMAT) & 1, ==, 1);
+    g_assert_cmphex(qtest_readl(qts, M2S_BASE + M2S_INT_STATUS), ==, 0);
+    qtest_quit(qts);
+}
+
+/* a 2x2 nv12 picture to 2x2 or 4x4 bgra, video range bt.601, as the movie player programs it */
+static void m2s_program(QTestState *qts, uint32_t src, uint32_t dst, uint32_t dst_w, uint32_t dst_h)
+{
+    static const uint32_t matrix[9] = { 0x254, 0, 0x331, 0x254, 0xf38, 0xe60, 0x254, 0x409, 0 };
+
+    for (unsigned i = 0; i < 9; i++) {
+        qtest_writel(qts, M2S_BASE + M2S_MATRIX + 4 * i, matrix[i]);
+    }
+    qtest_writel(qts, M2S_BASE + M2S_SRC_FORMAT, 0);
+    qtest_writel(qts, M2S_BASE + M2S_SRC_PLANE0, src);
+    qtest_writel(qts, M2S_BASE + M2S_SRC_PLANE1, src + 0x1000);
+    qtest_writel(qts, M2S_BASE + M2S_SRC_PITCH, (0x40u << 16) | 0x40);
+    qtest_writel(qts, M2S_BASE + M2S_SRC_SIZE, (2u << 16) | 2);
+    qtest_writel(qts, M2S_BASE + M2S_DST_FORMAT, 6);
+    qtest_writel(qts, M2S_BASE + M2S_DST_PLANE0, dst);
+    qtest_writel(qts, M2S_BASE + M2S_DST_PITCH, (0x40u << 16) | 0x40);
+    qtest_writel(qts, M2S_BASE + M2S_DST_SIZE, (dst_w << 16) | dst_h);
+    qtest_writel(qts, M2S_BASE + M2S_ENABLE, 1);
+}
+
+static void m2s_write_source(QTestState *qts, uint64_t src)
+{
+    static const uint8_t row0[] = { 235, 16 }, row1[] = { 126, 126 }, chroma[] = { 128, 128 };
+
+    qtest_memwrite(qts, src, row0, sizeof(row0));
+    qtest_memwrite(qts, src + 0x40, row1, sizeof(row1));
+    qtest_memwrite(qts, src + 0x1000, chroma, sizeof(chroma));
+}
+
+static void test_m2scaler_job(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    m2s_write_source(qts, M2S_SRC_ADDR);
+    m2s_program(qts, M2S_SRC_ADDR, M2S_DST_ADDR, 2, 2);
+    /* bit 9 asks for the video range black level to come off luma */
+    m2s_go(qts, (1u << 9), 1);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR + 4), ==, 0xff000000);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR + 0x100), ==, 0xff808080);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR + 0x104), ==, 0xff808080);
+    /* the start bit does not stay set; the done bit raises irq 11 until written back */
+    g_assert_cmphex(qtest_readl(qts, M2S_BASE + M2S_CONTROL) & 1, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, M2S_BASE + M2S_INT_STATUS), ==, 1);
+    g_assert_cmphex(vic_read(qts, 0, VIC_RAWINTR) & BIT(M2S_IRQ), ==, BIT(M2S_IRQ));
+    qtest_writel(qts, M2S_BASE + M2S_INT_STATUS, 1);
+    g_assert_cmphex(qtest_readl(qts, M2S_BASE + M2S_INT_STATUS), ==, 0);
+    g_assert_cmphex(vic_read(qts, 0, VIC_RAWINTR) & BIT(M2S_IRQ), ==, 0);
+
+    /* 2x2 to 4x4: the corners keep the source pixels, the middle mixes them */
+    m2s_program(qts, M2S_SRC_ADDR, M2S_DST_ADDR, 4, 4);
+    m2s_go(qts, (1u << 9), 2);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR + 12), ==, 0xff000000);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR + 3 * 0x100), ==, 0xff808080);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR + 4) & 0xff, <, 0xff);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR + 4) & 0xff, >, 0);
+    g_assert_cmpuint(m2s_counter(qts, "jobs"), ==, 2);
+    g_assert_cmpuint(m2s_counter(qts, "jobs-skipped"), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_m2scaler_through_dart(void)
+{
+    const uint32_t src_dva = 0x00400000, dst_dva = 0x00410000;
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    m2s_write_source(qts, M2S_SRC_ADDR);
+    /* device pages 0 and 1 of the table at 4 mb hold the source planes, page 0x10 the destination */
+    qtest_writel(qts, DART_L2_TABLE, M2S_SRC_ADDR);
+    qtest_writel(qts, DART_L2_TABLE + 4, M2S_SRC_ADDR + 0x1000);
+    qtest_writel(qts, DART_L2_TABLE + 0x10 * 4, M2S_DST_ADDR);
+    dart_set_l1(qts, src_dva, 2, DART_L2_TABLE | 1);
+    qtest_writel(qts, DART2_BASE + DART_ENABLE, 0x80u << 16);
+    m2s_program(qts, src_dva, dst_dva, 2, 2);
+    m2s_go(qts, (1u << 9), 1);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR + 0x104), ==, 0xff808080);
+
+    /* an unmapped destination still completes the job, so the driver never waits forever */
+    qtest_writel(qts, M2S_DST_ADDR, 0);
+    m2s_program(qts, src_dva, 0x00800000, 2, 2);
+    qtest_writel(qts, M2S_BASE + M2S_INT_STATUS, 1);
+    m2s_go(qts, (1u << 9), 2);
+    g_assert_cmphex(qtest_readl(qts, M2S_BASE + M2S_INT_STATUS), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR), ==, 0);
+    qtest_quit(qts);
+}
+
+/* the youtube app shrinks its picture yuv to yuv: each plane scales on its own, chroma as cb, cr pairs */
+static void test_m2scaler_yuv_to_yuv(void)
+{
+    static const uint8_t luma0[] = { 10, 20, 30, 40 }, luma1[] = { 50, 60, 70, 80 };
+    static const uint8_t chroma[] = { 100, 200, 120, 220 };
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    /* 4x2 source, two chroma pairs on one row, to 2x1 */
+    qtest_memwrite(qts, M2S_SRC_ADDR, luma0, sizeof(luma0));
+    qtest_memwrite(qts, M2S_SRC_ADDR + 0x40, luma1, sizeof(luma1));
+    qtest_memwrite(qts, M2S_SRC_ADDR + 0x1000, chroma, sizeof(chroma));
+    m2s_program(qts, M2S_SRC_ADDR, M2S_DST_ADDR, 2, 1);
+    qtest_writel(qts, M2S_BASE + M2S_SRC_SIZE, (4u << 16) | 2);
+    qtest_writel(qts, M2S_BASE + M2S_DST_FORMAT, 0);
+    qtest_writel(qts, M2S_BASE + 0x38, M2S_DST_ADDR + 0x1000);
+    m2s_go(qts, 0, 1);
+    /* each output pixel is the mean of a 2x2 block: 10, 20, 50, 60 and 30, 40, 70, 80 */
+    g_assert_cmpuint(qtest_readb(qts, M2S_DST_ADDR), ==, 35);
+    g_assert_cmpuint(qtest_readb(qts, M2S_DST_ADDR + 1), ==, 55);
+    /* one chroma pair out: the mean of the two pairs in */
+    g_assert_cmpuint(qtest_readb(qts, M2S_DST_ADDR + 0x1000), ==, 110);
+    g_assert_cmpuint(qtest_readb(qts, M2S_DST_ADDR + 0x1001), ==, 210);
+    /* nothing past the destination row is written */
+    g_assert_cmpuint(qtest_readb(qts, M2S_DST_ADDR + 2), ==, 0);
+    g_assert_cmpuint(qtest_readb(qts, M2S_DST_ADDR + 0x1002), ==, 0);
+    g_assert_cmpuint(m2s_counter(qts, "jobs-skipped"), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_m2scaler_skips_unknown(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    m2s_write_source(qts, M2S_SRC_ADDR);
+    /* a rotating job is not converted: the destination stays as it was but the job completes */
+    m2s_program(qts, M2S_SRC_ADDR, M2S_DST_ADDR, 2, 2);
+    qtest_writel(qts, M2S_BASE + M2S_TRANSFORM, 1);
+    m2s_go(qts, 0, 1);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, M2S_BASE + M2S_INT_STATUS), ==, 1);
+    /* so is bgra to yuv, which no captured job asks for */
+    qtest_writel(qts, M2S_BASE + M2S_TRANSFORM, 0);
+    qtest_writel(qts, M2S_BASE + M2S_SRC_FORMAT, 6);
+    qtest_writel(qts, M2S_BASE + M2S_DST_FORMAT, 0);
+    m2s_go(qts, 0, 2);
+    g_assert_cmphex(qtest_readl(qts, M2S_DST_ADDR), ==, 0);
+    g_assert_cmpuint(m2s_counter(qts, "jobs"), ==, 2);
+    g_assert_cmpuint(m2s_counter(qts, "jobs-skipped"), ==, 2);
     qtest_quit(qts);
 }
 
@@ -4649,6 +4938,320 @@ static void test_sgx_dump_full(void)
     unlink(path);
 }
 
+/* ---------------------------------------------------------------- vxd */
+
+#define VXD_BASE            0x85000000ULL
+#define VXD_IRQ             48
+#define VXD_MTX_ENABLE      0x000
+#define VXD_MTX_KICK        0x080
+#define VXD_MTX_REG_RW_REQ  0x0fc
+#define VXD_MTX_SOFT_RESET  0x200
+#define VXD_MTX_DMA_DONE    0x348
+#define VXD_DMA_COUNT       0x504
+#define VXD_DMA_STATUS      0x50c
+#define VXD_CONTROL         0x600
+#define VXD_INT_STATUS      0x608
+#define VXD_INT_CLEAR       0x60c
+#define VXD_INT_ENABLE      0x610
+#define VXD_MMU_DIR_BASE    0x694
+#define VXD_INT_MTX         (1u << 14)
+#define VXD_COMMS           0x2000
+#define VXD_FW_FLAGS        0x2fd8
+#define VXD_FW_SIGNATURE    0x2fe0
+#define VXD_TO_HOST_DESC    0x2fe4
+#define VXD_TO_HOST_RD      0x2fe8
+#define VXD_TO_HOST_WR      0x2fec
+#define VXD_TO_FW_DESC      0x2ff0
+#define VXD_TO_FW_RD        0x2ff4
+#define VXD_TO_FW_WR        0x2ffc
+
+/* page directory and one page table in dram, mapping device space 0x00100000 onto VXD_PHYS */
+#define VXD_PD              0x47e00000u
+#define VXD_PT              0x47e01000u
+#define VXD_DEV             0x00100000u
+#define VXD_PHYS            0x47e10000u
+#define VXD_PAGES           4
+
+static uint32_t vxd_rd(QTestState *qts, uint32_t reg)
+{
+    return qtest_readl(qts, VXD_BASE + reg);
+}
+
+static void vxd_wr(QTestState *qts, uint32_t reg, uint32_t v)
+{
+    qtest_writel(qts, VXD_BASE + reg, v);
+}
+
+/* the start sequence of MSVDXStart (kext 0x80458094), up to the signature the driver polls for */
+static void vxd_start(QTestState *qts)
+{
+    vxd_wr(qts, VXD_CONTROL, 0x11110100);
+    g_assert_cmphex(vxd_rd(qts, VXD_CONTROL) & 0x100, ==, 0);
+    vxd_wr(qts, VXD_CONTROL, 0);
+    vxd_wr(qts, VXD_INT_ENABLE, 0);
+    vxd_wr(qts, VXD_INT_CLEAR, 0xffffffff);
+    vxd_wr(qts, VXD_MTX_SOFT_RESET, 1);
+    for (uint32_t r = VXD_FW_SIGNATURE; r <= VXD_TO_FW_WR; r += 4) {
+        vxd_wr(qts, r, 0);
+    }
+    vxd_wr(qts, VXD_FW_FLAGS, 5);
+    /* firmware dma upload: both completion polls must pass */
+    vxd_wr(qts, VXD_DMA_STATUS, 0);
+    vxd_wr(qts, VXD_DMA_COUNT, 0x1000);
+    vxd_wr(qts, VXD_DMA_COUNT, 0x1000 | 0x10000);
+    g_assert_cmphex(vxd_rd(qts, VXD_DMA_STATUS) & 0x20000, !=, 0);
+    g_assert_cmphex(vxd_rd(qts, VXD_MTX_DMA_DONE) & 1, ==, 1);
+    vxd_wr(qts, VXD_MTX_REG_RW_REQ, 5);
+    g_assert_cmphex(vxd_rd(qts, VXD_MTX_REG_RW_REQ) >> 31, ==, 1);
+    g_assert_cmphex(vxd_rd(qts, VXD_FW_SIGNATURE), ==, 0);
+    vxd_wr(qts, VXD_MTX_ENABLE, 1);
+    g_assert_cmphex(vxd_rd(qts, VXD_FW_SIGNATURE), ==, 0xa5a5a5a5);
+    vxd_wr(qts, VXD_INT_ENABLE, VXD_INT_MTX);
+}
+
+/*
+ * ring descriptor: offset in bytes from the shared ram << 16 | size in words, the way the kext
+ * reads it (0x80458d4a); returned as a word offset for the address math below
+ */
+static void vxd_ring(QTestState *qts, uint32_t desc_reg, uint32_t *off, uint32_t *size)
+{
+    uint32_t desc = vxd_rd(qts, desc_reg);
+
+    g_assert_cmphex((desc >> 16) & 3, ==, 0);
+    *off = (desc >> 16) / 4;
+    *size = desc & 0xffff;
+}
+
+/* writes one message at the to-firmware write index, the way the kext's send does, without kicking */
+static void vxd_send(QTestState *qts, const uint32_t *words, uint32_t count)
+{
+    uint32_t off, size, wr;
+
+    vxd_ring(qts, VXD_TO_FW_DESC, &off, &size);
+    wr = vxd_rd(qts, VXD_TO_FW_WR);
+    for (uint32_t i = 0; i < count; i++) {
+        vxd_wr(qts, VXD_COMMS + (off + wr) * 4, words[i]);
+        wr = (wr + 1) % size;
+    }
+    vxd_wr(qts, VXD_TO_FW_WR, wr);
+}
+
+/* reads the next to-host message's first two words and advances the host read index past it */
+static void vxd_receive(QTestState *qts, uint32_t *header, uint32_t *word1)
+{
+    uint32_t off, size, rd, words;
+
+    vxd_ring(qts, VXD_TO_HOST_DESC, &off, &size);
+    rd = vxd_rd(qts, VXD_TO_HOST_RD);
+    g_assert_cmpuint(rd, !=, vxd_rd(qts, VXD_TO_HOST_WR));
+    *header = vxd_rd(qts, VXD_COMMS + (off + rd) * 4);
+    *word1 = vxd_rd(qts, VXD_COMMS + (off + (rd + 1) % size) * 4);
+    words = ((*header & 0xff) + 3) / 4;
+    vxd_wr(qts, VXD_TO_HOST_RD, (rd + words) % size);
+}
+
+static void vxd_render_message(uint32_t *msg, uint32_t pd, uint32_t cmdbuf, uint32_t fence)
+{
+    memset(msg, 0, 32);
+    msg[0] = 32 | 0x81 << 8;
+    msg[1] = pd;
+    msg[2] = cmdbuf;
+    msg[4] = fence;
+}
+
+static uint32_t vxd_counter(QTestState *qts, const char *name)
+{
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': { 'path': %s, "
+                           "'property': %s } }", SOC_PATH "/vxd", name);
+    uint32_t v;
+
+    g_assert(qdict_haskey(rsp, "return"));
+    v = qdict_get_int(rsp, "return");
+    qobject_unref(rsp);
+    return v;
+}
+
+static void test_vxd_start(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t fw_off, fw_size, host_off, host_size;
+
+    /* without a start the window holds still: no signature, no rings */
+    g_assert_cmphex(vxd_rd(qts, VXD_FW_SIGNATURE), ==, 0);
+    vxd_start(qts);
+    vxd_ring(qts, VXD_TO_FW_DESC, &fw_off, &fw_size);
+    vxd_ring(qts, VXD_TO_HOST_DESC, &host_off, &host_size);
+    g_assert_cmpuint(fw_size, >=, 16);
+    g_assert_cmpuint(host_size, >=, 16);
+    /* both rings stay clear of each other and of the control words from 0x2fd8 */
+    g_assert_true(fw_off + fw_size <= host_off || host_off + host_size <= fw_off);
+    g_assert_cmpuint(VXD_COMMS + (fw_off + fw_size) * 4, <=, VXD_FW_FLAGS);
+    g_assert_cmpuint(VXD_COMMS + (host_off + host_size) * 4, <=, VXD_FW_FLAGS);
+    g_assert_false(vic_line_raw(qts, VXD_IRQ));
+    qtest_quit(qts);
+}
+
+static void test_vxd_render_completes(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t msg[8], header, fence;
+
+    /* a kick before the firmware runs is ignored */
+    vxd_wr(qts, VXD_MTX_KICK, 1);
+    g_assert_false(vic_line_raw(qts, VXD_IRQ));
+    g_assert_cmpuint(vxd_counter(qts, "messages"), ==, 0);
+
+    vxd_start(qts);
+    vxd_render_message(msg, 0, 0, 0x1234);
+    vxd_send(qts, msg, 8);
+    vxd_wr(qts, VXD_MTX_KICK, 1);
+    /* consumed, answered with a completion carrying the fence, and signalled on irq 48 */
+    g_assert_cmpuint(vxd_rd(qts, VXD_TO_FW_RD), ==, vxd_rd(qts, VXD_TO_FW_WR));
+    g_assert_cmphex(vxd_rd(qts, VXD_INT_STATUS) & VXD_INT_MTX, !=, 0);
+    g_assert_true(vic_line_raw(qts, VXD_IRQ));
+    vxd_receive(qts, &header, &fence);
+    g_assert_cmphex(header, ==, 12 | 0xc0 << 8);
+    g_assert_cmphex(fence, ==, 0x1234);
+    g_assert_cmpuint(vxd_rd(qts, VXD_TO_HOST_RD), ==, vxd_rd(qts, VXD_TO_HOST_WR));
+    vxd_wr(qts, VXD_INT_CLEAR, VXD_INT_MTX);
+    g_assert_false(vic_line_raw(qts, VXD_IRQ));
+    g_assert_cmpuint(vxd_counter(qts, "renders"), ==, 1);
+
+    /* the enable register gates the line but not the status */
+    vxd_wr(qts, VXD_INT_ENABLE, 0);
+    vxd_render_message(msg, 0, 0, 0x1235);
+    vxd_send(qts, msg, 8);
+    vxd_wr(qts, VXD_MTX_KICK, 1);
+    g_assert_false(vic_line_raw(qts, VXD_IRQ));
+    g_assert_cmphex(vxd_rd(qts, VXD_INT_STATUS) & VXD_INT_MTX, !=, 0);
+    vxd_wr(qts, VXD_INT_ENABLE, VXD_INT_MTX);
+    g_assert_true(vic_line_raw(qts, VXD_IRQ));
+    qtest_quit(qts);
+}
+
+static void test_vxd_padding_wraps(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t msg[8], off, size, header, fence;
+
+    vxd_start(qts);
+    vxd_ring(qts, VXD_TO_FW_DESC, &off, &size);
+    /* two words before the end: the kext pads to the end and starts the message at word 0 */
+    vxd_wr(qts, VXD_TO_FW_RD, size - 2);
+    vxd_wr(qts, VXD_TO_FW_WR, size - 2);
+    vxd_wr(qts, VXD_COMMS + (off + size - 2) * 4, 8 | 0x00 << 8);
+    vxd_wr(qts, VXD_TO_FW_WR, 0);
+    vxd_render_message(msg, 0, 0, 0x77);
+    vxd_send(qts, msg, 8);
+    vxd_wr(qts, VXD_MTX_KICK, 1);
+    g_assert_cmpuint(vxd_rd(qts, VXD_TO_FW_RD), ==, 8);
+    vxd_receive(qts, &header, &fence);
+    g_assert_cmphex(fence, ==, 0x77);
+    g_assert_cmpuint(vxd_counter(qts, "messages"), ==, 1);
+    qtest_quit(qts);
+}
+
+static void test_vxd_to_host_full(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint32_t msg[8], off, size, sent, used;
+
+    vxd_start(qts);
+    vxd_ring(qts, VXD_TO_HOST_DESC, &off, &size);
+    g_assert_cmpuint(off * 4 + size * 4, <=, VXD_FW_FLAGS - VXD_COMMS);
+    /* replies are three words; the host never drains, so the ring fills and further replies drop */
+    sent = size / 3 + 2;
+    for (uint32_t i = 0; i < sent; i++) {
+        vxd_render_message(msg, 0, 0, i);
+        vxd_send(qts, msg, 8);
+        vxd_wr(qts, VXD_MTX_KICK, 1);
+    }
+    g_assert_cmpuint(vxd_counter(qts, "renders"), ==, sent);
+    g_assert_cmpuint(vxd_counter(qts, "replies-dropped"), >=, 2);
+    /* the ring is never overrun: it holds whole replies only, as many as fit in size - 1 words */
+    used = (vxd_rd(qts, VXD_TO_HOST_WR) + size - vxd_rd(qts, VXD_TO_HOST_RD)) % size;
+    g_assert_cmpuint(used, ==, (size - 1) / 3 * 3);
+    g_assert_true(vic_line_raw(qts, VXD_IRQ));
+    /* a reset stops the firmware and drops the pending interrupt */
+    vxd_wr(qts, VXD_CONTROL, 0x11110100);
+    g_assert_false(vic_line_raw(qts, VXD_IRQ));
+    vxd_wr(qts, VXD_MTX_KICK, 1);
+    g_assert_cmpuint(vxd_counter(qts, "renders"), ==, sent);
+    qtest_quit(qts);
+}
+
+/* reads a little endian u32 of a dump at *off, advancing it */
+static uint32_t vxd_dump_u32(const uint8_t *buf, size_t len, size_t *off)
+{
+    uint32_t v;
+
+    g_assert_cmpuint(*off + 4, <=, len);
+    v = ldl_le_p(buf + *off);
+    *off += 4;
+    return v;
+}
+
+static void test_vxd_dump(void)
+{
+    g_autoptr(GError) err = NULL;
+    g_autofree char *path = NULL;
+    g_autofree uint8_t *buf = NULL;
+    uint32_t msg[8], words, nblocks, found = 0;
+    size_t len, off;
+    int fd = g_file_open_tmp("fourscore-vxddump-XXXXXX", &path, &err);
+    QTestState *qts;
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qts = qtest_initf(N90_ARGS " -global s5l8930-vxd375.dump=%s", path);
+    /* command buffer on device page 0 names a bitstream at device page 2 + 0x80 */
+    qtest_writel(qts, VXD_PD + (VXD_DEV >> 22) * 4, VXD_PT | 1);
+    for (unsigned n = 0; n < VXD_PAGES; n++) {
+        qtest_writel(qts, VXD_PT + (((VXD_DEV >> 12) + n) & 0x3ff) * 4, (VXD_PHYS + n * 0x1000) | 1);
+    }
+    qtest_writel(qts, VXD_PHYS + 0x10, 0xa0000020);
+    qtest_writel(qts, VXD_PHYS + 0x14, VXD_DEV + 0x2080);
+    qtest_writel(qts, VXD_PHYS + 0x2080, 0x6588b800);
+    vxd_wr(qts, VXD_MMU_DIR_BASE, VXD_PD);
+    vxd_start(qts);
+    vxd_render_message(msg, VXD_PD | 1, VXD_DEV, 9);
+    vxd_send(qts, msg, 8);
+    vxd_wr(qts, VXD_MTX_KICK, 1);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(path, (gchar **)&buf, &len, &err));
+    g_assert_cmpuint(len, >, 8);
+    g_assert_cmpmem(buf, 8, "VXDDUMP1", 8);
+    off = 8;
+    g_assert_cmphex(vxd_dump_u32(buf, len, &off), ==, 0x4d445856);
+    g_assert_cmpuint(vxd_dump_u32(buf, len, &off), ==, 1);
+    g_assert_cmphex(vxd_dump_u32(buf, len, &off), ==, VXD_PD);
+    words = vxd_dump_u32(buf, len, &off);
+    g_assert_cmpuint(words, ==, 8);
+    off += words * 4;
+    nblocks = vxd_dump_u32(buf, len, &off);
+    g_assert_cmpuint(nblocks, >=, 2);
+    for (uint32_t i = 0; i < nblocks; i++) {
+        uint32_t dva = vxd_dump_u32(buf, len, &off);
+        uint32_t depth = vxd_dump_u32(buf, len, &off);
+        uint32_t blen;
+
+        vxd_dump_u32(buf, len, &off);
+        off += 8;
+        blen = vxd_dump_u32(buf, len, &off);
+        g_assert_cmpuint(off + blen, <=, len);
+        /* the bitstream block starts 64 bytes early so the bytes ahead of the pointer are kept */
+        if (depth == 2 && dva == VXD_DEV + 0x2040) {
+            g_assert_cmphex(ldl_le_p(buf + off + 0x40), ==, 0x6588b800);
+            found++;
+        }
+        off += blen;
+    }
+    g_assert_cmpuint(found, ==, 1);
+    g_assert_cmpuint(off, ==, len);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -4856,6 +5459,18 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/sgx/dump", test_sgx_dump);
     qtest_add_func("/fourscore-n90/sgx/dump-code", test_sgx_dump_code);
     qtest_add_func("/fourscore-n90/sgx/dump-full", test_sgx_dump_full);
+    qtest_add_func("/fourscore-n90/displaypipe/video-plane", test_displaypipe_video_plane);
+    qtest_add_func("/fourscore-n90/displaypipe/fifo-large-packet", test_displaypipe_fifo_large_packet);
+    qtest_add_func("/fourscore-n90/m2scaler/reset", test_m2scaler_reset);
+    qtest_add_func("/fourscore-n90/m2scaler/job", test_m2scaler_job);
+    qtest_add_func("/fourscore-n90/m2scaler/through-dart", test_m2scaler_through_dart);
+    qtest_add_func("/fourscore-n90/m2scaler/yuv-to-yuv", test_m2scaler_yuv_to_yuv);
+    qtest_add_func("/fourscore-n90/m2scaler/skips-unknown", test_m2scaler_skips_unknown);
+    qtest_add_func("/fourscore-n90/vxd/start", test_vxd_start);
+    qtest_add_func("/fourscore-n90/vxd/render-completes", test_vxd_render_completes);
+    qtest_add_func("/fourscore-n90/vxd/padding-wraps", test_vxd_padding_wraps);
+    qtest_add_func("/fourscore-n90/vxd/to-host-full", test_vxd_to_host_full);
+    qtest_add_func("/fourscore-n90/vxd/dump", test_vxd_dump);
 
     return g_test_run();
 }

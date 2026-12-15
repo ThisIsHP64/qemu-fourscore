@@ -23,6 +23,12 @@
  * a performance phase concern. window addresses are device addresses of the
  * clcd stream of dart2, so scanout reads translate page by page through it.
  *
+ * video plays through a third, yuv plane in the 0x3000 block (seen live while the movie player swaps
+ * decoded frames; nothing reaches the m2 scaler): nv12 luma and chroma device addresses, their row
+ * pitches, the source size, the destination size and corner, and a yuv to rgb matrix the driver fills
+ * in. the plane sits under the windows, which then blend over it by their alpha so the player's
+ * controls float above the picture.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -65,6 +71,30 @@
 #define WIN_FMT_XRGB    0
 #define WIN_FMT_RGB565  4
 #define NUM_WINDOWS     2
+
+/*
+ * the yuv plane. 0x3020 holds signed byte offsets added to y, cb, cr before the matrix (y in bits
+ * 31:24, then cb, cr), 0x3024 to 0x3044 the 3x3 matrix by output row (r, g, b) and input column
+ * (y, cb, cr) as signed 4.12 fixed point. sizes are width << 16 | height, the corner x << 16 | y.
+ * pitches keep flags in their low 6 bits like the window strides. the driver clears the plane's
+ * addresses when the movie stops, so a zero luma address is the plane switched off
+ */
+#define VID_OFFSETS     0x3020
+#define VID_MATRIX      0x3024
+#define VID_CTRL        0x3070
+#define VID_CTRL_ON     (1u << 0)
+#define VID_LUMA        0x307c
+#define VID_CHROMA      0x3080
+#define VID_LUMA_PITCH  0x3088
+#define VID_CHROMA_PITCH 0x308c
+#define VID_SRC_SIZE    0x3094
+#define VID_DST_SIZE    0x309c
+#define VID_DST_CORNER  0x30a0
+#define VID_PITCH_MASK  (~0x3fu)
+#define VID_W(v)        (((v) >> 16) & 0xfff)
+#define VID_H(v)        ((v) & 0xfff)
+/* the widest source the decoder produces (its largest row stride) */
+#define VID_MAX_WIDTH   4096
 /*
  * layer enables: bit 8 is window a and bit 9 window b; every swap rewrites them. when AppleCLCD
  * adopts a running display (kernel 0x808980a0) it reads the panel size from the first window
@@ -130,8 +160,102 @@ static bool dp_read_row(S5L8930DisplayPipeState *s, uint32_t addr, uint32_t stri
     return true;
 }
 
-/* draws window n with the panel's top left corner at ox, oy of the surface */
-static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds, int ox, int oy)
+static inline uint8_t dp_clamp8(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+/*
+ * draws the yuv plane with the panel's top left corner at ox, oy of the surface; false when it is
+ * off. luma is filtered bilinearly to the destination size, chroma taken from the nearest sample
+ */
+static bool dp_draw_video(S5L8930DisplayPipeState *s, DisplaySurface *ds, int ox, int oy)
+{
+    uint32_t luma = dp_reg(s, VID_LUMA), chroma = dp_reg(s, VID_CHROMA);
+    uint32_t lpitch = dp_reg(s, VID_LUMA_PITCH) & VID_PITCH_MASK;
+    uint32_t cpitch = dp_reg(s, VID_CHROMA_PITCH) & VID_PITCH_MASK;
+    uint32_t sw = VID_W(dp_reg(s, VID_SRC_SIZE)), sh = VID_H(dp_reg(s, VID_SRC_SIZE));
+    uint32_t dw = VID_W(dp_reg(s, VID_DST_SIZE)), dh = VID_H(dp_reg(s, VID_DST_SIZE));
+    uint32_t dx = VID_W(dp_reg(s, VID_DST_CORNER)), dy = VID_H(dp_reg(s, VID_DST_CORNER));
+    uint32_t offsets = dp_reg(s, VID_OFFSETS);
+    int off[3] = { (int8_t)(offsets >> 24), (int8_t)(offsets >> 16), (int8_t)(offsets >> 8) };
+    int m[9];
+    int dst_stride = surface_stride(ds);
+    g_autofree uint8_t *rows = NULL;
+    uint8_t *row0, *row1, *crow;
+    uint32_t have0 = UINT32_MAX, have1 = UINT32_MAX, have_c = UINT32_MAX;
+
+    if (!(dp_reg(s, VID_CTRL) & VID_CTRL_ON) || !luma || !chroma || !sw || !sh || !dw || !dh ||
+        sw > VID_MAX_WIDTH || lpitch < sw || cpitch < (sw & ~1u)) {
+        return false;
+    }
+    for (int i = 0; i < 9; i++) {
+        m[i] = (int16_t)dp_reg(s, VID_MATRIX + 4 * i);
+    }
+    dw = MIN(dw, N90_PANEL_WIDTH - MIN(dx, N90_PANEL_WIDTH));
+    dh = MIN(dh, N90_PANEL_HEIGHT - MIN(dy, N90_PANEL_HEIGHT));
+    rows = g_malloc(3 * VID_MAX_WIDTH);
+    row0 = rows;
+    row1 = rows + VID_MAX_WIDTH;
+    crow = rows + 2 * VID_MAX_WIDTH;
+    for (uint32_t y = 0; y < dh; y++) {
+        /* source position in 16.16, sample centres aligned */
+        int64_t fy = ((int64_t)(2 * y + 1) * sh << 16) / (2 * VID_H(dp_reg(s, VID_DST_SIZE))) - 0x8000;
+        uint32_t y0 = fy < 0 ? 0 : MIN((uint32_t)(fy >> 16), sh - 1);
+        uint32_t y1 = MIN(y0 + 1, sh - 1);
+        uint32_t wy = fy < 0 ? 0 : (uint32_t)(fy & 0xffff) >> 8;
+        uint32_t cy = MIN(y0 + (wy >= 128), sh - 1) / 2;
+        uint32_t *out = (uint32_t *)(surface_data(ds) + (oy + dy + y) * dst_stride) + ox + dx;
+
+        if (y0 != have0) {
+            if (y0 == have1) {
+                memcpy(row0, row1, sw);
+            } else if (!dp_dma_read(s, luma + y0 * lpitch, row0, sw)) {
+                goto unreadable;
+            }
+            have0 = y0;
+        }
+        if (y1 != have1) {
+            if (!dp_dma_read(s, luma + y1 * lpitch, row1, sw)) {
+                goto unreadable;
+            }
+            have1 = y1;
+        }
+        if (cy != have_c) {
+            if (!dp_dma_read(s, chroma + cy * cpitch, crow, sw & ~1u)) {
+                goto unreadable;
+            }
+            have_c = cy;
+        }
+        for (uint32_t x = 0; x < dw; x++) {
+            int64_t fx = ((int64_t)(2 * x + 1) * sw << 16) / (2 * VID_W(dp_reg(s, VID_DST_SIZE))) - 0x8000;
+            uint32_t x0 = fx < 0 ? 0 : MIN((uint32_t)(fx >> 16), sw - 1);
+            uint32_t x1 = MIN(x0 + 1, sw - 1);
+            uint32_t wx = fx < 0 ? 0 : (uint32_t)(fx & 0xffff) >> 8;
+            uint32_t top = row0[x0] * (256 - wx) + row0[x1] * wx;
+            uint32_t bottom = row1[x0] * (256 - wx) + row1[x1] * wx;
+            uint32_t cx = MIN(x0 + (wx >= 128), sw - 1) & ~1u;
+            int yy = (int)((top * (256 - wy) + bottom * wy + (1u << 15)) >> 16) + off[0];
+            int cb = crow[cx] + off[1], cr = crow[cx + 1] + off[2];
+
+            out[x] = rgb_to_pixel32(dp_clamp8((m[0] * yy + m[1] * cb + m[2] * cr + 0x800) >> 12),
+                                    dp_clamp8((m[3] * yy + m[4] * cb + m[5] * cr + 0x800) >> 12),
+                                    dp_clamp8((m[6] * yy + m[7] * cb + m[8] * cr + 0x800) >> 12));
+        }
+    }
+    return true;
+
+unreadable:
+    qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: video plane 0x%08x / 0x%08x unreadable\n", luma,
+                  chroma);
+    return true;
+}
+
+/*
+ * draws window n with the panel's top left corner at ox, oy of the surface. over the video plane
+ * the window's premultiplied alpha lets the picture through
+ */
+static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds, int ox, int oy, bool blend)
 {
     hwaddr base = WIN_BASE(n);
     uint32_t ctrl = dp_reg(s, base + WIN_CTRL);
@@ -173,7 +297,18 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds
                           n, y, addr);
             return;
         }
-        if (bpp == 4) {
+        if (bpp == 4 && blend) {
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t p = ldl_le_p(s->scratch + 4 * x), a = p >> 24, under = out[x], mixed = 0;
+
+                for (int sh = 0; sh < 24; sh += 8) {
+                    uint32_t c = ((p >> sh) & 0xff) + (((under >> sh) & 0xff) * (255 - a) + 127) / 255;
+
+                    mixed |= MIN(c, 255u) << sh;
+                }
+                out[x] = mixed;
+            }
+        } else if (bpp == 4) {
             memcpy(out, s->scratch, w * 4);
         } else {
             for (uint32_t x = 0; x < w; x++) {
@@ -263,6 +398,7 @@ static bool dp_update_display(void *opaque)
     DisplaySurface *ds = qemu_console_surface(s->con);
     DisplaySurface *target;
     int stride, out_w, out_h;
+    bool video;
 
     dp_out_size(s, &out_w, &out_h);
     if (surface_width(ds) != out_w || surface_height(ds) != out_h) {
@@ -294,8 +430,9 @@ static bool dp_update_display(void *opaque)
         memset(surface_data(target) + (s->screen_y + y) * stride + s->screen_x * 4, 0,
                N90_PANEL_WIDTH * 4);
     }
+    video = dp_draw_video(s, target, s->screen_x, s->screen_y);
     for (int n = 0; n < NUM_WINDOWS; n++) {
-        dp_draw_window(s, n, target, s->screen_x, s->screen_y);
+        dp_draw_window(s, n, target, s->screen_x, s->screen_y, video);
     }
     if (s->rotation) {
         dp_rotate_rect(s, target, ds, s->screen_x, s->screen_y, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
@@ -680,16 +817,16 @@ static const Property dp_properties[] = {
 
 static const VMStateDescription dp_vmstate = {
     .name = TYPE_S5L8930_DISPLAYPIPE,
-    .version_id = 3,
-    .minimum_version_id = 1,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE_REGS),
         VMSTATE_UINT32_ARRAY(clcd_regs, S5L8930DisplayPipeState, S5L8930_CLCD_REGS),
-        VMSTATE_UINT32_V(fifo_left, S5L8930DisplayPipeState, 2),
-        VMSTATE_UINT32_V(fifo_token, S5L8930DisplayPipeState, 2),
-        VMSTATE_BOOL_V(fifo_commit, S5L8930DisplayPipeState, 2),
-        VMSTATE_UINT32_ARRAY_V(fifo_words, S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE_FIFO_WORDS, 3),
-        VMSTATE_UINT32_V(fifo_count, S5L8930DisplayPipeState, 3),
+        VMSTATE_UINT32(fifo_left, S5L8930DisplayPipeState),
+        VMSTATE_UINT32(fifo_token, S5L8930DisplayPipeState),
+        VMSTATE_BOOL(fifo_commit, S5L8930DisplayPipeState),
+        VMSTATE_UINT32_ARRAY(fifo_words, S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE_FIFO_WORDS),
+        VMSTATE_UINT32(fifo_count, S5L8930DisplayPipeState),
         VMSTATE_END_OF_LIST()
     },
 };
