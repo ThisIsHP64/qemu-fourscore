@@ -2993,6 +2993,158 @@ static void test_dart_scanout_translates(void)
     qtest_quit(qts);
 }
 
+/* reads one of the display pipe's counters through qom */
+static uint64_t dp_counter(QTestState *qts, const char *name)
+{
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'qom-get', 'arguments': { 'path': %s, "
+                           "'property': %s } }", SOC_PATH "/displaypipe", name);
+    uint64_t v;
+
+    g_assert(qdict_haskey(rsp, "return"));
+    v = qdict_get_int(rsp, "return");
+    qobject_unref(rsp);
+    return v;
+}
+
+/*
+ * with a display attached the pipe composes on every vertical blank, but only a frame that differs
+ * reaches the display, and the refresh path (here a screendump) leaves composing to the blank
+ */
+static void test_displaypipe_vblank_presents_changes(void)
+{
+    static const uint8_t px[] = { 0x10, 0x20, 0x30, 0x00 };
+    static const uint8_t px2[] = { 0x40, 0x50, 0x60, 0x00 };
+    const int64_t frame = NANOSECONDS_PER_SECOND / 60 + 1;
+    QTestState *qts = qtest_init(N90_ARGS " -vnc none");
+    uint64_t presents, composes;
+
+    qtest_memwrite(qts, DP_FB_ADDR, px, sizeof(px));
+    dp_show_window_a(qts, DP_FB_ADDR);
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    presents = dp_counter(qts, "presents");
+    composes = dp_counter(qts, "composes");
+    g_assert_cmpuint(presents, >=, 1);
+    g_assert_cmpuint(composes, >=, 1);
+
+    /* unchanged frames are neither composed nor presented: the blank sees no write to the scanout */
+    qtest_clock_step(qts, 5 * frame);
+    g_assert_cmpuint(dp_counter(qts, "presents"), ==, presents);
+    g_assert_cmpuint(dp_counter(qts, "composes"), ==, composes);
+    g_assert_cmpuint(dp_counter(qts, "compose-skips"), >=, 5);
+
+    /* a changed pixel is presented at the next blank, once */
+    qtest_memwrite(qts, DP_FB_ADDR, px2, sizeof(px2));
+    qtest_clock_step(qts, frame);
+    g_assert_cmpuint(dp_counter(qts, "presents"), ==, presents + 1);
+    qtest_clock_step(qts, 3 * frame);
+    g_assert_cmpuint(dp_counter(qts, "presents"), ==, presents + 1);
+    composes = dp_counter(qts, "composes");
+    g_assert_cmphex(dp_first_red(qts), ==, 0x60);
+    g_assert_cmpuint(dp_counter(qts, "composes"), ==, composes);
+    qtest_quit(qts);
+}
+
+/*
+ * a skipped blank still notices every way the picture can change: a write into the framebuffer, a
+ * window register write, and the dart moving the scanout to other pages each compose at the next blank
+ */
+static void test_displaypipe_compose_skip_wakes(void)
+{
+    static const uint8_t px[] = { 0x10, 0x20, 0x30, 0x00 };
+    static const uint8_t px2[] = { 0x40, 0x50, 0x60, 0x00 };
+    static const uint8_t px3[] = { 0x70, 0x80, 0x90, 0x00 };
+    const int64_t frame = NANOSECONDS_PER_SECOND / 60 + 1;
+    const uint32_t dva = 0x00400000;
+    QTestState *qts = qtest_init(N90_ARGS " -vnc none");
+    uint64_t composes;
+
+    /* the window reads device page 0, mapped to the framebuffer; page 1 maps elsewhere */
+    qtest_memwrite(qts, DP_FB_ADDR, px, sizeof(px));
+    qtest_memwrite(qts, DP_FB_ADDR + 0x10000, px3, sizeof(px3));
+    qtest_writel(qts, DART_L2_TABLE + 0 * 4, DP_FB_ADDR);
+    dart_set_l1(qts, dva, 0, DART_L2_TABLE | 1);
+    qtest_writel(qts, DART2_BASE + DART_ENABLE, 0x80);
+    dp_show_window_a(qts, dva);
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    composes = dp_counter(qts, "composes");
+    qtest_clock_step(qts, 3 * frame);
+    g_assert_cmpuint(dp_counter(qts, "composes"), ==, composes);
+
+    /* a write into the scanout */
+    qtest_memwrite(qts, DP_FB_ADDR, px2, sizeof(px2));
+    qtest_clock_step(qts, frame);
+    g_assert_cmpuint(dp_counter(qts, "composes"), ==, composes + 1);
+    g_assert_cmphex(dp_first_red(qts), ==, 0x60);
+    qtest_clock_step(qts, 3 * frame);
+    g_assert_cmpuint(dp_counter(qts, "composes"), ==, composes + 1);
+
+    /* a window register write, even one that leaves the picture alone */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_STRIDE, 640 * 4);
+    qtest_clock_step(qts, frame);
+    g_assert_cmpuint(dp_counter(qts, "composes"), ==, composes + 2);
+
+    /* the dart remaps the scanout page: same registers, other memory */
+    qtest_writel(qts, DART_L2_TABLE + 0 * 4, DP_FB_ADDR + 0x10000);
+    qtest_clock_step(qts, frame);
+    g_assert_cmpuint(dp_counter(qts, "composes"), ==, composes + 3);
+    g_assert_cmphex(dp_first_red(qts), ==, 0x90);
+    qtest_quit(qts);
+}
+
+/* with vblank-present off the blank never composes; the refresh path does, as without a display */
+static void test_displaypipe_vblank_present_off(void)
+{
+    static const uint8_t px[] = { 0x10, 0x20, 0x30, 0x00 };
+    QTestState *qts = qtest_init(N90_ARGS " -vnc none -global s5l8930-displaypipe.vblank-present=off");
+    uint64_t composes;
+
+    qtest_memwrite(qts, DP_FB_ADDR, px, sizeof(px));
+    dp_show_window_a(qts, DP_FB_ADDR);
+    composes = dp_counter(qts, "composes");
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    g_assert_cmpuint(dp_counter(qts, "composes"), ==, composes);
+    g_assert_cmphex(dp_first_red(qts), ==, 0x30);
+    g_assert_cmpuint(dp_counter(qts, "composes"), ==, composes + 1);
+    qtest_quit(qts);
+}
+
+/*
+ * a tiled band is fetched in one read that the dart splits per page: two tiles of a band whose device
+ * pages map to physical pages in the opposite order still land side by side, every row
+ */
+static void test_dart_tiled_band_translates(void)
+{
+    static const uint8_t a[] = { 0x01, 0x02, 0x03, 0x00 };
+    static const uint8_t b[] = { 0x11, 0x12, 0x13, 0x00 };
+    static const uint8_t c[] = { 0x21, 0x22, 0x23, 0x00 };
+    const uint32_t dva = 0x00400000;
+    QTestState *qts = qtest_init(N90_ARGS);
+    g_autofree uint8_t *ppm = NULL;
+    const uint8_t *rgb;
+    gsize len;
+
+    /* tile 0 (device page 0) lives at the second physical page, tile 1 at the first */
+    qtest_memwrite(qts, DP_FB_ADDR + 0x1000, a, sizeof(a));
+    qtest_memwrite(qts, DP_FB_ADDR, b, sizeof(b));
+    qtest_memwrite(qts, DP_FB_ADDR + 0x1000 + 256, c, sizeof(c));
+    qtest_writel(qts, DART_L2_TABLE + 0 * 4, DP_FB_ADDR + 0x1000);
+    qtest_writel(qts, DART_L2_TABLE + 1 * 4, DP_FB_ADDR);
+    dart_set_l1(qts, dva, 0, DART_L2_TABLE | 1);
+    qtest_writel(qts, DART2_BASE + DART_ENABLE, 0x80);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_ADDR, dva);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_STRIDE, 2 * 4096 | 2);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_END, (128u << 16) | 16);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_WIN_A + DP_WIN_CTRL, 0);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_LAYER_ENABLE, DP_LAYER_A);
+    dp_dump(qts, &ppm, &len);
+    rgb = ppm + strlen(DP_PPM_HEADER);
+    /* pixel 0 of row 0 is tile 0, pixel 64 is tile 1, pixel 0 of row 1 the next row of tile 0 */
+    g_assert_cmphex(rgb[0], ==, 0x03);
+    g_assert_cmphex(rgb[64 * 3], ==, 0x13);
+    g_assert_cmphex(rgb[640 * 3], ==, 0x23);
+    qtest_quit(qts);
+}
+
 static void test_dart_unmapped_is_black(void)
 {
     static const uint8_t px[] = { 0x10, 0x20, 0x30, 0x00 };
@@ -3798,6 +3950,109 @@ static void test_mt_touch_frames(void)
         y = rx[5 + 0x18 + 6] | (rx[5 + 0x18 + 7] << 8);
         g_assert_cmpint(y, >, 7000);
     }
+    qtest_quit(qts);
+}
+
+/* reads the next queued finger frame into rx (header at rx + 5) and returns its length */
+static unsigned mt_read_frame(QTestState *qts, uint8_t seq, uint8_t *rx)
+{
+    uint8_t tx[16], len[16], clear[128] = { 0 };
+    unsigned flen;
+
+    mt_e_packet(tx, 0xeb, seq, 0);
+    mt_xfer(qts, tx, len, 16);
+    g_assert_cmphex(len[0], ==, 0xea);
+    flen = len[1] | (len[2] << 8);
+    g_assert_cmpuint(flen, <=, 123);
+    clear[0] = 0xeb;
+    clear[1] = seq;
+    clear[2] = 1;
+    mt_xfer(qts, clear, rx, flen + 5);
+    g_assert_cmphex(rx[5], ==, 0x44);
+    return flen;
+}
+
+static uint32_t mt_frame_ts(const uint8_t *rx)
+{
+    return rx[5 + 4] | (rx[5 + 5] << 8) | (rx[5 + 6] << 16) | ((uint32_t)rx[5 + 7] << 24);
+}
+
+static bool mt_irq_raised(QTestState *qts)
+{
+    return qtest_readl(qts, GPIO_BASE + GPIO_IC_STATUS) & (1u << MT_IRQ_PIN);
+}
+
+static void mt_irq_clear(QTestState *qts)
+{
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_STATUS, 1u << MT_IRQ_PIN);
+}
+
+/*
+ * once the display's blank drives the scan, moves inside one frame give a single report at the next
+ * blank, carrying the last position, and held reports follow one frame apart
+ */
+static void test_mt_scan_coalesces_moves(void)
+{
+    const int64_t frame = NANOSECONDS_PER_SECOND / 60 + 1;
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t rx[128];
+    uint32_t ts;
+    int16_t x;
+
+    qtest_writel(qts, GPIO_BASE + 4 * MT_IRQ_PIN, 0x20a);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, 1u << MT_IRQ_PIN);
+    mt_enter_firmware(qts);
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+
+    host_touch(qts, 0x4000, 0x4000, 1);
+    g_assert_true(mt_irq_raised(qts));
+    mt_read_frame(qts, 1, rx);
+    g_assert_cmpuint(rx[5 + 0x18 + 1], ==, 3);
+    mt_irq_clear(qts);
+
+    host_touch(qts, 0x2000, 0x4000, 1);
+    host_touch(qts, 0x1000, 0x4000, 1);
+    g_assert_false(mt_irq_raised(qts));
+
+    qtest_clock_step(qts, frame);
+    g_assert_true(mt_irq_raised(qts));
+    mt_read_frame(qts, 2, rx);
+    g_assert_cmpuint(rx[5 + 0x18 + 1], ==, 4);
+    /* 0x1000 of 0x7fff is about 570 on the sensor; the earlier 0x2000 move would be about 1230 */
+    x = rx[5 + 0x18 + 4] | (rx[5 + 0x18 + 5] << 8);
+    g_assert_cmpint(x, <, 900);
+    ts = mt_frame_ts(rx);
+    mt_irq_clear(qts);
+
+    /* the held finger reports again one frame later, not a second frame from the same scan */
+    qtest_clock_step(qts, frame);
+    g_assert_true(mt_irq_raised(qts));
+    mt_read_frame(qts, 3, rx);
+    g_assert_cmpuint(rx[5 + 0x18 + 1], ==, 4);
+    g_assert_cmpuint(mt_frame_ts(rx) - ts, >=, 16);
+    g_assert_cmpuint(mt_frame_ts(rx) - ts, <=, 17);
+    qtest_quit(qts);
+}
+
+/* a tap goes out at the host events even while the scan drives moves: make, break, then no finger */
+static void test_mt_tap_is_immediate(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t rx[128];
+
+    qtest_writel(qts, GPIO_BASE + 4 * MT_IRQ_PIN, 0x20a);
+    qtest_writel(qts, GPIO_BASE + GPIO_IC_UNMASK, 1u << MT_IRQ_PIN);
+    mt_enter_firmware(qts);
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+
+    host_touch(qts, 0x4000, 0x4000, 1);
+    host_touch(qts, 0x4000, 0x4000, 0);
+    mt_read_frame(qts, 1, rx);
+    g_assert_cmpuint(rx[5 + 0x18 + 1], ==, 3);
+    mt_read_frame(qts, 2, rx);
+    g_assert_cmpuint(rx[5 + 0x18 + 1], ==, 5);
+    mt_read_frame(qts, 3, rx);
+    g_assert_cmpuint(rx[5 + 0x10], ==, 0);
     qtest_quit(qts);
 }
 
@@ -5442,6 +5697,8 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/multitouch/firmware-properties",
                    test_mt_firmware_properties);
     qtest_add_func("/fourscore-n90/multitouch/touch-frames", test_mt_touch_frames);
+    qtest_add_func("/fourscore-n90/multitouch/scan-coalesces-moves", test_mt_scan_coalesces_moves);
+    qtest_add_func("/fourscore-n90/multitouch/tap-is-immediate", test_mt_tap_is_immediate);
     qtest_add_func("/fourscore-n90/multitouch/reset-returns-to-rom",
                    test_mt_reset_returns_to_rom);
     qtest_add_func("/fourscore-n90/spi/duplex-longer-than-fifo",
@@ -5460,6 +5717,11 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/sgx/dump-code", test_sgx_dump_code);
     qtest_add_func("/fourscore-n90/sgx/dump-full", test_sgx_dump_full);
     qtest_add_func("/fourscore-n90/displaypipe/video-plane", test_displaypipe_video_plane);
+    qtest_add_func("/fourscore-n90/displaypipe/vblank-presents-changes",
+                   test_displaypipe_vblank_presents_changes);
+    qtest_add_func("/fourscore-n90/displaypipe/vblank-present-off", test_displaypipe_vblank_present_off);
+    qtest_add_func("/fourscore-n90/displaypipe/compose-skip-wakes", test_displaypipe_compose_skip_wakes);
+    qtest_add_func("/fourscore-n90/dart/tiled-band-translates", test_dart_tiled_band_translates);
     qtest_add_func("/fourscore-n90/displaypipe/fifo-large-packet", test_displaypipe_fifo_large_packet);
     qtest_add_func("/fourscore-n90/m2scaler/reset", test_m2scaler_reset);
     qtest_add_func("/fourscore-n90/m2scaler/job", test_m2scaler_job);

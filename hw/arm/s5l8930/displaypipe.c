@@ -19,8 +19,9 @@
  * a window is drawn only while its bit in the layer enable register (0x1038) is
  * set; the control register has no enable of its own. the ios swap code
  * (kernel 0x80894bd6) writes control = !surface tiled | format and stride =
- * bytes per row << 4 for tiled surfaces, which is what the gpu renders to. the panel is redrawn from guest memory on every refresh; dirty tracking is
- * a performance phase concern. window addresses are device addresses of the
+ * bytes per row << 4 for tiled surfaces, which is what the gpu renders to. the panel is composed from
+ * guest memory at every vertical blank while a display listens (see dp_present), and only rows that
+ * changed reach the display. window addresses are device addresses of the
  * clcd stream of dart2, so scanout reads translate page by page through it.
  *
  * video plays through a third, yuv plane in the 0x3000 block (seen live while the movie player swaps
@@ -160,16 +161,42 @@ static bool dp_read_row(S5L8930DisplayPipeState *s, uint32_t addr, uint32_t stri
     return true;
 }
 
+/* bytes of one 16 row band that hold the first len bytes of each of its rows */
+static uint32_t dp_band_bytes(uint32_t len)
+{
+    return DIV_ROUND_UP(len, TILE_ROW_BYTES) * TILE_BYTES;
+}
+
+/*
+ * fetches the leading tiles of band b of a tiled window into s->band in one read (split only where
+ * dart pages end), instead of one read per 256 byte tile row
+ */
+static bool dp_read_band(S5L8930DisplayPipeState *s, uint32_t addr, uint32_t stride, uint32_t b,
+                         uint32_t len)
+{
+    return dp_dma_read(s, addr + b * stride, s->band, dp_band_bytes(len));
+}
+
+/* gathers row r of the fetched band into the row scratch buffer */
+static const uint8_t *dp_band_row(S5L8930DisplayPipeState *s, uint32_t r, uint32_t len)
+{
+    for (uint32_t off = 0; off < len; off += TILE_ROW_BYTES) {
+        memcpy(s->scratch + off, s->band + (off / TILE_ROW_BYTES) * TILE_BYTES + r * TILE_ROW_BYTES,
+               MIN(TILE_ROW_BYTES, len - off));
+    }
+    return s->scratch;
+}
+
 static inline uint8_t dp_clamp8(int v)
 {
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
 /*
- * draws the yuv plane with the panel's top left corner at ox, oy of the surface; false when it is
+ * draws the yuv plane into the composed panel (rows of stride bytes); false when it is
  * off. luma is filtered bilinearly to the destination size, chroma taken from the nearest sample
  */
-static bool dp_draw_video(S5L8930DisplayPipeState *s, DisplaySurface *ds, int ox, int oy)
+static bool dp_draw_video(S5L8930DisplayPipeState *s, uint8_t *panel, int dst_stride)
 {
     uint32_t luma = dp_reg(s, VID_LUMA), chroma = dp_reg(s, VID_CHROMA);
     uint32_t lpitch = dp_reg(s, VID_LUMA_PITCH) & VID_PITCH_MASK;
@@ -180,7 +207,6 @@ static bool dp_draw_video(S5L8930DisplayPipeState *s, DisplaySurface *ds, int ox
     uint32_t offsets = dp_reg(s, VID_OFFSETS);
     int off[3] = { (int8_t)(offsets >> 24), (int8_t)(offsets >> 16), (int8_t)(offsets >> 8) };
     int m[9];
-    int dst_stride = surface_stride(ds);
     g_autofree uint8_t *rows = NULL;
     uint8_t *row0, *row1, *crow;
     uint32_t have0 = UINT32_MAX, have1 = UINT32_MAX, have_c = UINT32_MAX;
@@ -205,7 +231,7 @@ static bool dp_draw_video(S5L8930DisplayPipeState *s, DisplaySurface *ds, int ox
         uint32_t y1 = MIN(y0 + 1, sh - 1);
         uint32_t wy = fy < 0 ? 0 : (uint32_t)(fy & 0xffff) >> 8;
         uint32_t cy = MIN(y0 + (wy >= 128), sh - 1) / 2;
-        uint32_t *out = (uint32_t *)(surface_data(ds) + (oy + dy + y) * dst_stride) + ox + dx;
+        uint32_t *out = (uint32_t *)(panel + (dy + y) * dst_stride) + dx;
 
         if (y0 != have0) {
             if (y0 == have1) {
@@ -252,10 +278,10 @@ unreadable:
 }
 
 /*
- * draws window n with the panel's top left corner at ox, oy of the surface. over the video plane
+ * draws window n into the composed panel (rows of dst_stride bytes). over the video plane
  * the window's premultiplied alpha lets the picture through
  */
-static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds, int ox, int oy, bool blend)
+static void dp_draw_window(S5L8930DisplayPipeState *s, int n, uint8_t *panel, int dst_stride, bool blend)
 {
     hwaddr base = WIN_BASE(n);
     uint32_t ctrl = dp_reg(s, base + WIN_CTRL);
@@ -268,7 +294,7 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds
     uint32_t x1 = MIN(WIN_X(end), N90_PANEL_WIDTH), y1 = MIN(WIN_Y(end), N90_PANEL_HEIGHT);
     unsigned bpp = fmt == WIN_FMT_RGB565 ? 2 : 4;
     bool tiled = !(ctrl & WIN_LINEAR);
-    int dst_stride = surface_stride(ds);
+    uint32_t band_rows = 0, band_y = UINT32_MAX;
     uint8_t *dst;
     uint32_t w, h;
 
@@ -282,7 +308,7 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds
     /* the source rows start at the window's own origin; only the panel position moves */
     w = x1 - x0;
     h = y1 - y0;
-    dst = surface_data(ds) + (oy + y0) * dst_stride + (ox + x0) * 4;
+    dst = panel + y0 * dst_stride + x0 * 4;
     /* a pitch too small for the row would make rows overlap; read them as packed instead */
     if (tiled && stride < DIV_ROUND_UP(w * bpp, TILE_ROW_BYTES) * TILE_BYTES) {
         stride = DIV_ROUND_UP(w * bpp, TILE_ROW_BYTES) * TILE_BYTES;
@@ -291,15 +317,23 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds
     }
     for (uint32_t y = 0; y < h; y++) {
         uint32_t *out = (uint32_t *)(dst + y * dst_stride);
+        const uint8_t *src = s->scratch;
 
-        if (!dp_read_row(s, addr, stride, tiled, y, s->scratch, w * bpp)) {
+        if (tiled && y / TILE_ROWS != band_y) {
+            /* a band that cannot be fetched whole (unmapped tail) falls back to row by row reads */
+            band_y = y / TILE_ROWS;
+            band_rows = dp_read_band(s, addr, stride, band_y, w * bpp) ? TILE_ROWS : 0;
+        }
+        if (band_rows) {
+            src = dp_band_row(s, y % TILE_ROWS, w * bpp);
+        } else if (!dp_read_row(s, addr, stride, tiled, y, s->scratch, w * bpp)) {
             qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: window %d row %u of 0x%08x unreadable\n",
                           n, y, addr);
             return;
         }
         if (bpp == 4 && blend) {
             for (uint32_t x = 0; x < w; x++) {
-                uint32_t p = ldl_le_p(s->scratch + 4 * x), a = p >> 24, under = out[x], mixed = 0;
+                uint32_t p = ldl_le_p(src + 4 * x), a = p >> 24, under = out[x], mixed = 0;
 
                 for (int sh = 0; sh < 24; sh += 8) {
                     uint32_t c = ((p >> sh) & 0xff) + (((under >> sh) & 0xff) * (255 - a) + 127) / 255;
@@ -309,10 +343,10 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, DisplaySurface *ds
                 out[x] = mixed;
             }
         } else if (bpp == 4) {
-            memcpy(out, s->scratch, w * 4);
+            memcpy(out, src, w * 4);
         } else {
             for (uint32_t x = 0; x < w; x++) {
-                uint16_t p = lduw_le_p(s->scratch + 2 * x);
+                uint16_t p = lduw_le_p(src + 2 * x);
                 uint8_t r = (p >> 11) << 3, g = ((p >> 5) & 0x3f) << 2, b = (p & 0x1f) << 3;
 
                 out[x] = rgb_to_pixel32(r, g, b);
@@ -392,13 +426,48 @@ static void dp_rotate_rect(S5L8930DisplayPipeState *s, DisplaySurface *src, Disp
     }
 }
 
-static bool dp_update_display(void *opaque)
+/* buckets of present-gaps, in host milliseconds: early, one frame, two frames, longer */
+static const int64_t dp_gap_limits[] = { 12, 21, 38 };
+
+static void dp_count_present(S5L8930DisplayPipeState *s)
 {
-    S5L8930DisplayPipeState *s = opaque;
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    unsigned bucket = 0;
+
+    if (s->presents++) {
+        while (bucket < ARRAY_SIZE(dp_gap_limits) && now - s->last_present_ms >= dp_gap_limits[bucket]) {
+            bucket++;
+        }
+        s->present_gaps[bucket]++;
+    }
+    s->last_present_ms = now;
+}
+
+/* composes the panel from the video plane and the windows into s->panel */
+static void dp_compose_panel(S5L8930DisplayPipeState *s)
+{
+    int stride = N90_PANEL_WIDTH * 4;
+    bool video;
+
+    memset(s->panel, 0, (size_t)N90_PANEL_HEIGHT * stride);
+    video = dp_draw_video(s, (uint8_t *)s->panel, stride);
+    for (int n = 0; n < NUM_WINDOWS; n++) {
+        dp_draw_window(s, n, (uint8_t *)s->panel, stride, video);
+    }
+}
+
+/*
+ * composes the panel and hands the console only the rows that changed since the last compose, so
+ * an unchanged frame neither uploads nor presents. a stale device frame redraws everything
+ */
+static void dp_present(S5L8930DisplayPipeState *s)
+{
     DisplaySurface *ds = qemu_console_surface(s->con);
     DisplaySurface *target;
-    int stride, out_w, out_h;
-    bool video;
+    int stride, out_w, out_h, first = -1, last = -1;
+    int row_bytes = N90_PANEL_WIDTH * 4;
+    int64_t t0 = g_get_monotonic_time();
+    bool full;
 
     dp_out_size(s, &out_w, &out_h);
     if (surface_width(ds) != out_w || surface_height(ds) != out_h) {
@@ -416,28 +485,173 @@ static bool dp_update_display(void *opaque)
     }
     /* upright pictures are composed straight into the console, turned ones go through the copy */
     target = s->rotation ? s->upright : ds;
-    if (s->frame_stale) {
+    full = s->frame_stale;
+    if (full) {
         s->frame_stale = false;
         dp_draw_frame(s, target);
+    }
+    s->picture_changed = false;
+    dp_compose_panel(s);
+    stride = surface_stride(target);
+    for (int y = 0; y < N90_PANEL_HEIGHT; y++) {
+        uint8_t *dst = surface_data(target) + (s->screen_y + y) * stride + s->screen_x * 4;
+        const uint32_t *src = s->panel + (size_t)y * N90_PANEL_WIDTH;
+
+        if (full || memcmp(dst, src, row_bytes)) {
+            memcpy(dst, src, row_bytes);
+            if (first < 0) {
+                first = y;
+            }
+            last = y;
+        }
+    }
+    s->composes++;
+    s->compose_us += g_get_monotonic_time() - t0;
+    if (full) {
         if (s->rotation) {
             dp_rotate_rect(s, target, ds, 0, 0, s->frame_width, s->frame_height);
         } else {
             qemu_console_update(s->con, 0, 0, s->frame_width, s->frame_height);
         }
-    }
-    stride = surface_stride(target);
-    for (int y = 0; y < N90_PANEL_HEIGHT; y++) {
-        memset(surface_data(target) + (s->screen_y + y) * stride + s->screen_x * 4, 0,
-               N90_PANEL_WIDTH * 4);
-    }
-    video = dp_draw_video(s, target, s->screen_x, s->screen_y);
-    for (int n = 0; n < NUM_WINDOWS; n++) {
-        dp_draw_window(s, n, target, s->screen_x, s->screen_y, video);
-    }
-    if (s->rotation) {
-        dp_rotate_rect(s, target, ds, s->screen_x, s->screen_y, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+    } else if (first >= 0) {
+        if (s->rotation) {
+            dp_rotate_rect(s, target, ds, s->screen_x, s->screen_y + first, N90_PANEL_WIDTH,
+                           last - first + 1);
+        } else {
+            qemu_console_update(s->con, s->screen_x, s->screen_y + first, N90_PANEL_WIDTH,
+                                last - first + 1);
+        }
     } else {
-        qemu_console_update(s->con, s->screen_x, s->screen_y, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+        return;
+    }
+    dp_count_present(s);
+}
+
+/* adds the dram pages behind len bytes at device address dva to the run list; false when untrackable */
+static bool dp_add_span(S5L8930DisplayPipeState *s, uint32_t dva, uint64_t len)
+{
+    hwaddr base = s->dram->addr, size = memory_region_size(s->dram);
+    uint64_t end = (uint64_t)dva + len;
+
+    for (uint64_t page = dva & ~(uint64_t)(S5L8930_DART_PAGE_SIZE - 1); page < end;
+         page += S5L8930_DART_PAGE_SIZE) {
+        hwaddr pa = page;
+
+        if (s->dart && !s5l8930_dart_translate(s->dart, s->dart_sid, page, &pa)) {
+            return false;
+        }
+        if (pa < base || pa - base >= size) {
+            return false;
+        }
+        pa -= base;
+        if (s->n_runs && s->runs[s->n_runs - 1].start + s->runs[s->n_runs - 1].len == pa) {
+            s->runs[s->n_runs - 1].len += S5L8930_DART_PAGE_SIZE;
+        } else if (s->n_runs == S5L8930_DISPLAYPIPE_MAX_RUNS) {
+            return false;
+        } else {
+            s->runs[s->n_runs].start = pa;
+            s->runs[s->n_runs].len = S5L8930_DART_PAGE_SIZE;
+            s->n_runs++;
+        }
+    }
+    return true;
+}
+
+/* collects the dram runs the next compose reads: every enabled window and the video plane */
+static bool dp_collect_runs(S5L8930DisplayPipeState *s)
+{
+    s->n_runs = 0;
+    for (int n = 0; n < NUM_WINDOWS; n++) {
+        hwaddr base = WIN_BASE(n);
+        uint32_t ctrl = dp_reg(s, base + WIN_CTRL);
+        uint32_t fmt = (ctrl >> WIN_FMT_SHIFT) & WIN_FMT_MASK;
+        uint32_t stride = dp_reg(s, base + WIN_STRIDE) & ~0x3fu;
+        uint32_t start = dp_reg(s, base + WIN_START), end = dp_reg(s, base + WIN_END);
+        uint32_t x1 = MIN(WIN_X(end), N90_PANEL_WIDTH), y1 = MIN(WIN_Y(end), N90_PANEL_HEIGHT);
+        uint32_t w, h, bpp = fmt == WIN_FMT_RGB565 ? 2 : 4;
+        bool tiled = !(ctrl & WIN_LINEAR);
+        uint64_t len;
+
+        if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n)) || x1 <= WIN_X(start) || y1 <= WIN_Y(start)) {
+            continue;
+        }
+        /* the same extent dp_draw_window reads, with its pitch fix ups */
+        w = x1 - WIN_X(start);
+        h = y1 - WIN_Y(start);
+        if (tiled) {
+            stride = MAX(stride, dp_band_bytes(w * bpp));
+            len = (uint64_t)stride * DIV_ROUND_UP(h, TILE_ROWS);
+        } else {
+            stride = MAX(stride, w * bpp);
+            len = (uint64_t)stride * (h - 1) + w * bpp;
+        }
+        if (!dp_add_span(s, dp_reg(s, base + WIN_ADDR), len)) {
+            return false;
+        }
+    }
+    if ((dp_reg(s, VID_CTRL) & VID_CTRL_ON) && dp_reg(s, VID_LUMA) && dp_reg(s, VID_CHROMA)) {
+        uint32_t sh = VID_H(dp_reg(s, VID_SRC_SIZE));
+        uint64_t lpitch = dp_reg(s, VID_LUMA_PITCH) & VID_PITCH_MASK;
+        uint64_t cpitch = dp_reg(s, VID_CHROMA_PITCH) & VID_PITCH_MASK;
+
+        if (!dp_add_span(s, dp_reg(s, VID_LUMA), MAX(lpitch, VID_W(dp_reg(s, VID_SRC_SIZE))) * sh) ||
+            !dp_add_span(s, dp_reg(s, VID_CHROMA), MAX(cpitch, VID_W(dp_reg(s, VID_SRC_SIZE))) *
+                         DIV_ROUND_UP(sh, 2))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * whether the next blank can leave the picture as it is: no picture register written, the scanout on
+ * the same pages, and none of them written since the last check. the check clears the write log before
+ * the compose reads, so a write racing the compose is seen at the next blank
+ */
+static bool dp_picture_unchanged(S5L8930DisplayPipeState *s)
+{
+    typeof(s->runs) old;
+    uint32_t old_n = s->n_runs;
+    bool same, written = false;
+
+    if (!s->dirty_log) {
+        return false;
+    }
+    memcpy(old, s->runs, sizeof(old));
+    if (!dp_collect_runs(s)) {
+        s->runs_valid = false;
+        return false;
+    }
+    same = s->runs_valid && old_n == s->n_runs && !memcmp(old, s->runs, s->n_runs * sizeof(s->runs[0]));
+    for (uint32_t i = 0; i < s->n_runs; i++) {
+        DirtyBitmapSnapshot *snap = memory_region_snapshot_and_clear_dirty(s->dram, s->runs[i].start,
+                                                                           s->runs[i].len,
+                                                                           DIRTY_MEMORY_VGA);
+
+        written |= memory_region_snapshot_get_dirty(s->dram, snap, s->runs[i].start, s->runs[i].len);
+        g_free(snap);
+    }
+    s->runs_valid = true;
+    return same && !written && !s->picture_changed && !s->frame_stale;
+}
+
+/* the vertical blank presents while a display shows the console; without one the refresh path does */
+static bool dp_vblank_presenting(S5L8930DisplayPipeState *s)
+{
+    return s->vblank_present && s->vblank_timer && qemu_console_has_listeners(s->con);
+}
+
+/*
+ * the gui refresh and screendump. while the blank presents, a refresh only redraws what the display
+ * lost (expose, resize, rotation, a new frame); before the first blank and without a display it
+ * composes every time, so a dump always shows guest memory as it is now
+ */
+static bool dp_update_display(void *opaque)
+{
+    S5L8930DisplayPipeState *s = opaque;
+
+    if (!dp_vblank_presenting(s) || !s->presented || s->frame_stale) {
+        dp_present(s);
     }
     return true;
 }
@@ -564,6 +778,7 @@ static void dp_fifo_execute(S5L8930DisplayPipeState *s)
         }
     }
     s->fifo_count = 0;
+    s->picture_changed = true;
 }
 
 static uint64_t dp_read(void *opaque, hwaddr offset, unsigned size)
@@ -593,6 +808,7 @@ static void dp_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
         return;
     }
     s->regs[offset / 4] = value;
+    s->picture_changed = true;
 }
 
 static const MemoryRegionOps dp_ops = {
@@ -664,6 +880,16 @@ static void dp_vblank_tick(void *opaque)
         s->regs[DP_INT_STATUS / 4] |= DP_INT_FIFO_DONE;
     }
     dp_update_irq(s);
+    /* the swap latched above reaches the display in the same blank, as on the panel */
+    if (dp_vblank_presenting(s)) {
+        if (s->presented && dp_picture_unchanged(s)) {
+            s->compose_skips++;
+        } else {
+            dp_present(s);
+            s->presented = true;
+        }
+    }
+    qemu_irq_pulse(s->vblank_out);
     timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               NANOSECONDS_PER_SECOND / s->vblank_hz);
 }
@@ -707,6 +933,8 @@ static void dp_reset_hold(Object *obj, ResetType type)
     s->fifo_token = 0;
     s->fifo_commit = false;
     s->fifo_count = 0;
+    s->picture_changed = true;
+    s->runs_valid = false;
     /* a direct kernel boot has no iboot to draw the logo, so the reset state is the one it leaves */
     dp_apply_boot_fb(s);
 }
@@ -716,11 +944,19 @@ static void dp_realize(DeviceState *dev, Error **errp)
     S5L8930DisplayPipeState *s = S5L8930_DISPLAYPIPE(dev);
 
     s->scratch = g_malloc(N90_PANEL_WIDTH * 4);
+    s->band = g_malloc(dp_band_bytes(N90_PANEL_WIDTH * 4));
+    s->panel = g_new0(uint32_t, (size_t)N90_PANEL_WIDTH * N90_PANEL_HEIGHT);
     if (!s->frame_width) {
         /* until a device frame is set the console is just the panel */
         s->frame_width = N90_PANEL_WIDTH;
         s->frame_height = N90_PANEL_HEIGHT;
     }
+    if (s->dram && s->vblank_present) {
+        /* display writes to dram are logged so an unchanged picture is not composed again */
+        memory_region_set_log(s->dram, true, DIRTY_MEMORY_VGA);
+        s->dirty_log = true;
+    }
+    s->picture_changed = true;
     s->con = qemu_graphic_console_create(dev, 0, &dp_gfx_ops, s);
     qemu_console_resize(s->con, s->frame_width, s->frame_height);
     if (s->vblank_hz) {
@@ -735,12 +971,20 @@ static void dp_unrealize(DeviceState *dev)
 
     g_free(s->scratch);
     s->scratch = NULL;
+    g_free(s->band);
+    s->band = NULL;
+    g_free(s->panel);
+    s->panel = NULL;
     if (s->upright) {
         qemu_free_displaysurface(s->upright);
         s->upright = NULL;
     }
     timer_free(s->vblank_timer);
     s->vblank_timer = NULL;
+    if (s->dirty_log) {
+        memory_region_set_log(s->dram, false, DIRTY_MEMORY_VGA);
+        s->dirty_log = false;
+    }
 }
 
 /*
@@ -792,6 +1036,15 @@ static char *dp_get_scanout(Object *obj, Error **errp)
     return g_string_free(out, false);
 }
 
+/* gaps between presents as "<12ms 12-21ms 21-38ms >38ms" counts */
+static char *dp_get_present_gaps(Object *obj, Error **errp)
+{
+    S5L8930DisplayPipeState *s = S5L8930_DISPLAYPIPE(obj);
+
+    return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64, s->present_gaps[0],
+                           s->present_gaps[1], s->present_gaps[2], s->present_gaps[3]);
+}
+
 static void dp_init(Object *obj)
 {
     S5L8930DisplayPipeState *s = S5L8930_DISPLAYPIPE(obj);
@@ -805,13 +1058,21 @@ static void dp_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[0]);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[1]);
     object_property_add_str(obj, "scanout", dp_get_scanout, NULL);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->vblank_out, "vblank", 1);
+    object_property_add_uint64_ptr(obj, "composes", &s->composes, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "presents", &s->presents, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "compose-skips", &s->compose_skips, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "compose-us", &s->compose_us, OBJ_PROP_FLAG_READ);
+    object_property_add_str(obj, "present-gaps", dp_get_present_gaps, NULL);
 }
 
 static const Property dp_properties[] = {
     DEFINE_PROP_UINT32("vblank-hz", S5L8930DisplayPipeState, vblank_hz, 60),
     DEFINE_PROP_UINT32("vblank-lines", S5L8930DisplayPipeState, vblank_lines, 3),
     DEFINE_PROP_BOOL("clcd-handoff", S5L8930DisplayPipeState, clcd_handoff, true),
+    DEFINE_PROP_BOOL("vblank-present", S5L8930DisplayPipeState, vblank_present, true),
     DEFINE_PROP_LINK("dart", S5L8930DisplayPipeState, dart, TYPE_S5L8930_DART, S5L8930DartState *),
+    DEFINE_PROP_LINK("dram", S5L8930DisplayPipeState, dram, TYPE_MEMORY_REGION, MemoryRegion *),
     DEFINE_PROP_UINT32("dart-sid", S5L8930DisplayPipeState, dart_sid, 0),
 };
 

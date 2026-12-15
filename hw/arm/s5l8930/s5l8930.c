@@ -226,6 +226,7 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
     object_property_set_link(OBJECT(&s->displaypipe), "dart",
                              OBJECT(&s->dart[S5L8930_CLCD_DART]), &error_abort);
     qdev_prop_set_uint32(DEVICE(&s->displaypipe), "dart-sid", S5L8930_CLCD_DART_SID);
+    object_property_set_link(OBJECT(&s->displaypipe), "dram", OBJECT(s->dram), &error_abort);
     if (!s5l8930_map(SYS_BUS_DEVICE(&s->displaypipe), S5L8930_DISPLAYPIPE_BASE, errp)) {
         return;
     }
@@ -285,6 +286,9 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
                                     qdev_get_gpio_in_named(touch, SSI_GPIO_CS, 0));
         qdev_connect_gpio_out_named(s->gpio, "pin-out", 20,
                                     qdev_get_gpio_in_named(touch, "reset", 0));
+        /* the sensor scans once per display frame, so finger moves arrive one per frame */
+        qdev_connect_gpio_out_named(DEVICE(&s->displaypipe), "vblank", 0,
+                                    qdev_get_gpio_in_named(touch, "scan", 0));
 
         /*
          * the accelerometer is what ios turns its interface by; the skin tells it how the host

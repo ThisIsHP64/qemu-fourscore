@@ -1284,6 +1284,25 @@ bool qemu_console_is_graphic(QemuConsole *con)
     return con && QEMU_IS_GRAPHIC_CONSOLE(con);
 }
 
+/*
+ * whether a display shows this console: a listener bound to it, or one that follows whichever
+ * console is active. devices that present on their own clock use it to skip work nobody sees
+ */
+bool qemu_console_has_listeners(QemuConsole *con)
+{
+    DisplayChangeListener *dcl;
+
+    if (!display_state || !con) {
+        return false;
+    }
+    QLIST_FOREACH(dcl, &display_state->listeners, next) {
+        if (!dcl->con || dcl->con == con) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool qemu_console_is_fixedsize(QemuConsole *con)
 {
     return con && (QEMU_IS_GRAPHIC_CONSOLE(con) || QEMU_IS_FIXED_TEXT_CONSOLE(con));

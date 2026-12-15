@@ -108,6 +108,12 @@ struct MultitouchN1State {
     bool touching;
     bool made;
     bool dirty;
+    /*
+     * report moves once per scan, on the display's vertical blank, rather than once per batch of host
+     * events. scanned is set by the first scan pulse; until then the host batches drive the reports
+     */
+    bool vblank_scan;
+    bool scanned;
 
     uint32_t x_max;
     uint32_t y_max;
@@ -536,12 +542,19 @@ static void mt_reset_line(void *opaque, int n, int level)
     s->reset_level = level;
 }
 
+/* whether finger moves wait for the next scan pulse */
+static bool mt_scan_driven(MultitouchN1State *s)
+{
+    return s->vblank_scan && s->scanned;
+}
+
 /* a held finger keeps reporting, as the real controller does at its scan rate */
 static void mt_repeat(void *opaque)
 {
     MultitouchN1State *s = opaque;
 
-    if (!s->touching) {
+    /* once scans arrive they carry the held finger too */
+    if (!s->touching || mt_scan_driven(s)) {
         return;
     }
     if (!s->q_count) {
@@ -579,12 +592,15 @@ void multitouch_n1_press(DeviceState *dev, bool down)
     }
 }
 
-/* one frame per batch of pointer events, however many axes it carried */
+/*
+ * one frame per batch of pointer events, however many axes it carried. the first contact goes out at
+ * once so a tap follows the host exactly; later moves wait for the scan when one drives the chip
+ */
 void multitouch_n1_sync(DeviceState *dev)
 {
     MultitouchN1State *s = MULTITOUCH_N1(dev);
 
-    if (!s->dirty) {
+    if (!s->dirty || (s->touching && s->made && mt_scan_driven(s))) {
         return;
     }
     s->dirty = false;
@@ -592,8 +608,31 @@ void multitouch_n1_sync(DeviceState *dev)
         send_finger_frame(s, s->made ? STAGE_TOUCH : STAGE_MAKE, true);
         if (!s->made) {
             s->made = true;
-            timer_mod(s->repeat, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + MT_REPEAT_MS);
+            if (!mt_scan_driven(s)) {
+                timer_mod(s->repeat, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + MT_REPEAT_MS);
+            }
         }
+    }
+}
+
+/*
+ * one scan of the sensor, pulsed on every vertical blank: a held finger reports its latest position,
+ * so moves reach the guest evenly, one per frame, with evenly spaced timestamps
+ */
+static void mt_scan(void *opaque, int n, int level)
+{
+    MultitouchN1State *s = opaque;
+
+    if (!level || !s->vblank_scan) {
+        return;
+    }
+    s->scanned = true;
+    if (!s->touching || !s->made) {
+        return;
+    }
+    if (s->dirty || !s->q_count) {
+        s->dirty = false;
+        send_finger_frame(s, STAGE_TOUCH, true);
     }
 }
 
@@ -625,6 +664,7 @@ static void mt_init(Object *obj)
 
     qdev_init_gpio_out_named(DEVICE(obj), &s->irq, "irq", 1);
     qdev_init_gpio_in_named(DEVICE(obj), mt_reset_line, "reset", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), mt_scan, "scan", 1);
     s->reset_level = -1;
 }
 
@@ -633,6 +673,7 @@ static const Property mt_properties[] = {
     DEFINE_PROP_UINT32("x-max", MultitouchN1State, x_max, 5000),
     DEFINE_PROP_UINT32("y-max", MultitouchN1State, y_max, 7500),
     DEFINE_PROP_UINT32("family-id", MultitouchN1State, family_id, 0x50),
+    DEFINE_PROP_BOOL("vblank-scan", MultitouchN1State, vblank_scan, true),
 };
 
 static void mt_class_init(ObjectClass *klass, const void *data)

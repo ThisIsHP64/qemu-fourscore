@@ -28,6 +28,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE)
  */
 #define S5L8930_DISPLAYPIPE_FIFO_WORDS 2048
 
+/* physically contiguous pieces of the scanout tracked for writes; more pieces than this just compose */
+#define S5L8930_DISPLAYPIPE_MAX_RUNS 64
+
 /* the iphone 4 retina panel */
 #define N90_PANEL_WIDTH   640
 #define N90_PANEL_HEIGHT  960
@@ -59,6 +62,37 @@ struct S5L8930DisplayPipeState {
     uint32_t fifo_words[S5L8930_DISPLAYPIPE_FIFO_WORDS];
     uint32_t fifo_count;
     uint8_t *scratch;
+    /* one 16 row band of a tiled window, fetched in a single read and detiled on the host */
+    uint8_t *band;
+    /*
+     * the panel as last composed (xrgb8888, panel sized). the console only gets the rows that differ
+     * from what it already shows, so an unchanged frame costs no upload and no present
+     */
+    uint32_t *panel;
+    /* pulsed at every vertical blank; the touch controller scans on it */
+    qemu_irq vblank_out;
+    /*
+     * present on the vertical blank instead of the gui refresh timer, while a display listens. presented
+     * is set once a blank has drawn, so the refresh timer stops composing on its own
+     */
+    bool vblank_present;
+    bool presented;
+    /*
+     * skipping unchanged composes: dram is logged for display writes, and a blank composes only when a
+     * picture register changed, the scanout moved to other pages, or one of its pages was written
+     */
+    MemoryRegion *dram;
+    bool dirty_log;
+    bool picture_changed;
+    struct {
+        hwaddr start, len;
+    } runs[S5L8930_DISPLAYPIPE_MAX_RUNS];
+    uint32_t n_runs;
+    bool runs_valid;
+    /* pacing counters: composes, presents, skipped composes, host time spent composing and gaps */
+    uint64_t composes, presents, compose_skips, compose_us;
+    uint64_t present_gaps[4];
+    int64_t last_present_ms;
     /*
      * device frame around the panel (owned by the skin device, null for none), its size, where the
      * panel sits in it, and whether the console surface still lacks it

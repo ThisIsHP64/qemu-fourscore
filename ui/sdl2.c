@@ -58,8 +58,14 @@ static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
 static Notifier mouse_mode_notifier;
 
-#define SDL2_REFRESH_INTERVAL_BUSY 10
-#define SDL2_MAX_IDLE_COUNT (2 * GUI_REFRESH_INTERVAL_DEFAULT \
+/*
+ * the refresh tick is also when host input is read. devices that present on their own clock (the
+ * fourscore display pipe draws on its vertical blank) leave the tick little else to do, so it polls
+ * often enough that input waits well under a guest frame, busy or idle
+ */
+#define SDL2_REFRESH_INTERVAL_BUSY 4
+#define SDL2_REFRESH_INTERVAL_IDLE 16
+#define SDL2_MAX_IDLE_COUNT (2 * SDL2_REFRESH_INTERVAL_IDLE \
                              / SDL2_REFRESH_INTERVAL_BUSY + 1)
 
 /* introduced in SDL 2.0.10 */
@@ -694,7 +700,7 @@ static void handle_windowevent(SDL_Event *ev)
         }
         break;
     case SDL_WINDOWEVENT_RESTORED:
-        qemu_console_listener_set_refresh(&scon->dcl, GUI_REFRESH_INTERVAL_DEFAULT);
+        qemu_console_listener_set_refresh(&scon->dcl, SDL2_REFRESH_INTERVAL_IDLE);
         break;
     case SDL_WINDOWEVENT_MINIMIZED:
         qemu_console_listener_set_refresh(&scon->dcl, 500);
@@ -781,7 +787,7 @@ void sdl2_poll_events(struct sdl2_console *scon)
         if (scon->idle_counter < SDL2_MAX_IDLE_COUNT) {
             scon->idle_counter++;
             if (scon->idle_counter >= SDL2_MAX_IDLE_COUNT) {
-                scon->dcl.update_interval = GUI_REFRESH_INTERVAL_DEFAULT;
+                scon->dcl.update_interval = SDL2_REFRESH_INTERVAL_IDLE;
             }
         }
     } else {
