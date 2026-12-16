@@ -85,7 +85,7 @@ static void skin_press_begin(FourscoreSkinState *s)
     s->press_pending = false;
     skin_frame_point(s, &x, &y);
     if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h) {
-        if (!s->touch) {
+        if (!s->touch || s->remote_touching) {
             s->gesture = SKIN_GESTURE_IGNORED;
             return;
         }
@@ -164,6 +164,72 @@ void fourscore_skin_set_rotation(FourscoreSkinState *s, uint32_t degrees)
     }
     if (s->accel) {
         lis331dlh_set_rotation(s->accel, s->rotation);
+    }
+}
+
+/* one upright panel pixel in the input layer's absolute range over the panel */
+static int skin_remote_axis(int pixel, int side)
+{
+    return (int64_t)MIN(MAX(pixel, 0), side - 1) * INPUT_EVENT_ABS_MAX / (side - 1);
+}
+
+void fourscore_skin_remote_touch(FourscoreSkinState *s, bool touching, int x, int y)
+{
+    if (!s->touch) {
+        return;
+    }
+    if (!touching) {
+        if (s->remote_touching) {
+            s->remote_touching = false;
+            multitouch_n1_press(s->touch, false);
+        }
+        return;
+    }
+    if (!s->remote_touching) {
+        if (s->gesture == SKIN_GESTURE_TOUCH) {
+            return;
+        }
+        s->remote_touching = true;
+        multitouch_n1_move(s->touch, skin_remote_axis(x, N90_PANEL_WIDTH),
+                           skin_remote_axis(y, N90_PANEL_HEIGHT));
+        multitouch_n1_press(s->touch, true);
+    } else {
+        multitouch_n1_move(s->touch, skin_remote_axis(x, N90_PANEL_WIDTH),
+                           skin_remote_axis(y, N90_PANEL_HEIGHT));
+    }
+    multitouch_n1_sync(s->touch);
+}
+
+void fourscore_skin_remote_button(FourscoreSkinState *s, int n, bool down)
+{
+    uint32_t bit = 1u << n;
+
+    if (n < 0 || n >= SKIN_BUTTON_COUNT) {
+        return;
+    }
+    if (n == SKIN_BUTTON_RINGER) {
+        if (down) {
+            s->ringer_silent = !s->ringer_silent;
+            qemu_set_irq(s->out[n], s->ringer_silent);
+        }
+        return;
+    }
+    /* a button the host pointer already holds stays with it */
+    if ((s->gesture == SKIN_GESTURE_BUTTON && s->gesture_button == n) ||
+        down == !!(s->remote_buttons & bit)) {
+        return;
+    }
+    s->remote_buttons = down ? (s->remote_buttons | bit) : (s->remote_buttons & ~bit);
+    skin_momentary(s, n, down);
+}
+
+void fourscore_skin_remote_release(FourscoreSkinState *s)
+{
+    fourscore_skin_remote_touch(s, false, 0, 0);
+    for (int n = 0; n < SKIN_BUTTON_COUNT; n++) {
+        if (s->remote_buttons & (1u << n)) {
+            fourscore_skin_remote_button(s, n, false);
+        }
     }
 }
 
@@ -290,6 +356,8 @@ static void skin_reset_hold(Object *obj, ResetType type)
     /* the touch controller forgets its finger too; a press still held drives nothing more */
     s->press_pending = false;
     s->gesture = s->btn_down ? SKIN_GESTURE_IGNORED : SKIN_GESTURE_NONE;
+    s->remote_touching = false;
+    s->remote_buttons = 0;
 }
 
 static void skin_get_rotation(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)

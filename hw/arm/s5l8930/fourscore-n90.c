@@ -46,6 +46,9 @@ struct FourscoreN90MachineState {
     char *stage;
     char *boot_bundle;
     char *skin;
+    /* web remote port (0 for none) and the file with its access code */
+    uint16_t remote_port;
+    char *remote_token_file;
     uint32_t entry;
     /* first argument register at entry, the kernel's boot_args pointer */
     uint32_t entry_r0;
@@ -230,6 +233,15 @@ static void fourscore_n90_init(MachineState *machine)
     if (machine->audiodev) {
         object_property_set_str(OBJECT(m->soc), "audiodev", machine->audiodev, &error_abort);
     }
+    if (m->remote_port) {
+        if (!m->remote_token_file) {
+            error_report("fourscore-n90: remote-port needs remote-token-file");
+            exit(EXIT_FAILURE);
+        }
+        object_property_set_uint(OBJECT(m->soc), "remote-port", m->remote_port, &error_abort);
+        object_property_set_str(OBJECT(m->soc), "remote-token-file", m->remote_token_file,
+                                &error_abort);
+    }
     /* a later stage expects the clock tree llb would have programmed */
     object_property_set_bool(OBJECT(m->soc), "preset-clocks",
                              m->stage != NULL || m->boot_bundle != NULL, &error_abort);
@@ -305,6 +317,31 @@ static void n90_set_skin(Object *obj, const char *value, Error **errp)
     m->skin = g_strdup(value);
 }
 
+static char *n90_get_remote_token_file(Object *obj, Error **errp)
+{
+    return g_strdup(FOURSCORE_N90_MACHINE(obj)->remote_token_file);
+}
+
+static void n90_set_remote_token_file(Object *obj, const char *value, Error **errp)
+{
+    FourscoreN90MachineState *m = FOURSCORE_N90_MACHINE(obj);
+
+    g_free(m->remote_token_file);
+    m->remote_token_file = g_strdup(value);
+}
+
+static void n90_get_remote_port(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    visit_type_uint16(v, name, &FOURSCORE_N90_MACHINE(obj)->remote_port, errp);
+}
+
+static void n90_set_remote_port(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    visit_type_uint16(v, name, &FOURSCORE_N90_MACHINE(obj)->remote_port, errp);
+}
+
 static void n90_get_ecid(Object *obj, Visitor *v, const char *name,
                          void *opaque, Error **errp)
 {
@@ -327,6 +364,7 @@ static void fourscore_n90_finalize(Object *obj)
     g_free(FOURSCORE_N90_MACHINE(obj)->stage);
     g_free(FOURSCORE_N90_MACHINE(obj)->boot_bundle);
     g_free(FOURSCORE_N90_MACHINE(obj)->skin);
+    g_free(FOURSCORE_N90_MACHINE(obj)->remote_token_file);
 }
 
 static void fourscore_n90_class_init(ObjectClass *oc, const void *data)
@@ -353,6 +391,14 @@ static void fourscore_n90_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "skin", n90_get_skin, n90_set_skin);
     object_class_property_set_description(oc, "skin",
         "device frame layout (json) shown around the screen; its buttons take mouse clicks");
+    object_class_property_add(oc, "remote-port", "uint16", n90_get_remote_port, n90_set_remote_port,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "remote-port",
+        "port of the web remote that drives the phone from another phone's browser; 0 for none");
+    object_class_property_add_str(oc, "remote-token-file", n90_get_remote_token_file,
+                                  n90_set_remote_token_file);
+    object_class_property_set_description(oc, "remote-token-file",
+        "file (mode 0600) holding the web remote's access code");
     object_class_property_add(oc, "ecid", "uint64", n90_get_ecid, n90_set_ecid,
                               NULL, NULL);
     object_class_property_set_description(oc, "ecid",

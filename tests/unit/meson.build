@@ -54,6 +54,7 @@ tests = {
                       '../../hw/arm/s5l8930/sgx/usse-decode.c', '../../hw/arm/s5l8930/sgx/usse-alu.c', '../../hw/arm/s5l8930/sgx/usse-int.c', '../../hw/arm/s5l8930/sgx/usse-flow.c'],
   'test-sgx-job': ['../../hw/arm/s5l8930/sgx/job.c', '../../hw/arm/s5l8930/sgx/zls.c', '../../hw/arm/s5l8930/sgx/pds-exec.c',
                    '../../hw/arm/s5l8930/sgx/usse-decode.c', '../../hw/arm/s5l8930/sgx/usse-alu.c', '../../hw/arm/s5l8930/sgx/usse-int.c', '../../hw/arm/s5l8930/sgx/usse-flow.c'],
+  'test-fourscore-remote': ['../../hw/arm/s5l8930/remote-proto.c'],
   'check-qom-interface': [qom],
   'check-qom-proplist': [qom],
   'test-qemu-opts': [],

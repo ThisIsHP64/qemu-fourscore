@@ -148,6 +148,9 @@ struct S5L8930State {
     char *skin_layout;
     /* host audio backend id for the speaker path (i2s0); NULL keeps it silent */
     char *audiodev;
+    /* web remote port (0 for none) and the file holding its access code */
+    uint16_t remote_port;
+    char *remote_token_file;
 };
 
 /* loads the securerom image into the rom region; returns false and sets errp on failure */

@@ -109,6 +109,9 @@ struct S5L8930DisplayPipeState {
     DisplaySurface *upright;
     /* framebuffer iboot would have left on screen, reapplied on every reset; stride 0 means none */
     uint32_t boot_fb_addr, boot_fb_width, boot_fb_height, boot_fb_stride;
+    /* told after every compose that changed the panel or its turn, with the bql held (the web remote) */
+    void (*panel_notify)(void *opaque);
+    void *panel_notify_opaque;
 };
 
 /*
@@ -127,5 +130,15 @@ void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *p
 
 /* turns the console picture (frame and panel) clockwise by 0, 90, 180 or 270 degrees */
 void s5l8930_displaypipe_set_rotation(S5L8930DisplayPipeState *s, uint32_t degrees);
+
+/* registers the one listener told when the panel changes; fn NULL removes it */
+void s5l8930_displaypipe_set_panel_notify(S5L8930DisplayPipeState *s, void (*fn)(void *opaque),
+                                          void *opaque);
+
+/*
+ * the panel as last composed: upright, N90_PANEL_WIDTH x N90_PANEL_HEIGHT xrgb8888. rotation gets
+ * the clockwise turn the window shows it at. only valid while the bql is held
+ */
+const uint32_t *s5l8930_displaypipe_panel(S5L8930DisplayPipeState *s, uint32_t *rotation);
 
 #endif

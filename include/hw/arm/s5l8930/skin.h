@@ -99,6 +99,13 @@ struct FourscoreSkinState {
     bool press_pending;
     SkinGesture gesture;
     int gesture_button;
+
+    /*
+     * the web remote's finger and the momentary buttons it holds (a mask of SKIN_BUTTON_*). one finger
+     * drives the panel at a time, so whichever of the remote and the host pointer touched first keeps it
+     */
+    bool remote_touching;
+    uint32_t remote_buttons;
 };
 
 /* the frame the console should show and where the panel sits in it */
@@ -106,5 +113,17 @@ const SkinLayout *fourscore_skin_layout(FourscoreSkinState *s);
 
 /* turns the device to a clockwise angle (0, 90, 180 or 270): window, pointer and accelerometer follow */
 void fourscore_skin_set_rotation(FourscoreSkinState *s, uint32_t degrees);
+
+/*
+ * the web remote's finger at upright panel pixel x, y: touching puts it down or moves it, !touching
+ * lifts it. ignored while the host pointer holds the panel
+ */
+void fourscore_skin_remote_touch(FourscoreSkinState *s, bool touching, int x, int y);
+
+/* the web remote pressing or letting go of button n; the ringer flips on each press */
+void fourscore_skin_remote_button(FourscoreSkinState *s, int n, bool down);
+
+/* lifts whatever the web remote still holds, for a remote that went away mid press */
+void fourscore_skin_remote_release(FourscoreSkinState *s);
 
 #endif

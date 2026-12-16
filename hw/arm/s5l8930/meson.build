@@ -84,3 +84,14 @@ if sgx_vulkan_libs[0].found() and sgx_vulkan_libs[1].found()
     'sgx/vk/tex-arena.c',
   ), sgx_glsl_h, sgx_vulkan])
 endif
+
+# web remote: built when libjpeg is found, as it sends the panel as jpeg pictures. without it the
+# machine refuses its remote-port option instead of serving nothing
+if jpeg.found()
+  remote_page_h = custom_target('remote-page.h',
+    input: files('remote/index.html', 'remote/remote.js'),
+    output: 'remote-page.h',
+    command: [python, files('remote/embed.py'), '@OUTPUT@', '@INPUT@'])
+  arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files('remote.c', 'remote-proto.c'),
+                                                             remote_page_h, jpeg])
+endif

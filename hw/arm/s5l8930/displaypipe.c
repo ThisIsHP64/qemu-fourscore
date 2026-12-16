@@ -514,6 +514,9 @@ static void dp_present(S5L8930DisplayPipeState *s)
     }
     s->composes++;
     s->compose_us += g_get_monotonic_time() - t0;
+    if ((full || first >= 0) && s->panel_notify) {
+        s->panel_notify(s->panel_notify_opaque);
+    }
     if (full) {
         if (s->rotation) {
             dp_rotate_rect(s, target, ds, 0, 0, s->frame_width, s->frame_height);
@@ -681,6 +684,19 @@ static void dp_invalidate_display(void *opaque)
     S5L8930DisplayPipeState *s = opaque;
 
     s->frame_stale = true;
+}
+
+void s5l8930_displaypipe_set_panel_notify(S5L8930DisplayPipeState *s, void (*fn)(void *opaque),
+                                          void *opaque)
+{
+    s->panel_notify = fn;
+    s->panel_notify_opaque = opaque;
+}
+
+const uint32_t *s5l8930_displaypipe_panel(S5L8930DisplayPipeState *s, uint32_t *rotation)
+{
+    *rotation = s->rotation;
+    return s->panel;
 }
 
 static const GraphicHwOps dp_gfx_ops = {

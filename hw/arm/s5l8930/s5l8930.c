@@ -25,6 +25,7 @@
 #include "hw/arm/s5l8930/bcm4329.h"
 #include "hw/arm/s5l8930/multitouch-n1.h"
 #include "hw/arm/s5l8930/skin.h"
+#include "hw/arm/s5l8930/remote.h"
 #include "hw/arm/s5l8930/lis331dlh.h"
 #include "hw/ssi/ssi.h"
 #include "chardev/char.h"
@@ -323,6 +324,25 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
         layout = fourscore_skin_layout(FOURSCORE_SKIN(skin));
         s5l8930_displaypipe_set_frame(&s->displaypipe, layout->pixels, layout->width, layout->height,
                                       layout->screen.x, layout->screen.y);
+
+        /* the web remote drives the same skin, so its touches and buttons meet the mouse's there */
+        if (s->remote_port) {
+            DeviceState *remote;
+
+            if (!object_class_by_name(TYPE_FOURSCORE_REMOTE)) {
+                error_setg(errp, "this qemu was built without the web remote (libjpeg was not found)");
+                return;
+            }
+            remote = qdev_new(TYPE_FOURSCORE_REMOTE);
+            object_property_add_child(OBJECT(dev), "remote", OBJECT(remote));
+            qdev_prop_set_uint16(remote, "port", s->remote_port);
+            qdev_prop_set_string(remote, "token-file", s->remote_token_file);
+            object_property_set_link(OBJECT(remote), "skin", OBJECT(skin), &error_abort);
+            object_property_set_link(OBJECT(remote), "display", OBJECT(&s->displaypipe), &error_abort);
+            if (!qdev_realize_and_unref(remote, NULL, errp)) {
+                return;
+            }
+        }
     }
     {
         DeviceState *iop = qdev_new("s5l8930-iop");
@@ -482,6 +502,8 @@ static const Property s5l8930_properties[] = {
     /* device frame layout (json) the console shows around the panel; empty for the bare panel */
     DEFINE_PROP_STRING("skin-layout", S5L8930State, skin_layout),
     DEFINE_PROP_STRING("audiodev", S5L8930State, audiodev),
+    DEFINE_PROP_UINT16("remote-port", S5L8930State, remote_port, 0),
+    DEFINE_PROP_STRING("remote-token-file", S5L8930State, remote_token_file),
 };
 
 static void s5l8930_class_init(ObjectClass *oc, const void *data)

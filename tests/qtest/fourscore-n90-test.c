@@ -14,6 +14,8 @@
 #include "qemu/bswap.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #define N90_ARGS            "-M fourscore-n90"
 #define SOC_PATH            "/machine/soc"
@@ -5605,6 +5607,332 @@ static void test_vxd_dump(void)
     unlink(path);
 }
 
+/*
+ * web remote: a client on loopback (an allowed address) speaks to the machine's remote over a real
+ * socket. without a guest nothing presents frames, so input is checked where qtest can see it: the
+ * skin's button outputs and its rotation property
+ */
+#define REMOTE_CODE "qtest-access-code-0123456789"
+
+typedef struct RemoteFixture {
+    QTestState *qts;
+    char *dir;
+    char *code_file;
+    int port;
+} RemoteFixture;
+
+/* a port free right now; another program taking it before qemu does would only fail this test */
+static int remote_free_port(void)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t len = sizeof(a);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int port;
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(bind(fd, (struct sockaddr *)&a, sizeof(a)), ==, 0);
+    g_assert_cmpint(getsockname(fd, (struct sockaddr *)&a, &len), ==, 0);
+    port = ntohs(a.sin_port);
+    close(fd);
+    return port;
+}
+
+static void remote_start(RemoteFixture *f)
+{
+    f->dir = g_dir_make_tmp("fourscore-remote-XXXXXX", NULL);
+    g_assert_nonnull(f->dir);
+    f->code_file = g_build_filename(f->dir, "remote-code", NULL);
+    g_assert_true(g_file_set_contents(f->code_file, REMOTE_CODE "\n", -1, NULL));
+    g_assert_cmpint(chmod(f->code_file, 0600), ==, 0);
+    f->port = remote_free_port();
+    f->qts = qtest_initf(N90_ARGS ",remote-port=%d,remote-token-file=%s", f->port, f->code_file);
+}
+
+static void remote_stop(RemoteFixture *f)
+{
+    qtest_quit(f->qts);
+    unlink(f->code_file);
+    rmdir(f->dir);
+    g_free(f->code_file);
+    g_free(f->dir);
+}
+
+static int remote_connect(RemoteFixture *f)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                             .sin_port = htons(f->port) };
+    struct timeval tv = { .tv_sec = 5 };
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(connect(fd, (struct sockaddr *)&a, sizeof(a)), ==, 0);
+    g_assert_cmpint(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)), ==, 0);
+    return fd;
+}
+
+static void remote_write(int fd, const void *buf, size_t len)
+{
+    g_assert_cmpint(send(fd, buf, len, MSG_NOSIGNAL), ==, (ssize_t)len);
+}
+
+/* reads until the peer closes or the http head ends; returns what arrived */
+static char *remote_read_head(int fd)
+{
+    GString *s = g_string_new(NULL);
+    char c;
+
+    while (recv(fd, &c, 1, 0) == 1) {
+        g_string_append_c(s, c);
+        if (g_str_has_suffix(s->str, "\r\n\r\n")) {
+            break;
+        }
+    }
+    return g_string_free(s, false);
+}
+
+static void remote_read_exact(int fd, uint8_t *buf, size_t len)
+{
+    size_t got = 0;
+
+    while (got < len) {
+        ssize_t n = recv(fd, buf + got, len - got, 0);
+
+        g_assert_cmpint(n, >, 0);
+        got += n;
+    }
+}
+
+/* one server frame, unmasked and unfragmented; payload must hold *len bytes */
+static uint8_t remote_read_any_frame(int fd, uint8_t *payload, size_t *len)
+{
+    uint8_t h[10];
+    uint64_t n;
+
+    remote_read_exact(fd, h, 2);
+    g_assert_cmphex(h[0] & 0xf0, ==, 0x80);
+    g_assert_false(h[1] & 0x80);
+    n = h[1] & 0x7f;
+    if (n == 126) {
+        remote_read_exact(fd, h + 2, 2);
+        n = (h[2] << 8) | h[3];
+    } else if (n == 127) {
+        remote_read_exact(fd, h + 2, 8);
+        n = 0;
+        for (int i = 0; i < 8; i++) {
+            n = (n << 8) | h[2 + i];
+        }
+    }
+    g_assert_cmpuint(n, <=, *len);
+    remote_read_exact(fd, payload, n);
+    *len = n;
+    return h[0] & 0x0f;
+}
+
+/*
+ * the next frame that is not a picture. the console's refresh may present at any time, so pictures
+ * can come between any two messages; each is checked to be a whole 640x960 jpeg on the way past
+ */
+static uint8_t remote_read_frame(int fd, uint8_t *payload, size_t *len)
+{
+    const size_t cap = 1024 * 1024;
+    g_autofree uint8_t *buf = g_malloc(cap);
+
+    for (;;) {
+        size_t n = cap;
+        uint8_t op = remote_read_any_frame(fd, buf, &n);
+
+        if (op == 0x2 && n > 6 && buf[0] == 1) {
+            g_assert_cmpuint(buf[1], <=, 3);
+            g_assert_cmpuint(buf[2] | (buf[3] << 8), ==, 640);
+            g_assert_cmpuint(buf[4] | (buf[5] << 8), ==, 960);
+            g_assert_cmphex(buf[6], ==, 0xff);
+            g_assert_cmphex(buf[7], ==, 0xd8);
+            continue;
+        }
+        g_assert_cmpuint(n, <=, *len);
+        memcpy(payload, buf, n);
+        *len = n;
+        return op;
+    }
+}
+
+static void remote_send_frame(int fd, uint8_t opcode, const void *data, size_t len)
+{
+    uint8_t buf[256];
+    static const uint8_t mask[4] = { 0x5a, 0xa5, 0x3c, 0xc3 };
+
+    g_assert_cmpuint(len, <, 126);
+    buf[0] = 0x80 | opcode;
+    buf[1] = 0x80 | len;
+    memcpy(buf + 2, mask, 4);
+    for (size_t i = 0; i < len; i++) {
+        buf[6 + i] = ((const uint8_t *)data)[i] ^ mask[i & 3];
+    }
+    remote_write(fd, buf, 6 + len);
+}
+
+/* opens the websocket with the given origin host; returns the http status line's code */
+static int remote_upgrade(RemoteFixture *f, int fd, const char *origin)
+{
+    g_autofree char *req = g_strdup_printf(
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Origin: %s\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        f->port, origin);
+    g_autofree char *head = NULL;
+
+    remote_write(fd, req, strlen(req));
+    head = remote_read_head(fd);
+    if (g_str_has_prefix(head, "HTTP/1.1 101 ")) {
+        g_assert_nonnull(strstr(head, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        return 101;
+    }
+    return atoi(head + strlen("HTTP/1.1 "));
+}
+
+/* connects, upgrades and sends the access code; returns the socket once the server says ready */
+static int remote_session(RemoteFixture *f)
+{
+    g_autofree char *origin = g_strdup_printf("http://127.0.0.1:%d", f->port);
+    int fd = remote_connect(f);
+    uint8_t payload[16];
+    size_t len = sizeof(payload);
+
+    g_assert_cmpint(remote_upgrade(f, fd, origin), ==, 101);
+    remote_send_frame(fd, 0x1, REMOTE_CODE, strlen(REMOTE_CODE));
+    g_assert_cmpuint(remote_read_frame(fd, payload, &len), ==, 0x2);
+    g_assert_cmpuint(len, ==, 1);
+    g_assert_cmpuint(payload[0], ==, 2);
+    return fd;
+}
+
+/* polls an outcome the main loop produces after reading the socket */
+static bool remote_wait_irq(QTestState *qts, int n, bool level)
+{
+    for (int i = 0; i < 200; i++) {
+        /* a qtest command is a round trip on the socket interrupt changes arrive on, ahead of its answer */
+        qtest_readl(qts, VIC_BASE);
+        if (qtest_get_irq(qts, n) == level) {
+            return true;
+        }
+        g_usleep(10 * 1000);
+    }
+    return false;
+}
+
+static void test_remote_serves_page(void)
+{
+    RemoteFixture f;
+    g_autofree char *head = NULL;
+    g_autofree char *nf = NULL;
+    int fd;
+
+    remote_start(&f);
+    fd = remote_connect(&f);
+    remote_write(fd, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 35);
+    head = remote_read_head(fd);
+    g_assert_true(g_str_has_prefix(head, "HTTP/1.1 200 OK\r\n"));
+    g_assert_nonnull(strstr(head, "Content-Type: text/html"));
+    g_assert_nonnull(strstr(head, "Content-Security-Policy: "));
+    close(fd);
+
+    fd = remote_connect(&f);
+    remote_write(fd, "GET /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 42);
+    nf = remote_read_head(fd);
+    g_assert_true(g_str_has_prefix(nf, "HTTP/1.1 404 "));
+    close(fd);
+
+    /* a name in the host header could be a rebound name of some other site */
+    fd = remote_connect(&f);
+    remote_write(fd, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n", 38);
+    g_free(nf);
+    nf = remote_read_head(fd);
+    g_assert_true(g_str_has_prefix(nf, "HTTP/1.1 421 "));
+    close(fd);
+    remote_stop(&f);
+}
+
+static void test_remote_refuses_strangers(void)
+{
+    RemoteFixture f;
+    g_autofree char *origin = NULL;
+    uint8_t payload[16];
+    size_t len = sizeof(payload);
+    int fd;
+
+    remote_start(&f);
+    /* a page from another site may not open the socket */
+    fd = remote_connect(&f);
+    g_assert_cmpint(remote_upgrade(&f, fd, "http://evil.example"), ==, 403);
+    close(fd);
+
+    /* a wrong code is told so with close code 4001 and let go */
+    origin = g_strdup_printf("http://127.0.0.1:%d", f.port);
+    fd = remote_connect(&f);
+    g_assert_cmpint(remote_upgrade(&f, fd, origin), ==, 101);
+    remote_send_frame(fd, 0x1, "qtest-access-code-0123456780", 28);
+    g_assert_cmpuint(remote_read_frame(fd, payload, &len), ==, 0x8);
+    g_assert_cmpuint(len, ==, 2);
+    g_assert_cmpuint((payload[0] << 8) | payload[1], ==, 4001);
+    g_assert_cmpint(recv(fd, payload, 1, 0), ==, 0);
+    close(fd);
+
+    /* input before the code closes the connection */
+    fd = remote_connect(&f);
+    g_assert_cmpint(remote_upgrade(&f, fd, origin), ==, 101);
+    remote_send_frame(fd, 0x2, (const uint8_t[]){ 2, 0, 1 }, 3);
+    g_assert_cmpint(recv(fd, payload, 1, 0), ==, 0);
+    close(fd);
+    remote_stop(&f);
+}
+
+static void test_remote_drives_buttons_and_rotation(void)
+{
+    RemoteFixture f;
+    uint8_t payload[16];
+    size_t len = sizeof(payload);
+    int fd, fd2;
+    bool turned = false;
+
+    remote_start(&f);
+    qtest_irq_intercept_out_named(f.qts, SOC_PATH "/skin", "button");
+    fd = remote_session(&f);
+
+    /* home down and up */
+    remote_send_frame(fd, 0x2, (const uint8_t[]){ 2, 0, 1 }, 3);
+    g_assert_true(remote_wait_irq(f.qts, 0, true));
+    remote_send_frame(fd, 0x2, (const uint8_t[]){ 2, 0, 0 }, 3);
+    g_assert_true(remote_wait_irq(f.qts, 0, false));
+
+    /* a turn to 90 degrees reaches the skin */
+    remote_send_frame(fd, 0x2, (const uint8_t[]){ 3, 1 }, 2);
+    for (int i = 0; i < 200 && !turned; i++) {
+        QDict *r = qtest_qmp(f.qts, "{ 'execute': 'qom-get', 'arguments': { 'path': %s, "
+                             "'property': 'rotation' } }", SOC_PATH "/skin");
+
+        turned = qdict_get_int(r, "return") == 90;
+        qobject_unref(r);
+        if (!turned) {
+            g_usleep(10 * 1000);
+        }
+    }
+    g_assert_true(turned);
+
+    /* power held by this page is let go when another page takes over */
+    remote_send_frame(fd, 0x2, (const uint8_t[]){ 2, 1, 1 }, 3);
+    g_assert_true(remote_wait_irq(f.qts, 1, true));
+    fd2 = remote_session(&f);
+    g_assert_true(remote_wait_irq(f.qts, 1, false));
+    g_assert_cmpuint(remote_read_frame(fd, payload, &len), ==, 0x8);
+    g_assert_cmpuint((payload[0] << 8) | payload[1], ==, 4002);
+    close(fd);
+
+    /* a malformed message ends the session */
+    remote_send_frame(fd2, 0x2, (const uint8_t[]){ 2, 9, 1 }, 3);
+    g_assert_cmpint(recv(fd2, payload, 1, 0), ==, 0);
+    close(fd2);
+    remote_stop(&f);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -5830,6 +6158,9 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/vxd/padding-wraps", test_vxd_padding_wraps);
     qtest_add_func("/fourscore-n90/vxd/to-host-full", test_vxd_to_host_full);
     qtest_add_func("/fourscore-n90/vxd/dump", test_vxd_dump);
+    qtest_add_func("/fourscore-n90/remote/serves-page", test_remote_serves_page);
+    qtest_add_func("/fourscore-n90/remote/refuses-strangers", test_remote_refuses_strangers);
+    qtest_add_func("/fourscore-n90/remote/drives-buttons-and-rotation", test_remote_drives_buttons_and_rotation);
 
     return g_test_run();
 }
