@@ -1554,11 +1554,28 @@ static void arm_cpu_set_asid_jmp_cache(Object *obj, bool value, Error **errp)
     ARM_CPU(obj)->asid_jmp_cache = value;
 }
 
+static bool arm_cpu_get_asid_tlb(Object *obj, Error **errp)
+{
+    return ARM_CPU(obj)->asid_tlb;
+}
+
+static void arm_cpu_set_asid_tlb(Object *obj, bool value, Error **errp)
+{
+    /* safe at any time: the next switch with it off frees the saved tlbs and flushes */
+    ARM_CPU(obj)->asid_tlb = value;
+}
+
 static void arm_cpu_post_init(Object *obj)
 {
     ARMCPU *cpu = ARM_CPU(obj);
 
     cpu->asid_jmp_cache = true;
+    cpu->asid_tlb = true;
+    object_property_add_bool(obj, "asid-tlb", arm_cpu_get_asid_tlb,
+                             arm_cpu_set_asid_tlb);
+    object_property_set_description(obj, "asid-tlb",
+                                    "Keep the EL1&0 TLBs of each ASID across "
+                                    "CONTEXTIDR writes (needs asid-jmp-cache)");
     object_property_add_bool(obj, "asid-jmp-cache", arm_cpu_get_asid_jmp_cache,
                              arm_cpu_set_asid_jmp_cache);
     object_property_set_description(obj, "asid-jmp-cache",

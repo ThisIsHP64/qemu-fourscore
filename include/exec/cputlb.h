@@ -130,13 +130,16 @@ void tlb_flush(CPUState *cpu);
  * tlb_flush_asid_switch:
  * @cpu: CPU whose TLB should be flushed, which must be the calling vcpu
  * @asid: the address space id the guest has just switched to
+ * @keep: the mmu indices whose translations the address space id tags
  *
- * Flush the entire TLB like tlb_flush, but keep the jump cache of the
- * previous address space id and make @asid's jump cache active instead of
- * clearing it.  only valid when nothing but the id changes: any page table
- * or permission change must still go through a real flush.
+ * Switch to @asid: the TLBs of the @keep indices are saved for the previous
+ * address space id and @asid's saved ones restored (or started empty), the
+ * other indices are flushed like tlb_flush, and @asid's jump cache becomes
+ * active instead of being cleared.  @keep 0 flushes every index.  only valid
+ * when nothing but the id changes: any page table or permission change must
+ * still go through a real flush, which reaches the saved TLBs too.
  */
-void tlb_flush_asid_switch(CPUState *cpu, uint64_t asid);
+void tlb_flush_asid_switch(CPUState *cpu, uint64_t asid, MMUIdxMap keep);
 
 /**
  * tlb_flush_all_cpus_synced:
@@ -248,7 +251,8 @@ static inline void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
 static inline void tlb_flush(CPUState *cpu)
 {
 }
-static inline void tlb_flush_asid_switch(CPUState *cpu, uint64_t asid)
+static inline void tlb_flush_asid_switch(CPUState *cpu, uint64_t asid,
+                                         MMUIdxMap keep)
 {
 }
 static inline void tlb_flush_all_cpus_synced(CPUState *src_cpu)

@@ -421,7 +421,25 @@ static void contextidr_write(CPUARMState *env, const ARMCPRegInfo *ri,
          * the jump cache is per asid instead, so it survives the switch.
          */
         if (contextidr_is_asid_switch(env, ri)) {
-            tlb_flush_asid_switch(CPU(cpu), extract64(value, 0, 8));
+            MMUIdxMap keep = 0;
+
+            if (cpu->asid_tlb) {
+                /*
+                 * the translations the asid tags: pl1 and pl0 of the security state the switch
+                 * is in. contextidr_is_asid_switch only lets a secure write through with an
+                 * aarch32 el3, where secure pl1 is el3 itself (how the phone's kernel runs)
+                 */
+                if (arm_feature(env, ARM_FEATURE_EL3)) {
+                    keep = 1 << arm_to_core_mmu_idx(ARMMMUIdx_E30_0) |
+                           1 << arm_to_core_mmu_idx(ARMMMUIdx_E3) |
+                           1 << arm_to_core_mmu_idx(ARMMMUIdx_E30_3_PAN);
+                } else {
+                    keep = 1 << arm_to_core_mmu_idx(ARMMMUIdx_E10_0) |
+                           1 << arm_to_core_mmu_idx(ARMMMUIdx_E10_1) |
+                           1 << arm_to_core_mmu_idx(ARMMMUIdx_E10_1_PAN);
+                }
+            }
+            tlb_flush_asid_switch(CPU(cpu), extract64(value, 0, 8), keep);
             cpu->asid_switches++;
         } else {
             tlb_flush(CPU(cpu));

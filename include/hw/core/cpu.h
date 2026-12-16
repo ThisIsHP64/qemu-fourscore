@@ -521,6 +521,8 @@ struct CPUState {
 
     struct CPUJumpCache *tb_jmp_cache;
     struct CPUJumpCacheSet *tb_jmp_cache_set;
+    /* softmmu tlbs saved per address space id (see cputlb.c), guarded by tlb_c.lock */
+    struct CPUTLBSet *tlb_set;
 
     GArray *gdb_regs;
     int gdb_num_regs;

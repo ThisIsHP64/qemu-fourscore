@@ -934,6 +934,8 @@ struct ArchCPU {
     bool asid_jmp_cache;
     /* contextidr writes that switched jump caches instead of clearing */
     uint64_t asid_switches;
+    /* also keep the el1&0 softmmu tlbs per asid across those writes (see cputlb.c) */
+    bool asid_tlb;
 
     /* Coprocessor information */
     GHashTable *cp_regs;
