@@ -672,7 +672,7 @@ static inline bool tlb_flush_entry_locked(CPUTLBEntry *tlb_entry, vaddr page)
     return tlb_flush_entry_mask_locked(tlb_entry, page, -1);
 }
 
-/* Called with tlb_c.lock held */
+/* called with tlb_c.lock held */
 static void tlb_flush_vtlb_desc_mask_locked(CPUTLBDesc *d, vaddr page,
                                             vaddr mask)
 {
