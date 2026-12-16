@@ -64,16 +64,6 @@
 #define RETAIL_FUSES        0x00000407u
 #define DEFAULT_ECID        0x0000a3d1c5c0e004ULL
 
-#define OTG_BASE            0x86100000ULL
-#define OTG_GRSTCTL         0x010
-#define OTG_GINTSTS         0x014
-#define OTG_GINTMSK         0x018
-#define OTG_DCTL            0x804
-#define OTG_CSFTRST         (1u << 0)
-#define OTG_DCTL_SFTDISCON  (1u << 1)
-#define OTG_USBRST          (1u << 12)
-#define OTG_ENUMDONE        (1u << 13)
-
 #define I2C_BASE(n)         (0x83200000ULL + (n) * 0x100000)
 #define I2C_IRQ(n)          (19 + (n))
 #define I2C_ADDR            0x00
@@ -695,65 +685,6 @@ static void test_chipid_perf_bin_matches_pmgr(void)
     /* iboot panics if the fused performance bin and the pmgr disagree */
     g_assert_cmphex((fuses >> 9) & 0x7f, ==,
                     pmgr_read(qts, PMGR_PERF_STATE) >> 24);
-    qtest_quit(qts);
-}
-
-/* ----------------------------------------------------------------- usb otg */
-
-/* iboot never writes dctl; unmasking the reset interrupts is its "ready" signal */
-static void test_otg_connects_when_reset_irq_unmasked(void)
-{
-    QTestState *qts = qtest_init(N90_ARGS);
-
-    g_assert_cmphex(qtest_readl(qts, OTG_BASE + OTG_DCTL) & OTG_DCTL_SFTDISCON,
-                    ==, 0);
-    g_assert_cmphex(qtest_readl(qts, OTG_BASE + OTG_GINTSTS) &
-                    (OTG_USBRST | OTG_ENUMDONE), ==, 0);
-
-    qtest_writel(qts, OTG_BASE + OTG_GINTMSK, OTG_USBRST | OTG_ENUMDONE);
-    g_assert_cmphex(qtest_readl(qts, OTG_BASE + OTG_GINTSTS) &
-                    (OTG_USBRST | OTG_ENUMDONE), ==,
-                    OTG_USBRST | OTG_ENUMDONE);
-
-    /* the pending bits are write one to clear */
-    qtest_writel(qts, OTG_BASE + OTG_GINTSTS, OTG_USBRST | OTG_ENUMDONE);
-    g_assert_cmphex(qtest_readl(qts, OTG_BASE + OTG_GINTSTS) &
-                    (OTG_USBRST | OTG_ENUMDONE), ==, 0);
-    qtest_quit(qts);
-}
-
-static void test_otg_soft_disconnect_blocks_connect(void)
-{
-    QTestState *qts = qtest_init(N90_ARGS);
-
-    qtest_writel(qts, OTG_BASE + OTG_DCTL, OTG_DCTL_SFTDISCON);
-    qtest_writel(qts, OTG_BASE + OTG_GINTMSK, OTG_USBRST | OTG_ENUMDONE);
-    g_assert_cmphex(qtest_readl(qts, OTG_BASE + OTG_GINTSTS) &
-                    (OTG_USBRST | OTG_ENUMDONE), ==, 0);
-
-    /* firmware that does clear soft disconnect still connects */
-    qtest_writel(qts, OTG_BASE + OTG_DCTL, 0);
-    g_assert_cmphex(qtest_readl(qts, OTG_BASE + OTG_GINTSTS) &
-                    (OTG_USBRST | OTG_ENUMDONE), ==,
-                    OTG_USBRST | OTG_ENUMDONE);
-    qtest_quit(qts);
-}
-
-static void test_otg_core_reset_disconnects(void)
-{
-    QTestState *qts = qtest_init(N90_ARGS);
-
-    qtest_writel(qts, OTG_BASE + OTG_GINTMSK, OTG_USBRST);
-    qtest_writel(qts, OTG_BASE + OTG_GINTSTS, OTG_USBRST | OTG_ENUMDONE);
-    qtest_writel(qts, OTG_BASE + OTG_GRSTCTL, OTG_CSFTRST);
-    /* a reset core is idle again until firmware unmasks the interrupt */
-    g_assert_cmphex(qtest_readl(qts, OTG_BASE + OTG_GINTMSK), ==, 0);
-    g_assert_cmphex(qtest_readl(qts, OTG_BASE + OTG_GINTSTS) &
-                    (OTG_USBRST | OTG_ENUMDONE), ==, 0);
-    qtest_writel(qts, OTG_BASE + OTG_GINTMSK, OTG_USBRST);
-    g_assert_cmphex(qtest_readl(qts, OTG_BASE + OTG_GINTSTS) &
-                    (OTG_USBRST | OTG_ENUMDONE), ==,
-                    OTG_USBRST | OTG_ENUMDONE);
     qtest_quit(qts);
 }
 
@@ -5737,10 +5668,6 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/dart/unmapped-is-black",
                    test_dart_unmapped_is_black);
 
-    qtest_add_func("/fourscore-n90/otg/connects-when-reset-irq-unmasked",
-                   test_otg_connects_when_reset_irq_unmasked);
-    qtest_add_func("/fourscore-n90/otg/soft-disconnect-blocks-connect",
-                   test_otg_soft_disconnect_blocks_connect);
     qtest_add_func("/fourscore-n90/sdio/reset-and-clock", test_sdio_reset_and_clock);
     qtest_add_func("/fourscore-n90/sdio/cmd5-ocr", test_sdio_cmd5_ocr);
     qtest_add_func("/fourscore-n90/sdio/cis-manufacturer", test_sdio_cis_manufacturer);
@@ -5757,8 +5684,6 @@ int main(int argc, char **argv)
                    test_iop_registers_store_values);
     qtest_add_func("/fourscore-n90/iop/vic-softint-doorbell",
                    test_iop_vic_softint_doorbell);
-    qtest_add_func("/fourscore-n90/otg/core-reset-disconnects",
-                   test_otg_core_reset_disconnects);
 
     qtest_add_func("/fourscore-n90/fmi/interleaved-pin-reads",
                    test_fmi_interleaved_pin_reads);

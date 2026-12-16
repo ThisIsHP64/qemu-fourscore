@@ -21,8 +21,6 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
   'cdma.c',
   'fmi.c',
   'mipi-dsim.c',
-  'usbip.c',
-  'otg.c',
   'gpio.c',
   'skin.c',
   'skin-layout.c',

@@ -335,16 +335,6 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
         sysbus_mmio_map(SYS_BUS_DEVICE(iop), 0, S5L8930_IOP_BASE);
         s->iop = iop;
     }
-    {
-        DeviceState *otg = qdev_new("s5l8930-otg");
-
-        object_property_add_child(OBJECT(dev), "otg", OBJECT(otg));
-        if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(otg), errp)) {
-            return;
-        }
-        sysbus_mmio_map(SYS_BUS_DEVICE(otg), 0, S5L8930_OTG_BASE);
-        sysbus_connect_irq(SYS_BUS_DEVICE(otg), 0, s5l8930_irq(s, S5L8930_OTG_IRQ));
-    }
 
     if (!s5l8930_map(SYS_BUS_DEVICE(&s->cdma), S5L8930_CDMA_BASE, errp)) {
         return;
