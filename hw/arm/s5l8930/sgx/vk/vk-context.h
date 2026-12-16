@@ -43,7 +43,7 @@ typedef struct SGXVkInfo {
     uint32_t subgroup;   /* subgroup size */
     bool preserve32;     /* signed zeros, infinities and nans kept in f32 maths on request */
     bool preserve64;
-    bool denorm32;       /* f32 denormals kept on request */
+    bool ftz32;          /* f32 denormals flushed to zero on request */
     bool cache_control;  /* pipelines can be built on condition that the driver need not compile them */
 } SGXVkInfo;
 

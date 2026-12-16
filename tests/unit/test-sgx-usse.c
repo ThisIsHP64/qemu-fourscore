@@ -351,6 +351,29 @@ static void test_efo_negate_src0(void)
     }
 }
 
+/*
+ * a denormal intermediate flushes to zero like the gpu path's: efo r10, -pa16, |pa14|, |r13| [a0rneg] has
+ * m0 = |pa14| * -pa16 = -2.4e-42, so r10 = 0 - m1 = 0x0369f273, where keeping m0 would give 0x0369f23d. the
+ * caller's host float mode is left as it was
+ */
+static void test_efo_denormal_intermediate(void)
+{
+    static const uint64_t code[] = { W(0x8144070d, 0x3de42ad4), NOP_END };
+    USSEProgram prog = prog_of(code, 2);
+    USSEState st;
+    volatile float tiny = 1e-30f;
+
+    usse_state_init(&st);
+    st.p[0] = true;
+    st.pa[16] = 0x14902fba;
+    st.pa[14] = 0x2540cd19;
+    st.r[13] = 0x2e4faf1f;
+    g_assert_cmpint(usse_run(&st, &prog), ==, USSE_OK);
+    g_assert_cmphex(st.r[10], ==, 0x0369f273);
+    /* a host denormal still survives outside the interpreter */
+    g_assert_cmpfloat(tiny * 1e-10f, !=, 0.0f);
+}
+
 /* without the scale bit a c10 to c10 pack stays per channel: case 39 broadcasts c.a with pck.c10.c10 pa7, pa5, pa5 */
 static void test_pck_c10_broadcast(void)
 {
@@ -1048,6 +1071,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/minmax-point-size", test_minmax_point_size);
     g_test_add_func("/sgx/usse/fmad-negate-src0", test_fmad_negate_src0);
     g_test_add_func("/sgx/usse/efo-negate-src0", test_efo_negate_src0);
+    g_test_add_func("/sgx/usse/efo-denormal-intermediate", test_efo_denormal_intermediate);
     g_test_add_func("/sgx/usse/pck-c10-broadcast", test_pck_c10_broadcast);
     g_test_add_func("/sgx/usse/sopwm-alpha-channel0", test_sopwm_alpha_channel0);
     g_test_add_func("/sgx/usse/fpma-alpha-select", test_fpma_alpha_select);

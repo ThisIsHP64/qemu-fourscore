@@ -285,7 +285,8 @@ static SGXVkProgCache *prog_cache_new(SGXVk *vk, const char *cache_path, char *e
     const SGXVkInfo *info = sgx_vk_info(vk);
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     uint32_t workers = cpus >= 16 ? MAX_WORKERS : (cpus >= 8 ? 2 : 1);
-    uint8_t flags[3] = { info->preserve32, info->preserve64, info->denorm32 };
+    /* the last byte names the f32 denormal mode the float controls patch asks for */
+    uint8_t flags[4] = { info->preserve32, info->preserve64, info->ftz32, 'z' };
 
     if (!c) {
         snprintf(err, errlen, "out of memory");

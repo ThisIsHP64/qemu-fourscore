@@ -448,14 +448,16 @@ bool sgx_vk_flush(SGXVk *vk, char *err, size_t errlen)
 #define SPV_OP_CAPABILITY 17u
 #define SPV_OP_ENTRY_POINT 15u
 #define SPV_OP_EXECUTION_MODE 16u
-#define SPV_DENORM_PRESERVE 4459u
+#define SPV_DENORM_FLUSH_TO_ZERO 4460u
 #define SPV_SIGNED_ZERO_INF_NAN_PRESERVE 4461u
 
 /*
- * asks the driver to keep signed zeros, infinities, nans and (when it can) denormals, the way the c
- * interpreter computes on the host: by default gpu compilers may fold x == y ? x : y to y, drop a -0 and
- * flush denormal intermediates. glsl has no way to say so, hence the patch: a capability after the header
- * and an execution mode right after the entry point, per float width the device supports
+ * asks the driver to keep signed zeros, infinities and nans and (when it can) to flush f32 denormals, the way
+ * the c interpreter computes on the host: by default gpu compilers may fold x == y ? x : y to y, drop a -0, and
+ * keep or flush denormal intermediates as they like. the alu reads and writes denormals as zero, and drivers
+ * do not reliably keep them even when asked (radv on mesa 26.2.4), so both sides flush. glsl has no way to say
+ * so, hence the patch: a capability after the header and an execution mode right after the entry point, per
+ * float width the device supports
  */
 static uint32_t *add_float_controls(const SGXVk *vk, const uint32_t *in, size_t n, size_t *out_n)
 {
@@ -472,8 +474,8 @@ static uint32_t *add_float_controls(const SGXVk *vk, const uint32_t *in, size_t 
         modes[nmodes][0] = SPV_SIGNED_ZERO_INF_NAN_PRESERVE;
         modes[nmodes++][1] = 64;
     }
-    if (vk->info.denorm32) {
-        modes[nmodes][0] = SPV_DENORM_PRESERVE;
+    if (vk->info.ftz32) {
+        modes[nmodes][0] = SPV_DENORM_FLUSH_TO_ZERO;
         modes[nmodes++][1] = 32;
     }
     out = malloc((n + 2 * nmodes + 4 * nmodes) * sizeof(uint32_t));
@@ -900,7 +902,7 @@ static bool open_device(SGXVk *vk, char *err, size_t errlen)
     vk->info.subgroup = p11.subgroupSize;
     vk->info.preserve32 = p12.shaderSignedZeroInfNanPreserveFloat32;
     vk->info.preserve64 = p12.shaderSignedZeroInfNanPreserveFloat64;
-    vk->info.denorm32 = p12.shaderDenormPreserveFloat32;
+    vk->info.ftz32 = p12.shaderDenormFlushToZeroFloat32;
     vk->info.quad_compute = (p11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
                             (p11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);
     vk->queue_family = compute_family(vk->phys);

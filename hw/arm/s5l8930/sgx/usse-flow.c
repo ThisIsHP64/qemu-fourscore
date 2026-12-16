@@ -3,6 +3,9 @@
  */
 #include <stdlib.h>
 #include "usse-internal.h"
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
 #define STEP_LIMIT 65536
 #define VISIT_SLOTS 8192
@@ -823,7 +826,69 @@ static void start_task(USSEState *st, const USSEProgram *prog)
     st->next_phase = st->has_next_phase ? prog->phase1 : 0;
 }
 
-USSEStatus usse_run(USSEState *st, const USSEProgram *prog)
+/*
+ * the alu reads and writes f32 denormals as zero, and the gpu path asks its driver to flush denormal
+ * intermediates too (vk-context.c), so a program runs with the host fpu flushing them: a product or sum
+ * inside one instruction then rounds the same on both paths. the caller's mode comes back afterwards, since
+ * the same thread may run tcg, whose hardfloat paths rely on ieee denormals
+ */
+#if defined(__SSE__)
+#define FTZ_DAZ (_MM_FLUSH_ZERO_ON | 0x0040u)   /* 0x0040 is denormals are zero */
+typedef unsigned int HostFpMode;
+
+static inline HostFpMode host_fp_flush(void)
+{
+    HostFpMode old = _mm_getcsr();
+
+    if ((old & FTZ_DAZ) != FTZ_DAZ) {
+        _mm_setcsr(old | FTZ_DAZ);
+    }
+    return old;
+}
+
+static inline void host_fp_restore(HostFpMode old)
+{
+    if ((old & FTZ_DAZ) != FTZ_DAZ) {
+        _mm_setcsr(old);
+    }
+}
+#elif defined(__aarch64__)
+#define FPCR_FZ (1ull << 24)
+typedef uint64_t HostFpMode;
+
+static inline HostFpMode host_fp_flush(void)
+{
+    HostFpMode old;
+
+    __asm__ volatile("mrs %0, fpcr" : "=r"(old));
+    if (!(old & FPCR_FZ)) {
+        __asm__ volatile("msr fpcr, %0" : : "r"(old | FPCR_FZ));
+    }
+    return old;
+}
+
+static inline void host_fp_restore(HostFpMode old)
+{
+    if (!(old & FPCR_FZ)) {
+        __asm__ volatile("msr fpcr, %0" : : "r"(old));
+    }
+}
+#else
+/* other hosts keep ieee denormals: only intermediates that go denormal can then differ from the gpu path */
+typedef int HostFpMode;
+
+static inline HostFpMode host_fp_flush(void)
+{
+    return 0;
+}
+
+static inline void host_fp_restore(HostFpMode old)
+{
+    (void)old;
+}
+#endif
+
+static USSEStatus run_lone(USSEState *st, const USSEProgram *prog)
 {
     start_task(st, prog);
     while (!st->done) {
@@ -853,7 +918,7 @@ USSEStatus usse_run(USSEState *st, const USSEProgram *prog)
     return USSE_OK;
 }
 
-USSEStatus usse_run_quad(USSEState *lanes[USSE_QUAD], const USSEProgram *prog, uint32_t *fault_lane)
+static USSEStatus run_quad(USSEState *lanes[USSE_QUAD], const USSEProgram *prog, uint32_t *fault_lane)
 {
     *fault_lane = 0;
     for (uint32_t l = 0; l < USSE_QUAD; l++) {
@@ -912,4 +977,22 @@ USSEStatus usse_run_quad(USSEState *lanes[USSE_QUAD], const USSEProgram *prog, u
             advance(group[i], w, next);
         }
     }
+}
+
+USSEStatus usse_run(USSEState *st, const USSEProgram *prog)
+{
+    HostFpMode mode = host_fp_flush();
+    USSEStatus status = run_lone(st, prog);
+
+    host_fp_restore(mode);
+    return status;
+}
+
+USSEStatus usse_run_quad(USSEState *lanes[USSE_QUAD], const USSEProgram *prog, uint32_t *fault_lane)
+{
+    HostFpMode mode = host_fp_flush();
+    USSEStatus status = run_quad(lanes, prog, fault_lane);
+
+    host_fp_restore(mode);
+    return status;
 }
