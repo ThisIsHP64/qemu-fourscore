@@ -232,11 +232,12 @@ static bool append(char **src, size_t *cap, size_t *at, const char *fmt, ...)
 /*
  * the program's addresses only ever meet as code_base + offset - base_va, so the shader gets code_base
  * relative to instruction 0 and a base of 0: the same code loaded elsewhere in a later boot is the same shader
- * and hits the compile caches
+ * and hits the compile caches. a program with no absolute target never reads it, so it gets 0: drivers move
+ * code inside a heap whose base stays put, and the offset would otherwise make each move a new shader
  */
-static uint32_t relative_code_base(const USSEProgram *prog)
+uint32_t sgx_usse_relative_code_base(const USSEProgram *prog)
 {
-    return prog->code_base - prog->base_va;
+    return usse_program_uses_code_base(prog) ? prog->code_base - prog->base_va : 0;
 }
 
 static char *straight_source(const USSEProgram *prog)
@@ -259,7 +260,7 @@ static char *straight_source(const USSEProgram *prog)
                 "    usse_prog_code_base = %uu;\n"
                 "    usse_prog_base_va = %uu;\n"
                 "    usse_run_begin();\n",
-                prog->count, prog->entry, prog->phase1, relative_code_base(prog), 0u);
+                prog->count, prog->entry, prog->phase1, sgx_usse_relative_code_base(prog), 0u);
     while (ok && steps++ <= 2 * prog->count) {
         uint64_t word;
         uint32_t op;
@@ -351,7 +352,7 @@ char *sgx_usse_program_source(const USSEProgram *prog)
                            "            return;\n"
                            "        }\n"
                            "        switch (qpc) {\n",
-                           prog->count, prog->entry, prog->phase1, relative_code_base(prog), 0u);
+                           prog->count, prog->entry, prog->phase1, sgx_usse_relative_code_base(prog), 0u);
     for (uint32_t i = 0; i < prog->count; i++) {
         uint64_t word = prog->insn[i];
         uint32_t op = HI_BITS(word, 27, 31);

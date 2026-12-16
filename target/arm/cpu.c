@@ -1543,9 +1543,29 @@ static void arm_cpu_propagate_feature_implications(ARMCPU *cpu)
     }
 }
 
+static bool arm_cpu_get_asid_jmp_cache(Object *obj, Error **errp)
+{
+    return ARM_CPU(obj)->asid_jmp_cache;
+}
+
+static void arm_cpu_set_asid_jmp_cache(Object *obj, bool value, Error **errp)
+{
+    /* safe at any time: disabling falls back to full flushes, which clear every cache */
+    ARM_CPU(obj)->asid_jmp_cache = value;
+}
+
 static void arm_cpu_post_init(Object *obj)
 {
     ARMCPU *cpu = ARM_CPU(obj);
+
+    cpu->asid_jmp_cache = true;
+    object_property_add_bool(obj, "asid-jmp-cache", arm_cpu_get_asid_jmp_cache,
+                             arm_cpu_set_asid_jmp_cache);
+    object_property_set_description(obj, "asid-jmp-cache",
+                                    "Keep the jump cache of each ASID across "
+                                    "CONTEXTIDR writes instead of clearing it");
+    object_property_add_uint64_ptr(obj, "asid-switches", &cpu->asid_switches,
+                                   OBJ_PROP_FLAG_READ);
 
     /*
      * Some features imply others. Figure this out now, because we

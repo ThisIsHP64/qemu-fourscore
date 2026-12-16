@@ -35,4 +35,16 @@ void queue_tb_flush(CPUState *cs);
 
 void tcg_flush_jmp_cache(CPUState *cs);
 
+/**
+ * tcg_switch_jmp_cache() - make @tag's jump cache the active one
+ * @cs: CPUState, which must be the calling vcpu
+ * @tag: the address space id now in use
+ *
+ * the caller must already have flushed the softmmu tlb, since translations
+ * made under the previous id are not tagged in it.  jump cache entries
+ * remain valid for their own id until a tlb flush or a tb invalidation
+ * clears them, which matches how a tagged hardware tlb behaves.
+ */
+void tcg_switch_jmp_cache(CPUState *cs, uint64_t tag);
+
 #endif /* _TB_FLUSH_H_ */

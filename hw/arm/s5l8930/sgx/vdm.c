@@ -15,7 +15,8 @@ uint32_t usse_task_address(const SGXRenderJob *job, uint32_t w0)
 }
 
 /* phase_va 0 for a task without a second phase */
-static const USSEProgram *load_phases(Renderer *r, uint32_t w0, uint32_t phase_va)
+/* programs stay allocated until the render ends, so a pointer handed out stays valid after the unlock */
+static const USSEProgram *load_phases_locked(Renderer *r, uint32_t w0, uint32_t phase_va)
 {
     ProgramCache *c = &r->programs;
     uint32_t va = usse_task_address(r->job, w0), base = r->job->code_base[w0 & 0xf];
@@ -46,6 +47,16 @@ static const USSEProgram *load_phases(Renderer *r, uint32_t w0, uint32_t phase_v
     c->ent[c->count].phase_va = phase_va;
     c->ent[c->count].prog = prog;
     c->count++;
+    return prog;
+}
+
+static const USSEProgram *load_phases(Renderer *r, uint32_t w0, uint32_t phase_va)
+{
+    const USSEProgram *prog;
+
+    pthread_mutex_lock(&r->programs.lock);
+    prog = load_phases_locked(r, w0, phase_va);
+    pthread_mutex_unlock(&r->programs.lock);
     return prog;
 }
 
@@ -271,7 +282,7 @@ uint32_t draw_begin(Renderer *r)
     ds->screen_space = r->ta.mte >> 16 & 1;
     clip_rect(r, ds->clip);
     tsp_layout(&r->ta, &ds->layout);
-    if (ds->pass != PASS_VIEWPORT) {
+    if (tsp_draw_shades(ds)) {
         tsp_resolve(r, ds);
     }
     if (ds->pix.failed) {

@@ -91,6 +91,7 @@ struct CPUAddressSpace;
 
 /* see accel/tcg/tb-jmp-cache.h */
 struct CPUJumpCache;
+struct CPUJumpCacheSet;
 
 /* see accel-cpu.h */
 struct AccelCPUClass;
@@ -519,6 +520,7 @@ struct CPUState {
     MemoryRegion *memory;
 
     struct CPUJumpCache *tb_jmp_cache;
+    struct CPUJumpCacheSet *tb_jmp_cache_set;
 
     GArray *gdb_regs;
     int gdb_num_regs;

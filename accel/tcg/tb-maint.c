@@ -905,10 +905,15 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
         uint32_t h = tb_jmp_cache_hash_func(tb->pc);
 
         CPU_FOREACH(cpu) {
-            CPUJumpCache *jc = cpu->tb_jmp_cache;
+            CPUJumpCacheSet *set = cpu->tb_jmp_cache_set;
 
-            if (qatomic_read(&jc->array[h].tb) == tb) {
-                qatomic_set(&jc->array[h].tb, NULL);
+            /* the tb may be cached under any address space id */
+            for (int k = 0; k < TB_JMP_CACHE_SETS; k++) {
+                CPUJumpCache *jc = qatomic_read(&set->cache[k]);
+
+                if (jc && qatomic_read(&jc->array[h].tb) == tb) {
+                    qatomic_set(&jc->array[h].tb, NULL);
+                }
             }
         }
     }

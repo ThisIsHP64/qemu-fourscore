@@ -193,6 +193,24 @@ static bool decode_douti(Renderer *r, const DrawState *ds, PixelProgram *p, uint
     return true;
 }
 
+/*
+ * whether any fragment of the draw runs its pixel program: one that writes colour (pass 5 and ispa b21 never
+ * do) or whose kill decides visibility (pass 2, 4 and 5). a draw that does neither only writes depth and
+ * stencil, and the driver sends its ta state without the pds group (header `d485`, ispa `01e00100`: games
+ * clear depth and stencil this way between scenes), so the pixel program it inherits belongs to an earlier
+ * draw and its douti need not fit this draw's outputs. the isp's shade test and the gpu stage agree with this
+ */
+bool tsp_draw_shades(const DrawState *ds)
+{
+    if (ds->pass == PASS_VIEWPORT) {
+        return false;
+    }
+    if (ds->pass == PASS_DISCARD || ds->pass == PASS_PUNCH || ds->pass == PASS_DEPTH_ONLY) {
+        return true;
+    }
+    return !(ds->isp[0][0] >> 21 & 1) || (ds->two_sided && !(ds->isp[1][0] >> 21 & 1));
+}
+
 void tsp_resolve(Renderer *r, DrawState *ds)
 {
     PDSResult res;

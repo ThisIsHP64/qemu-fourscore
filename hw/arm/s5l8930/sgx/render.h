@@ -107,6 +107,7 @@ typedef struct SGXRenderStats {
     uint32_t cpu_fallback_draws;  /* draws it left to the cpu (no pipeline yet, or a form it does not take) */
     uint32_t cpu_unsupported_draws;  /* the share of those it does not take at all, so waiting would not help */
     uint32_t gpu_reruns;          /* gpu pixel stages drawn again on the cpu after a fragment program error */
+    uint32_t parallel_vertices;   /* vertices the vertex worker pool shaded */
     /* microseconds spent: walking the stream and the vertex programs, the pixel stage (the gpu's share of it
      * in gpu_us), and loading and storing the target, depth and stencil */
     uint64_t front_us, pixel_us, gpu_us, io_us;
@@ -150,6 +151,16 @@ void sgx_job_read_cmd(const SGXMem *mem, uint32_t cmd, SGXRenderJob *job);
 /* the index of pixel (x, y) in a zls buffer: 32x16 tiles row major over the width padded to 32, inside a
  * tile the bits y0 x0 y1 x1 y2 x2 y3 x3 x4 from the bottom (two twiddled 16x16 halves) */
 uint32_t sgx_zls_index(uint32_t x, uint32_t y, uint32_t width);
+
+/* the zls buffer is 32 x 16 tiles in sgx_zls_index order, padded to whole tiles */
+#define SGX_ZLS_TILE_W 32u
+#define SGX_ZLS_TILE_H 16u
+
+/* a whole zls buffer to and from a linear width x height one; tiling fills the padding with pad */
+void sgx_zls_untile_f32(const float *tiled, float *linear, uint32_t width, uint32_t height);
+void sgx_zls_tile_f32(const float *linear, float *tiled, uint32_t width, uint32_t height, float pad);
+void sgx_zls_untile_u8(const uint8_t *tiled, uint8_t *linear, uint32_t width, uint32_t height);
+void sgx_zls_tile_u8(const uint8_t *linear, uint8_t *tiled, uint32_t width, uint32_t height, uint8_t pad);
 
 /* fills a transfer job from a kind 2 packet: its objects, frame and the pbe words of its pixel event program;
  * false when the packet holds nothing to draw */

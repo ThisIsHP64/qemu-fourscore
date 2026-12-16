@@ -387,6 +387,26 @@ static void fcse_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
     }
 }
 
+/*
+ * whether a contextidr write only switches the asid of the translation
+ * regime in use, so the jump cache of the previous asid may be kept.
+ * limited to plain aarch32 pl1&0: with el3 the written bank must be the
+ * secure one while scr.ns is clear (an scr.ns change flushes everything).
+ */
+static bool contextidr_is_asid_switch(CPUARMState *env,
+                                      const ARMCPRegInfo *ri)
+{
+    if (!env_archcpu(env)->asid_jmp_cache || is_a64(env) || arm_feature(env, ARM_FEATURE_EL2) ||
+        arm_feature(env, ARM_FEATURE_V8)) {
+        return false;
+    }
+    if (!arm_feature(env, ARM_FEATURE_EL3)) {
+        return true;
+    }
+    return (ri->secure & ARM_CP_SECSTATE_S) &&
+           !(env->cp15.scr_el3 & SCR_NS);
+}
+
 static void contextidr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t value)
 {
@@ -398,8 +418,14 @@ static void contextidr_write(CPUARMState *env, const ARMCPRegInfo *ri,
          * For VMSA (when not using the LPAE long descriptor page table
          * format) this register includes the ASID, so do a TLB flush.
          * For PMSA it is purely a process ID and no action is needed.
+         * the jump cache is per asid instead, so it survives the switch.
          */
-        tlb_flush(CPU(cpu));
+        if (contextidr_is_asid_switch(env, ri)) {
+            tlb_flush_asid_switch(CPU(cpu), extract64(value, 0, 8));
+            cpu->asid_switches++;
+        } else {
+            tlb_flush(CPU(cpu));
+        }
     }
     raw_write(env, ri, value);
 }

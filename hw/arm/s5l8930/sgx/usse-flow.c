@@ -184,16 +184,37 @@ USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code
     prog->count = (hi - lo) / 8 + 1;
     memset(prog->insn, 0, prog->count * sizeof(prog->insn[0]));
     prog->quad_ops = false;
+    prog->mem_stores = false;
     for (uint32_t i = 0; i < VISIT_SLOTS; i++) {
         if (v->used[i]) {
             prog->insn[(v->addr[i] - lo) / 8] = v->word[i];
             prog->quad_ops |= quad_aware(v->word[i]);
+            prog->mem_stores |= (v->word[i] >> 59) == 0x1e;
         }
     }
 out:
     free(v);
     free(work);
     return status;
+}
+
+bool usse_program_uses_code_base(const USSEProgram *prog)
+{
+    for (uint32_t i = 0; i < prog->count; i++) {
+        uint64_t w = prog->insn[i];
+
+        if (HI(w, 27, 31) != 0x1f) {
+            continue;
+        }
+        /* the same tests exec_special makes before it resolves a target */
+        if (HI(w, 20, 22) == 0 && HI(w, 6, 8) == 0 && !H1(w, 19)) {
+            return true;
+        }
+        if (HI(w, 20, 22) == 4 && HI(w, 24, 26) == 2 && H1(w, 18) && LO(w, 0, 17)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* the index of an absolute target inside the program, or count when outside it */

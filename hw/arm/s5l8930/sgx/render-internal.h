@@ -9,6 +9,7 @@
 #ifndef HW_ARM_S5L8930_SGX_RENDER_INTERNAL_H
 #define HW_ARM_S5L8930_SGX_RENDER_INTERNAL_H
 
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 #include "pbe.h"
@@ -126,10 +127,11 @@ typedef struct DrawState {
     PixelProgram pix;
 } DrawState;
 
-/* programs loaded once per render, keyed by their entry */
+/* programs loaded once per render, keyed by their entry; the vertex workers share it under the lock */
 typedef struct ProgramCache {
     struct { uint32_t va, code_base, phase_va; USSEProgram *prog; } *ent;
     uint32_t count, cap;
+    pthread_mutex_t lock;
 } ProgramCache;
 
 typedef struct Renderer {
@@ -193,6 +195,7 @@ bool xfer_objects(Renderer *r);
 
 /* tsp.c */
 void tsp_resolve(Renderer *r, DrawState *ds);
+bool tsp_draw_shades(const DrawState *ds);
 void tsp_layout(const TaState *ta, OutputLayout *out);
 /*
  * a primitive ready to rasterise: wound clockwise in memory, its edge functions, depth bias and the box of

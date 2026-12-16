@@ -228,6 +228,7 @@ GEN_INPUT_FLUSH3(float64_input_flush3, float64)
 # define QEMU_SOFTFLOAT_ATTR QEMU_FLATTEN __attribute__((noinline))
 #endif
 
+
 static inline bool can_use_fpu(const float_status *s)
 {
     if (QEMU_NO_HARDFLOAT) {
@@ -261,6 +262,9 @@ typedef union {
 
 typedef bool (*f32_check_fn)(union_float32 a, union_float32 b);
 typedef bool (*f64_check_fn)(union_float64 a, union_float64 b);
+/* given the inputs and the host result r of a tiny or zero result: true when softfloat must redo it */
+typedef bool (*f32_post_fn)(union_float32 a, union_float32 b, union_float32 r);
+typedef bool (*f64_post_fn)(union_float64 a, union_float64 b, union_float64 r);
 
 typedef float32 (*soft_f32_op2_fn)(float32 a, float32 b, float_status *s);
 typedef float64 (*soft_f64_op2_fn)(float64 a, float64 b, float_status *s);
@@ -338,7 +342,7 @@ static inline bool f64_is_inf(union_float64 a)
 static inline float32
 float32_gen2(float32 xa, float32 xb, float_status *s,
              hard_f32_op2_fn hard, soft_f32_op2_fn soft,
-             f32_check_fn pre, f32_check_fn post)
+             f32_check_fn pre, f32_post_fn post)
 {
     union_float32 ua, ub, ur;
 
@@ -357,7 +361,7 @@ float32_gen2(float32 xa, float32 xb, float_status *s,
     ur.h = hard(ua.h, ub.h);
     if (unlikely(f32_is_inf(ur))) {
         float_raise(float_flag_overflow, s);
-    } else if (unlikely(fabsf(ur.h) <= FLT_MIN) && post(ua, ub)) {
+    } else if (unlikely(fabsf(ur.h) <= FLT_MIN) && post(ua, ub, ur)) {
         goto soft;
     }
     return ur.s;
@@ -369,7 +373,7 @@ float32_gen2(float32 xa, float32 xb, float_status *s,
 static inline float64
 float64_gen2(float64 xa, float64 xb, float_status *s,
              hard_f64_op2_fn hard, soft_f64_op2_fn soft,
-             f64_check_fn pre, f64_check_fn post)
+             f64_check_fn pre, f64_post_fn post)
 {
     union_float64 ua, ub, ur;
 
@@ -388,7 +392,7 @@ float64_gen2(float64 xa, float64 xb, float_status *s,
     ur.h = hard(ua.h, ub.h);
     if (unlikely(f64_is_inf(ur))) {
         float_raise(float_flag_overflow, s);
-    } else if (unlikely(fabs(ur.h) <= DBL_MIN) && post(ua, ub)) {
+    } else if (unlikely(fabs(ur.h) <= DBL_MIN) && post(ua, ub, ur)) {
         goto soft;
     }
     return ur.s;
@@ -1673,35 +1677,60 @@ static double hard_f64_sub(double a, double b)
     return a - b;
 }
 
-static bool f32_addsubmul_post(union_float32 a, union_float32 b)
+/*
+ * a sum or difference of zero or normal inputs that comes out zero is exactly zero (a nonzero exact sum is
+ * at least the smallest denormal, which rounding to nearest keeps), so it raises nothing and its sign is the
+ * one round to nearest gives on the host too. only a denormal result needs softfloat (flush to zero and the
+ * underflow flag)
+ */
+static bool f32_addsub_post(union_float32 a, union_float32 b, union_float32 r)
 {
     if (QEMU_HARDFLOAT_2F32_USE_FP) {
-        return !(fpclassify(a.h) == FP_ZERO && fpclassify(b.h) == FP_ZERO);
+        return fpclassify(r.h) != FP_ZERO;
     }
-    return !(float32_is_zero(a.s) && float32_is_zero(b.s));
+    return !float32_is_zero(r.s);
 }
 
-static bool f64_addsubmul_post(union_float64 a, union_float64 b)
+static bool f64_addsub_post(union_float64 a, union_float64 b, union_float64 r)
 {
     if (QEMU_HARDFLOAT_2F64_USE_FP) {
-        return !(fpclassify(a.h) == FP_ZERO && fpclassify(b.h) == FP_ZERO);
-    } else {
-        return !(float64_is_zero(a.s) && float64_is_zero(b.s));
+        return fpclassify(r.h) != FP_ZERO;
     }
+    return !float64_is_zero(r.s);
+}
+
+/*
+ * a product with a zero input is an exact signed zero and raises nothing; with two normal inputs a tiny or
+ * zero product underflowed, which needs softfloat
+ */
+static bool f32_mul_post(union_float32 a, union_float32 b, union_float32 r)
+{
+    if (QEMU_HARDFLOAT_2F32_USE_FP) {
+        return !(fpclassify(a.h) == FP_ZERO || fpclassify(b.h) == FP_ZERO);
+    }
+    return !(float32_is_zero(a.s) || float32_is_zero(b.s));
+}
+
+static bool f64_mul_post(union_float64 a, union_float64 b, union_float64 r)
+{
+    if (QEMU_HARDFLOAT_2F64_USE_FP) {
+        return !(fpclassify(a.h) == FP_ZERO || fpclassify(b.h) == FP_ZERO);
+    }
+    return !(float64_is_zero(a.s) || float64_is_zero(b.s));
 }
 
 static float32 float32_addsub(float32 a, float32 b, float_status *s,
                               hard_f32_op2_fn hard, soft_f32_op2_fn soft)
 {
     return float32_gen2(a, b, s, hard, soft,
-                        f32_is_zon2, f32_addsubmul_post);
+                        f32_is_zon2, f32_addsub_post);
 }
 
 static float64 float64_addsub(float64 a, float64 b, float_status *s,
                               hard_f64_op2_fn hard, soft_f64_op2_fn soft)
 {
     return float64_gen2(a, b, s, hard, soft,
-                        f64_is_zon2, f64_addsubmul_post);
+                        f64_is_zon2, f64_addsub_post);
 }
 
 float32 QEMU_FLATTEN
@@ -1859,14 +1888,14 @@ float32 QEMU_FLATTEN
 float32_mul(float32 a, float32 b, float_status *s)
 {
     return float32_gen2(a, b, s, hard_f32_mul, soft_f32_mul,
-                        f32_is_zon2, f32_addsubmul_post);
+                        f32_is_zon2, f32_mul_post);
 }
 
 float64 QEMU_FLATTEN
 float64_mul(float64 a, float64 b, float_status *s)
 {
     return float64_gen2(a, b, s, hard_f64_mul, soft_f64_mul,
-                        f64_is_zon2, f64_addsubmul_post);
+                        f64_is_zon2, f64_mul_post);
 }
 
 float64 float64r32_mul(float64 a, float64 b, float_status *status)
@@ -2234,7 +2263,7 @@ static bool f64_div_pre(union_float64 a, union_float64 b)
     return float64_is_zero_or_normal(a.s) && float64_is_normal(b.s);
 }
 
-static bool f32_div_post(union_float32 a, union_float32 b)
+static bool f32_div_post(union_float32 a, union_float32 b, union_float32 r)
 {
     if (QEMU_HARDFLOAT_2F32_USE_FP) {
         return fpclassify(a.h) != FP_ZERO;
@@ -2242,7 +2271,7 @@ static bool f32_div_post(union_float32 a, union_float32 b)
     return !float32_is_zero(a.s);
 }
 
-static bool f64_div_post(union_float64 a, union_float64 b)
+static bool f64_div_post(union_float64 a, union_float64 b, union_float64 r)
 {
     if (QEMU_HARDFLOAT_2F64_USE_FP) {
         return fpclassify(a.h) != FP_ZERO;

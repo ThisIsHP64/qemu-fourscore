@@ -33,6 +33,9 @@ struct USSEProgram;
  */
 void sgx_usse_program_variant(const struct USSEProgram *prog, bool quad, SGXUsseVariant *v);
 
+/* the code base the shader and pipeline key see: relative to instruction 0, or 0 when no target uses it */
+uint32_t sgx_usse_relative_code_base(const struct USSEProgram *prog);
+
 /*
  * glsl of `void usse_run_program()`: the run loop of usse-flow.glsl with the program's words as constants,
  * one switch case per instruction calling its class's executor directly, so the shader holds only the

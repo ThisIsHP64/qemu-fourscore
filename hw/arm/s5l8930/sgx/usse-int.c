@@ -679,18 +679,29 @@ USSEStatus usse_exec_ima32(USSEState *st, uint64_t w)
     return USSE_OK;
 }
 
+/* an efo source modifier: 1 negates (glprobe case 45); 2 and 3 follow the other usse modifiers, abs and -abs */
+static float efo_modify(float v, uint32_t mod)
+{
+    float m = mod & 2 ? fabsf(v) : v;
+
+    return mod & 1 ? -m : m;
+}
+
 /*
  * hw 07: efo. the multiplier and adder buses are numbered s0, s1, s2 in the sgx545 reference, but the 535's
  * vertex programs only compute a sane clip w when the shared multiplicand (the vertex component, text
  * operand src0) is bus s2 and the matrix entries are s0 and s1 (text src1 and src2): the reference itself
- * says earlier cores encode efo differently. a0rneg negates the adder's right input
+ * says earlier cores encode efo differently. so do the source modifiers: the 535 has no bank extensions and
+ * keeps one 2 bit modifier per text operand in h7-8 (src0), h5-6 (src1) and h3-4 (src2), where the 545 has
+ * negate bits h5 h4 h3 and extensions h6 h7. glprobe case 45's fog, (end - w) * scale, is the 535 form with
+ * h7 set. a0rneg negates the adder's right input
  */
 USSEStatus usse_exec_efo(USSEState *st, uint64_t w)
 {
     Operand dst = usse_decode_dst(w, false);
-    Operand t0 = usse_decode_src0(w, 6);
+    Operand t0 = usse_decode_src0(w, -1);
     Operand t1 = usse_decode_src(w, 1, false);
-    Operand t2 = H1(w, 7) ? usse_decode_src(w, 2, true) : usse_decode_src(w, 2, false);
+    Operand t2 = usse_decode_src(w, 2, false);
     uint32_t d_sel = HI(w, 20, 21), i_sel = HI(w, 18, 19), a_sel = HI(w, 16, 17), m_sel = HI(w, 14, 15);
     bool wi0 = H1(w, 10), wi1 = H1(w, 9), rneg = H1(w, 26);
     Repeat rep = { .count = HI(w, 12, 13) + 1, .mask = 0xffff, .moe = true };
@@ -715,9 +726,9 @@ USSEStatus usse_exec_efo(USSEState *st, uint64_t w)
             !usse_read_float(st, t2, usse_repeat_offset(st, &rep, 3, n), &s1)) {
             return USSE_ERR_REGISTER;
         }
-        s2 = H1(w, 5) ? -s2 : s2;
-        s0 = H1(w, 4) ? -s0 : s0;
-        s1 = H1(w, 3) ? -s1 : s1;
+        s2 = efo_modify(s2, HI(w, 7, 8));
+        s0 = efo_modify(s0, HI(w, 5, 6));
+        s1 = efo_modify(s1, HI(w, 3, 4));
         i0 = read_f32(st->r[INTERNAL_BASE]);
         i1 = read_f32(st->r[INTERNAL_BASE + 1]);
 

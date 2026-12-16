@@ -758,6 +758,44 @@ static void run_specialised(bool quad, uint32_t programs, uint64_t seed)
     harness_free(&h);
 }
 
+/*
+ * a program the driver moved inside its code heap (same code base, new address) is the same shader when no
+ * instruction names an absolute target, and a different one when a ba does: the moved ba resolves elsewhere
+ */
+static void test_moved_program_source(void)
+{
+    /* fmad r3, r1, r2, r0 then the end; then a ba to code base + 8 ahead of the same end */
+    const uint64_t plain[2] = { (uint64_t)0x00001000u << 32 | 0x00600082u, (uint64_t)0xfb275000u << 32 | 0xa0200000u };
+    const uint64_t branch[2] = { (uint64_t)0xf8000000u << 32 | 0x00000001u,
+                                 (uint64_t)0xfb275000u << 32 | 0xa0200000u };
+
+    for (int which = 0; which < 2; which++) {
+        const uint64_t *w = which ? branch : plain;
+        g_autofree USSEProgram *a = g_new0(USSEProgram, 1);
+        g_autofree USSEProgram *b = g_new0(USSEProgram, 1);
+        g_autofree char *sa = NULL, *sb = NULL;
+
+        for (USSEProgram *p = a; p; p = p == a ? b : NULL) {
+            memcpy(p->insn, w, sizeof(plain));
+            p->count = 2;
+            p->phase1 = UINT32_MAX;
+            p->code_base = 0x10000;
+            p->base_va = p == a ? 0x10400 : 0x12a00;
+        }
+        g_assert_cmpint(usse_program_uses_code_base(a), ==, which);
+        sa = sgx_usse_program_source(a);
+        sb = sgx_usse_program_source(b);
+        g_assert_nonnull(sa);
+        g_assert_nonnull(sb);
+        if (which) {
+            g_assert_cmpstr(sa, !=, sb);
+        } else {
+            g_assert_cmpstr(sa, ==, sb);
+            g_assert_cmpuint(sgx_usse_relative_code_base(a), ==, 0);
+        }
+    }
+}
+
 static void test_specialised_lone(void)
 {
     run_specialised(false, 40, 0x2545f4914f6cdd1dull);
@@ -777,5 +815,6 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse-glsl/small-variant", test_small_variant);
     g_test_add_func("/sgx/usse-glsl/specialised-lone", test_specialised_lone);
     g_test_add_func("/sgx/usse-glsl/specialised-quad", test_specialised_quad);
+    g_test_add_func("/sgx/usse-glsl/moved-program-source", test_moved_program_source);
     return g_test_run();
 }

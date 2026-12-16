@@ -930,6 +930,11 @@ struct ArchCPU {
 
     CPUARMState env;
 
+    /* keep one jump cache per asid across contextidr writes (see helper.c) */
+    bool asid_jmp_cache;
+    /* contextidr writes that switched jump caches instead of clearing */
+    uint64_t asid_switches;
+
     /* Coprocessor information */
     GHashTable *cp_regs;
     /* For marshalling (mostly coprocessor) register state between the

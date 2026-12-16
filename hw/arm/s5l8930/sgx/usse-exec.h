@@ -39,6 +39,7 @@ typedef struct USSEProgram {
     uint32_t phase1;     /* index where a second phase starts once the first ends, or UINT32_MAX */
     uint32_t count;
     bool quad_ops;       /* derivatives or smp: the quad's helper lanes must run for their neighbours */
+    bool mem_stores;     /* an hw 1e store: instances must run in order on one thread */
     uint64_t insn[USSE_MAX_INSNS];
 } USSEProgram;
 
@@ -113,6 +114,9 @@ void usse_state_init(USSEState *st);
  */
 USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code_base, uint32_t entry_va,
                              uint32_t phase_va);
+
+/* true when some instruction names an absolute target (ba, phas.i): only then does the code base matter */
+bool usse_program_uses_code_base(const USSEProgram *prog);
 
 /* true when the instruction word carries an end flag */
 bool usse_insn_is_end(uint64_t word);

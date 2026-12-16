@@ -328,6 +328,29 @@ static void test_fmad_negate_src0(void)
     g_assert_cmpfloat(u2f(st.pa[16]), ==, 0.5f);
 }
 
+/*
+ * subway surfers' fog (vertex program 0x94000710, glprobe case 45): efo pa0, -pa5, sa32, sa33 then
+ * fmad pa0, r125, sa35, -c48. on the 535 h7 is src0's negate, not a src2 bank extension: a0 = end - w goes to
+ * pa0 and i1 = start - w is scaled into the fog factor
+ */
+static void test_efo_negate_src0(void)
+{
+    static const uint64_t efo = W(0xf0015021, 0x38a30686), fmad = W(0xd01f51b0, 0x0081180a);
+    const uint64_t one[] = { efo, NOP_END }, two[] = { efo, fmad, NOP_END };
+    USSEProgram p1 = prog_of(one, 2), p2 = prog_of(two, 3);
+    USSEState st;
+
+    for (int k = 0; k < 2; k++) {
+        usse_state_init(&st);
+        st.pa[5] = f2u(450.0f);
+        st.sa[32] = f2u(1000.0f);
+        st.sa[33] = f2u(700.0f);
+        st.sa[35] = f2u(1.0f / 500.0f);
+        g_assert_cmpint(usse_run(&st, k ? &p2 : &p1), ==, USSE_OK);
+        g_assert_cmpfloat_with_epsilon(u2f(st.pa[0]), k ? 0.5f : 550.0f, 1e-5f);
+    }
+}
+
 /* without the scale bit a c10 to c10 pack stays per channel: case 39 broadcasts c.a with pck.c10.c10 pa7, pa5, pa5 */
 static void test_pck_c10_broadcast(void)
 {
@@ -1024,6 +1047,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/minmax-clamp-program", test_minmax_clamp_program);
     g_test_add_func("/sgx/usse/minmax-point-size", test_minmax_point_size);
     g_test_add_func("/sgx/usse/fmad-negate-src0", test_fmad_negate_src0);
+    g_test_add_func("/sgx/usse/efo-negate-src0", test_efo_negate_src0);
     g_test_add_func("/sgx/usse/pck-c10-broadcast", test_pck_c10_broadcast);
     g_test_add_func("/sgx/usse/sopwm-alpha-channel0", test_sopwm_alpha_channel0);
     g_test_add_func("/sgx/usse/fpma-alpha-select", test_fpma_alpha_select);

@@ -625,14 +625,81 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
  */
 void tcg_flush_jmp_cache(CPUState *cpu)
 {
-    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    CPUJumpCacheSet *set = cpu->tb_jmp_cache_set;
+    uint32_t gen;
 
-    /* During early initialization, the cache may not yet be allocated. */
-    if (unlikely(jc == NULL)) {
+    /* during early initialization, the cache may not yet be allocated. */
+    if (unlikely(set == NULL)) {
         return;
     }
 
-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
-        qatomic_set(&jc->array[i].tb, NULL);
+    /*
+     * bump the generation before reading the active member: a concurrent
+     * switch publishes its new member before it reads the generation, so
+     * either it sees this flush and clears the member itself, or this
+     * clears the member it switched to.
+     */
+    gen = qatomic_fetch_inc(&set->flush_gen) + 1;
+    smp_mb();
+    tb_jmp_cache_clear(qatomic_read(&cpu->tb_jmp_cache));
+
+    /* on its own thread the active member is now known clean of this flush */
+    if (cpu == current_cpu) {
+        set->gen[set->active] = gen;
     }
+}
+
+void tcg_switch_jmp_cache(CPUState *cpu, uint64_t tag)
+{
+    CPUJumpCacheSet *set = cpu->tb_jmp_cache_set;
+    unsigned i, victim = TB_JMP_CACHE_SETS;
+    bool fresh = false;
+    uint32_t gen;
+
+    if (unlikely(set == NULL)) {
+        return;
+    }
+    assert(cpu == current_cpu);
+
+    set->clock++;
+    if (set->tag[set->active] == tag) {
+        set->last_use[set->active] = set->clock;
+        return;
+    }
+
+    for (i = 0; i < TB_JMP_CACHE_SETS; i++) {
+        if (set->cache[i] && set->tag[i] == tag) {
+            break;
+        }
+    }
+    if (i == TB_JMP_CACHE_SETS) {
+        /* prefer an unused member, else evict the least recently used one */
+        for (i = 0; i < TB_JMP_CACHE_SETS; i++) {
+            if (!set->cache[i]) {
+                break;
+            }
+            if (i != set->active &&
+                (victim == TB_JMP_CACHE_SETS ||
+                 set->last_use[i] < set->last_use[victim])) {
+                victim = i;
+            }
+        }
+        if (i == TB_JMP_CACHE_SETS) {
+            i = victim;
+        } else {
+            qatomic_set(&set->cache[i], g_new0(CPUJumpCache, 1));
+        }
+        set->tag[i] = tag;
+        fresh = true;
+    }
+
+    set->active = i;
+    set->last_use[i] = set->clock;
+    qatomic_set(&cpu->tb_jmp_cache, set->cache[i]);
+    smp_mb();
+    gen = qatomic_read(&set->flush_gen);
+    if (fresh || set->gen[i] != gen) {
+        tb_jmp_cache_clear(set->cache[i]);
+    }
+    set->gen[i] = gen;
 }

@@ -1070,7 +1070,12 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
         tcg_target_initialized = true;
     }
 
-    cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
+    cpu->tb_jmp_cache_set = g_new0(CPUJumpCacheSet, 1);
+    for (int i = 0; i < TB_JMP_CACHE_SETS; i++) {
+        cpu->tb_jmp_cache_set->tag[i] = TB_JMP_CACHE_TAG_NONE;
+    }
+    cpu->tb_jmp_cache_set->cache[0] = g_new0(CPUJumpCache, 1);
+    cpu->tb_jmp_cache = cpu->tb_jmp_cache_set->cache[0];
     tlb_init(cpu);
 #ifndef CONFIG_USER_ONLY
     tcg_iommu_init_notifier_list(cpu);
@@ -1078,6 +1083,14 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
     /* qemu_plugin_vcpu_init_hook delayed until cpu_index assigned. */
 
     return true;
+}
+
+static void tb_jmp_cache_set_free(CPUJumpCacheSet *set)
+{
+    for (int i = 0; i < TB_JMP_CACHE_SETS; i++) {
+        g_free(set->cache[i]);
+    }
+    g_free(set);
 }
 
 /* undo the initializations in reverse order */
@@ -1088,5 +1101,7 @@ void tcg_exec_unrealizefn(CPUState *cpu)
 #endif /* !CONFIG_USER_ONLY */
 
     tlb_destroy(cpu);
-    g_free_rcu(cpu->tb_jmp_cache, rcu);
+    call_rcu(cpu->tb_jmp_cache_set, tb_jmp_cache_set_free, rcu);
+    cpu->tb_jmp_cache_set = NULL;
+    cpu->tb_jmp_cache = NULL;
 }

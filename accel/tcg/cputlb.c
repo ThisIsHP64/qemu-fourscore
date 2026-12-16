@@ -150,16 +150,24 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
 
 static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
 {
-    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    CPUJumpCacheSet *set = cpu->tb_jmp_cache_set;
     int i, i0;
 
-    if (unlikely(!jc)) {
+    if (unlikely(!set)) {
         return;
     }
 
+    /* a page flush applies to every address space id, so to every member */
     i0 = tb_jmp_cache_hash_page(page_addr);
-    for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-        qatomic_set(&jc->array[i0 + i].tb, NULL);
+    for (int k = 0; k < TB_JMP_CACHE_SETS; k++) {
+        CPUJumpCache *jc = qatomic_read(&set->cache[k]);
+
+        if (!jc) {
+            continue;
+        }
+        for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+            qatomic_set(&jc->array[i0 + i].tb, NULL);
+        }
     }
 }
 
@@ -368,9 +376,8 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
     }
 }
 
-static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+static void tlb_flush_by_mmuidx_work(CPUState *cpu, MMUIdxMap asked)
 {
-    MMUIdxMap asked = data.host_int;
     MMUIdxMap all_dirty, work, to_clean;
     int64_t now = get_clock_realtime();
 
@@ -392,8 +399,6 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    tcg_flush_jmp_cache(cpu);
-
     if (to_clean == ALL_MMUIDX_BITS) {
         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
                     cpu->neg.tlb.c.full_flush_count + 1);
@@ -408,6 +413,12 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
     }
 }
 
+static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+{
+    tlb_flush_by_mmuidx_work(cpu, data.host_int);
+    tcg_flush_jmp_cache(cpu);
+}
+
 void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
 {
     tlb_debug("mmu_idx: 0x%" PRIx16 "\n", idxmap);
@@ -420,6 +431,15 @@ void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
 void tlb_flush(CPUState *cpu)
 {
     tlb_flush_by_mmuidx(cpu, ALL_MMUIDX_BITS);
+}
+
+void tlb_flush_asid_switch(CPUState *cpu, uint64_t asid)
+{
+    assert_cpu_is_self(cpu);
+
+    /* the softmmu tlb is untagged, but jump cache entries stay per asid */
+    tlb_flush_by_mmuidx_work(cpu, ALL_MMUIDX_BITS);
+    tcg_switch_jmp_cache(cpu, asid);
 }
 
 void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)

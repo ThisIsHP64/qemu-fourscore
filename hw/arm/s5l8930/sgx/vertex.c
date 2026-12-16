@@ -3,8 +3,10 @@
  * clips in homogeneous space, maps to the viewport and assembles every primitive type into triangles
  */
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include "pds-exec.h"
 #include "render-internal.h"
 
@@ -142,9 +144,13 @@ bool prim_add(Renderer *r, uint32_t a, uint32_t b, uint32_t c, uint32_t provokin
     return true;
 }
 
-/* one vertex through the vertex pds program and its usse tasks */
+/*
+ * one vertex through the vertex pds program and its usse tasks. with serial_only set (the worker pool) a task
+ * that stores to memory is not run: it sets the flag and fails, before any store, so the caller can shade the
+ * whole draw again in order on one thread
+ */
 static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t data_words, uint32_t index,
-                       Vertex *out)
+                       Vertex *out, bool *serial_only)
 {
     PDSResult res;
     USSEState st;
@@ -181,6 +187,10 @@ static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t
             note_error(r, "vertex code %#x unreadable", usse_task_address(r->job, tasks[i][0]));
             return false;
         }
+        if (serial_only && code->mem_stores) {
+            *serial_only = true;
+            return false;
+        }
         s = usse_run(&st, code);
         if (s != USSE_OK) {
             note_error(r, "vertex usse %#x: %s (insn %u word %016llx)", usse_task_address(r->job, tasks[i][0]),
@@ -204,6 +214,228 @@ static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t
     compute_outside(r, ds, out);
     project(r, ds, out);
     return true;
+}
+
+/*
+ * the vertex worker pool: started once per process and kept, since a frame has tens of draws and a thread
+ * start per draw would cost more than the shading it splits. one draw at a time uses it; a second caller
+ * (another renderer in a test or the replay tool) finds it busy and shades on its own thread
+ */
+#define VERTEX_MAX_THREADS 32
+#define VERTEX_CHUNK 16          /* vertices a worker takes at once: few atomics, still even at the end */
+#define VERTEX_PARALLEL_MIN 64   /* fewer unique vertices than this are shaded on the calling thread */
+
+typedef struct VertexBatch {
+    Renderer *r;
+    const DrawState *ds;
+    uint32_t vpds, data_words;
+    const uint32_t *idx;
+    Vertex *out;
+    uint32_t n;
+    uint32_t next;               /* atomic: first vertex not yet taken */
+    bool failed;                 /* atomic: a vertex failed, the others stop */
+    bool serial_only;            /* atomic: a task stores to memory */
+} VertexBatch;
+
+typedef struct VertexPool {
+    pthread_mutex_t use;         /* held by the draw that owns the workers */
+    pthread_mutex_t lock;
+    pthread_cond_t work, done;
+    VertexBatch *batch;
+    uint64_t gen;                /* bumped per batch, so a worker joins each batch once */
+    uint32_t wanted;             /* workers asked to join the current batch */
+    uint32_t joined, running;
+    uint32_t nthreads;
+    bool started;
+} VertexPool;
+
+static VertexPool vpool = {
+    .use = PTHREAD_MUTEX_INITIALIZER,
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .work = PTHREAD_COND_INITIALIZER,
+    .done = PTHREAD_COND_INITIALIZER,
+};
+static pthread_once_t vpool_once = PTHREAD_ONCE_INIT;
+
+static void shade_batch(VertexBatch *b)
+{
+    for (;;) {
+        uint32_t first = __atomic_fetch_add(&b->next, VERTEX_CHUNK, __ATOMIC_RELAXED);
+        uint32_t end = first + VERTEX_CHUNK < b->n ? first + VERTEX_CHUNK : b->n;
+
+        if (first >= b->n) {
+            return;
+        }
+        for (uint32_t i = first; i < end; i++) {
+            bool serial = false;
+
+            if (__atomic_load_n(&b->failed, __ATOMIC_RELAXED)) {
+                return;
+            }
+            if (!run_vertex(b->r, b->ds, b->vpds, b->data_words, b->idx[i], &b->out[i], &serial)) {
+                if (serial) {
+                    __atomic_store_n(&b->serial_only, true, __ATOMIC_RELAXED);
+                }
+                __atomic_store_n(&b->failed, true, __ATOMIC_RELAXED);
+                return;
+            }
+        }
+    }
+}
+
+static void *vpool_main(void *arg)
+{
+    uint64_t seen = 0;
+
+    (void)arg;
+    pthread_mutex_lock(&vpool.lock);
+    for (;;) {
+        VertexBatch *b;
+
+        while (vpool.gen == seen || vpool.joined >= vpool.wanted) {
+            if (vpool.gen != seen) {
+                seen = vpool.gen;  /* enough workers already took this batch */
+            }
+            pthread_cond_wait(&vpool.work, &vpool.lock);
+        }
+        seen = vpool.gen;
+        b = vpool.batch;
+        vpool.joined++;
+        vpool.running++;
+        pthread_mutex_unlock(&vpool.lock);
+        shade_batch(b);
+        pthread_mutex_lock(&vpool.lock);
+        if (--vpool.running == 0) {
+            pthread_cond_signal(&vpool.done);
+        }
+    }
+    return NULL;
+}
+
+static void vpool_start(void)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t want = n > 1 ? (uint32_t)n - 1 : 0;  /* the caller is one more */
+    pthread_attr_t attr;
+
+    want = want > VERTEX_MAX_THREADS ? VERTEX_MAX_THREADS : want;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    for (uint32_t i = 0; i < want; i++) {
+        pthread_t t;
+
+        if (pthread_create(&t, &attr, vpool_main, NULL) != 0) {
+            break;
+        }
+        vpool.nthreads++;
+    }
+    pthread_attr_destroy(&attr);
+    vpool.started = true;
+}
+
+/* host threads a draw may use besides the caller: the job's thread count (0 = every cpu) less one */
+static uint32_t vertex_helpers(const Renderer *r)
+{
+    uint32_t want = r->job->threads ? r->job->threads - 1 : UINT32_MAX;
+
+    return want < vpool.nthreads ? want : vpool.nthreads;
+}
+
+/*
+ * shades idx[0..n) into out with the pool. false with *serial_only when a task stores to memory (nothing
+ * stored yet), false on its own when a vertex failed (its error is noted), true when every vertex shaded
+ */
+static bool shade_parallel(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t data_words,
+                           const uint32_t *idx, uint32_t n, Vertex *out, bool *serial_only)
+{
+    VertexBatch b = { .r = r, .ds = ds, .vpds = vpds, .data_words = data_words, .idx = idx, .out = out, .n = n };
+    uint32_t helpers;
+
+    *serial_only = false;
+    pthread_once(&vpool_once, vpool_start);
+    helpers = vertex_helpers(r);
+    if (helpers == 0 || pthread_mutex_trylock(&vpool.use) != 0) {
+        *serial_only = true;
+        return false;
+    }
+    pthread_mutex_lock(&vpool.lock);
+    vpool.batch = &b;
+    vpool.wanted = helpers < (n + VERTEX_CHUNK - 1) / VERTEX_CHUNK ? helpers : (n + VERTEX_CHUNK - 1) / VERTEX_CHUNK;
+    vpool.joined = 0;
+    vpool.gen++;
+    pthread_cond_broadcast(&vpool.work);
+    pthread_mutex_unlock(&vpool.lock);
+    shade_batch(&b);
+    /* the batch lives on this stack: wait until every worker that joined has left it, and stop late joiners */
+    pthread_mutex_lock(&vpool.lock);
+    vpool.wanted = 0;
+    while (vpool.running) {
+        pthread_cond_wait(&vpool.done, &vpool.lock);
+    }
+    vpool.batch = NULL;
+    pthread_mutex_unlock(&vpool.lock);
+    pthread_mutex_unlock(&vpool.use);
+    *serial_only = b.serial_only;
+    return !b.failed;
+}
+
+/*
+ * runs the draw's vertices not yet in the cache and gives each index its pool slot. vertices are added to
+ * the pool in first use order whichever thread shaded them, so the primitives match a serial run exactly
+ */
+static bool shade_draw(Renderer *r, const DrawState *ds, uint32_t draw_id, uint32_t vpds, uint32_t data_words,
+                       const uint32_t *indices, uint32_t count)
+{
+    uint32_t *fresh = malloc((size_t)count * sizeof(*fresh)), n = 0;
+    Vertex *out = NULL;
+    bool ok = true, serial = true;
+
+    if (!fresh) {
+        note_error(r, "out of memory shading draw %u", draw_id);
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t idx = indices[i];
+
+        if (r->vcache_stamp[idx] != draw_id + 1) {
+            r->vcache_stamp[idx] = draw_id + 1;
+            fresh[n++] = idx;
+        }
+    }
+    if (n >= VERTEX_PARALLEL_MIN && !getenv("SGX_VERTEX_SERIAL")) {
+        out = malloc((size_t)n * sizeof(*out));
+        if (out) {
+            bool serial_only;
+
+            ok = shade_parallel(r, ds, vpds, data_words, fresh, n, out, &serial_only);
+            serial = !ok && serial_only;
+            if (ok) {
+                r->stats->parallel_vertices += n;
+            }
+            ok = ok || serial;
+        }
+    }
+    for (uint32_t i = 0; ok && i < n; i++) {
+        Vertex v;
+        uint32_t slot;
+
+        if (serial && !run_vertex(r, ds, vpds, data_words, fresh[i], &v, NULL)) {
+            ok = false;
+        } else if ((slot = vertex_add(r, serial ? &v : &out[i])) == UINT32_MAX) {
+            ok = false;
+        } else {
+            r->vcache_slot[fresh[i]] = slot;
+        }
+    }
+    if (!ok) {
+        /* a draw that stops part way leaves no index claiming a slot it never got */
+        for (uint32_t i = 0; i < n; i++) {
+            r->vcache_stamp[fresh[i]] = 0;
+        }
+    }
+    free(out);
+    free(fresh);
+    return ok;
 }
 
 static void lerp_vertex(const Vertex *a, const Vertex *b, float t, Vertex *out)
@@ -425,22 +657,13 @@ bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6])
         free(slots);
         return false;
     }
+    if (!shade_draw(r, ds, draw_id, vpds, vdm_vertex_data_words(w[5]), indices, count)) {
+        free(indices);
+        free(slots);
+        return false;
+    }
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t idx = indices[i];
-
-        if (r->vcache_stamp[idx] != draw_id + 1) {
-            Vertex v;
-            uint32_t slot;
-
-            if (!run_vertex(r, ds, vpds, vdm_vertex_data_words(w[5]), idx, &v) || (slot = vertex_add(r, &v)) == UINT32_MAX) {
-                free(indices);
-                free(slots);
-                return false;
-            }
-            r->vcache_slot[idx] = slot;
-            r->vcache_stamp[idx] = draw_id + 1;
-        }
-        slots[i] = r->vcache_slot[idx];
+        slots[i] = r->vcache_slot[indices[i]];
     }
     if (getenv("SGX_RENDER_VERBOSE")) {
         /* a one line summary per draw: enough to see where a draw lands */

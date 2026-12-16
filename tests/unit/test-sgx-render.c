@@ -384,6 +384,7 @@ typedef struct Synth {
     uint8_t *zls;          /* shared between the renders of a zls test, null otherwise */
     uint32_t heap_used, vdm_used;
     SGXZls job_zls;        /* the zls words syn_run gives its job; ctl 0 leaves zls off */
+    uint32_t threads;      /* the job's host threads, 0 for syn_run's default of 2 */
 } Synth;
 
 static bool syn_read(void *opaque, uint32_t dva, void *buf, size_t len)
@@ -487,6 +488,17 @@ static void syn_state2(Synth *s, const uint32_t front[3], const uint32_t back[3]
     syn_vdm(s, 0);
 }
 
+/* a ta state entry carrying the given block, through the same state program as syn_state2 */
+static void syn_state_block(Synth *s, const uint32_t *block, uint32_t words)
+{
+    uint32_t at = syn_alloc(s, block, words * 4);
+    const uint32_t pds[] = { at, 0x00c00026, 0x00204402, 0, 0, 0, 0, 0, 0, 0x00c00026, 0x00204403, 0,
+                             0x07030223, 0x07040345, 0xaf000000 };
+
+    syn_vdm(s, 0x40000000u | syn_alloc(s, pds, sizeof(pds)) >> 4);
+    syn_vdm(s, 0);
+}
+
 static void syn_state(Synth *s, uint32_t ispa, uint32_t ispb, uint32_t ispc, uint32_t mte)
 {
     const uint32_t isp[3] = { ispa, ispb, ispc };
@@ -564,6 +576,9 @@ static uint32_t *syn_run(Synth *s, SGXRenderStats *stats)
     SGXFrame fb = { .width = WIDTH, .height = HEIGHT };
 
     job.zls = s->job_zls;
+    if (s->threads) {
+        job.threads = s->threads;
+    }
     if (!job.zls.ctl) {
         job.zls.bg_depth = 1.0f;
     }
@@ -697,6 +712,35 @@ static void test_synth_stencil(void)
     syn_free(s);
 }
 
+/*
+ * a depth only draw whose ta state leaves out the pds group, as games send a depth and stencil clear (header
+ * d485: ispa, ispc, region, output select 08001800, mte, tsp 0): the pixel program it inherits iterates an
+ * output set this draw does not have, and the draw must still write its depth. the green rectangle then
+ * loses to it in the left half and passes over the red in the right
+ */
+static void test_synth_depth_only_inherits_program(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    uint32_t *f;
+    const uint32_t clear[] = {
+        0xd485, Z_ALWAYS << 22 | ISPA_NO_COLOUR, 0, 0x80000027, 0x0000003b, 0x08001800, 0, 0, 0,
+    };
+
+    syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+    syn_rect(s, 100, 100, 300, 300, 0.5f, RED);
+    syn_state_block(s, clear, G_N_ELEMENTS(clear));
+    syn_rect(s, 100, 100, 200, 300, 0.25f, BLUE);
+    syn_state(s, Z_LESS << 22, 0xf0, 0, 0);
+    syn_rect(s, 100, 100, 300, 300, 0.4f, GREEN);
+    f = syn_run(s, &stats);
+    g_assert_cmpuint(stats.draws, ==, 3);
+    g_assert_cmphex(AT(f, 150, 200), ==, RED);
+    g_assert_cmphex(AT(f, 250, 200), ==, GREEN);
+    g_free(f);
+    syn_free(s);
+}
+
 /* stencil ops on depth fail and increment: a nearer rectangle first, then two passes over a larger one */
 static void test_synth_stencil_ops(void)
 {
@@ -822,6 +866,42 @@ static void test_synth_strip_fan(void)
     g_assert_cmphex(AT(f, 300, 200), ==, SYN_CLEAR);
     g_free(f);
     syn_free(s);
+}
+
+/*
+ * a mesh big enough for the vertex worker pool (a strip of 600 vertices whose colours and depths all differ)
+ * draws the same frame shaded on one thread and on eight
+ */
+static void test_synth_parallel_vertices(void)
+{
+    enum { N = 600 };
+    uint32_t *frames[2];
+    SGXRenderStats stats[2];
+
+    for (int run = 0; run < 2; run++) {
+        Synth *s = syn_new();
+        SynVertex *v = g_new(SynVertex, N);
+
+        for (uint32_t i = 0; i < N; i++) {
+            float px = 20.0f + (float)(i / 2) * 2.0f, py = i & 1 ? 900.0f - (float)(i % 37) * 9.0f : 40.0f + (float)(i % 29) * 7.0f;
+            uint32_t bgra = 0xff000000u | (i * 2654435761u >> 8 & 0xffffffu);
+
+            v[i] = syn_px(px, py, (float)(i % 101) / 101.0f, bgra);
+        }
+        s->threads = run ? 8 : 1;
+        syn_state(s, Z_LESS << 22, 0xf0, 0, 0);
+        syn_draw(s, 3, false, v, N);
+        frames[run] = syn_run(s, &stats[run]);
+        g_free(v);
+        syn_free(s);
+    }
+    g_assert_cmpuint(stats[0].parallel_vertices, ==, 0);
+    g_assert_cmpuint(stats[1].parallel_vertices, ==, N);
+    g_assert_cmpuint(stats[0].prims, ==, stats[1].prims);
+    g_assert_cmpuint(stats[0].pixels, ==, stats[1].pixels);
+    g_assert_cmpmem(frames[0], WIDTH * HEIGHT * 4, frames[1], WIDTH * HEIGHT * 4);
+    g_free(frames[0]);
+    g_free(frames[1]);
 }
 
 /* lines (vdm prim 1) are ispa b28-31 + 1 pixels wide; points (prim 2) without a size output are one pixel */
@@ -1045,6 +1125,47 @@ static void test_zls_index(void)
     g_assert_cmpuint(sgx_zls_index(16, 0, w), ==, 256);
     g_assert_cmpuint(sgx_zls_index(32, 0, w), ==, 512);
     g_assert_cmpuint(sgx_zls_index(0, 16, w), ==, 3 * 512);
+}
+
+/* the table driven whole buffer moves match sgx_zls_index pixel by pixel, padding included, at odd sizes */
+static void test_zls_tiling(void)
+{
+    static const uint32_t sizes[][2] = { { 640, 960 }, { 72, 40 }, { 33, 17 }, { 1, 1 }, { 31, 15 } };
+
+    for (size_t k = 0; k < G_N_ELEMENTS(sizes); k++) {
+        uint32_t w = sizes[k][0], h = sizes[k][1];
+        uint32_t pw = (w + 31) & ~31u, ph = (h + 15) & ~15u;
+        size_t n = (size_t)pw * ph;
+        float *lin = g_new(float, (size_t)w * h), *back = g_new(float, (size_t)w * h), *tiled = g_new(float, n);
+        uint8_t *lin8 = g_new(uint8_t, (size_t)w * h), *back8 = g_new(uint8_t, (size_t)w * h);
+        uint8_t *tiled8 = g_new(uint8_t, n);
+
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            lin[i] = (float)i * 0.25f;
+            lin8[i] = (uint8_t)(i * 7 + 1);
+        }
+        sgx_zls_tile_f32(lin, tiled, w, h, -2.0f);
+        sgx_zls_tile_u8(lin8, tiled8, w, h, 0xee);
+        for (uint32_t y = 0; y < ph; y++) {
+            for (uint32_t x = 0; x < pw; x++) {
+                uint32_t i = sgx_zls_index(x, y, w);
+                bool in = x < w && y < h;
+
+                g_assert_cmpfloat(tiled[i], ==, in ? lin[(size_t)y * w + x] : -2.0f);
+                g_assert_cmpuint(tiled8[i], ==, in ? lin8[(size_t)y * w + x] : 0xee);
+            }
+        }
+        sgx_zls_untile_f32(tiled, back, w, h);
+        sgx_zls_untile_u8(tiled8, back8, w, h);
+        g_assert_cmpmem(back, (size_t)w * h * 4, lin, (size_t)w * h * 4);
+        g_assert_cmpmem(back8, (size_t)w * h, lin8, (size_t)w * h);
+        g_free(lin);
+        g_free(back);
+        g_free(tiled);
+        g_free(lin8);
+        g_free(back8);
+        g_free(tiled8);
+    }
 }
 
 /*
@@ -1290,17 +1411,20 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/synth/depth-compare", test_synth_depth_compare);
     g_test_add_func("/sgx/render/synth/depth-no-write", test_synth_depth_no_write);
     g_test_add_func("/sgx/render/synth/depth-interpolated", test_synth_depth_interpolated);
+    g_test_add_func("/sgx/render/synth/depth-only-inherits-program", test_synth_depth_only_inherits_program);
     g_test_add_func("/sgx/render/synth/stencil", test_synth_stencil);
     g_test_add_func("/sgx/render/synth/stencil-ops", test_synth_stencil_ops);
     g_test_add_func("/sgx/render/synth/stencil-two-sided", test_synth_stencil_two_sided);
     g_test_add_func("/sgx/render/synth/cull", test_synth_cull);
     g_test_add_func("/sgx/render/synth/colour-mask", test_synth_colour_mask);
     g_test_add_func("/sgx/render/synth/strip-fan", test_synth_strip_fan);
+    g_test_add_func("/sgx/render/synth/parallel-vertices", test_synth_parallel_vertices);
     g_test_add_func("/sgx/render/synth/lines-points", test_synth_lines_points);
     g_test_add_func("/sgx/render/synth/clipping", test_synth_clipping);
     g_test_add_func("/sgx/render/synth/guard-band", test_synth_guard_band);
     g_test_add_func("/sgx/render/synth/depth-bias", test_synth_depth_bias);
     g_test_add_func("/sgx/render/zls-index", test_zls_index);
+    g_test_add_func("/sgx/render/zls-tiling", test_zls_tiling);
     g_test_add_func("/sgx/render/synth/msaa-scale", test_synth_msaa_scale);
     g_test_add_func("/sgx/render/synth/execute-downscale", test_synth_execute_downscale);
     g_test_add_func("/sgx/render/synth/zls-reload", test_synth_zls_reload);

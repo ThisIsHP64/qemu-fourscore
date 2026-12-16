@@ -624,13 +624,21 @@ void usse_exec_ima32(uvec2 w)
     }
 }
 
-/* hw 07: efo, the multiplier and adder buses with the 535's bus order (see usse-int.c) */
+/* an efo source modifier: 1 negates, 2 and 3 abs and -abs (see usse-int.c) */
+float efo_modify(float v, uint mod)
+{
+    float m = (mod & 2u) != 0u ? abs(v) : v;
+
+    return (mod & 1u) != 0u ? -m : m;
+}
+
+/* hw 07: efo, the multiplier and adder buses and source modifiers with the 535's layout (see usse-int.c) */
 void usse_exec_efo(uvec2 w)
 {
     Operand dst = usse_decode_dst(w, false);
-    Operand t0 = usse_decode_src0(w, 6);
+    Operand t0 = usse_decode_src0(w, -1);
     Operand t1 = usse_decode_src(w, 1, false);
-    Operand t2 = h1(w, 7) ? usse_decode_src(w, 2, true) : usse_decode_src(w, 2, false);
+    Operand t2 = usse_decode_src(w, 2, false);
     uint d_sel = hi_bits(w, 20, 21), i_sel = hi_bits(w, 18, 19), a_sel = hi_bits(w, 16, 17), m_sel = hi_bits(w, 14, 15);
     bool wi0 = h1(w, 10), wi1 = h1(w, 9), rneg = h1(w, 26);
     Repeat rep = Repeat(hi_bits(w, 12, 13) + 1u, 0xffffu, true, int[4](0, 0, 0, 0));
@@ -661,9 +669,9 @@ void usse_exec_efo(uvec2 w)
                 usse_fail(USSE_ERR_REGISTER);
                 go = false;
             } else {
-                s2 = h1(w, 5) ? -s2 : s2;
-                s0 = h1(w, 4) ? -s0 : s0;
-                s1 = h1(w, 3) ? -s1 : s1;
+                s2 = efo_modify(s2, hi_bits(w, 7, 8));
+                s0 = efo_modify(s0, hi_bits(w, 5, 6));
+                s1 = efo_modify(s1, hi_bits(w, 3, 4));
                 i0 = read_f32(usse_regs[USSE_I + 0]);
                 i1 = read_f32(usse_regs[USSE_I + 1u]);
 

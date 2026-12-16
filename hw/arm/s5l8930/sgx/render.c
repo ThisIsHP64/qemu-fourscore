@@ -213,11 +213,7 @@ static void zls_load(Renderer *r)
         if (!buf || !sgx_mem_read(r->mem, z->depth, buf, (size_t)n * sizeof(*buf))) {
             note_error(r, "zls depth at %#x unreadable", z->depth);
         } else {
-            for (uint32_t y = 0; y < h; y++) {
-                for (uint32_t x = 0; x < w; x++) {
-                    r->depth[(size_t)y * w + x] = buf[sgx_zls_index(x, y, w)];
-                }
-            }
+            sgx_zls_untile_f32(buf, r->depth, w, h);
         }
         free(buf);
     }
@@ -227,11 +223,7 @@ static void zls_load(Renderer *r)
         if (!buf || !sgx_mem_read(r->mem, z->stencil, buf, n)) {
             note_error(r, "zls stencil at %#x unreadable", z->stencil);
         } else {
-            for (uint32_t y = 0; y < h; y++) {
-                for (uint32_t x = 0; x < w; x++) {
-                    r->stencil[(size_t)y * w + x] = buf[sgx_zls_index(x, y, w)];
-                }
-            }
+            sgx_zls_untile_u8(buf, r->stencil, w, h);
         }
         free(buf);
     }
@@ -243,7 +235,6 @@ static void zls_store(Renderer *r)
 {
     const SGXZls *z = &r->job->zls;
     uint32_t w = r->fb->width, h = r->fb->height, n = zls_padded_pixels(w, h);
-    uint32_t pw = (w + 31) & ~31u, ph = (h + 15) & ~15u;
 
     if (!z->ctl || !z->depth) {
         return;
@@ -254,23 +245,14 @@ static void zls_store(Renderer *r)
         note_error(r, "out of memory for the zls store");
         return;
     }
-    for (uint32_t y = 0; y < ph; y++) {
-        for (uint32_t x = 0; x < pw; x++) {
-            buf[sgx_zls_index(x, y, w)] = x < w && y < h ? r->depth[(size_t)y * w + x] : z->bg_depth;
-        }
-    }
+    sgx_zls_tile_f32(r->depth, buf, w, h, z->bg_depth);
     if (!sgx_mem_write(r->mem, z->depth, buf, (size_t)n * sizeof(*buf))) {
         note_error(r, "zls depth at %#x not writable", z->depth);
     }
     if (z->stencil && (z->ctl & SGX_ZLS_STENCIL_STORE)) {
         uint8_t *sb = (uint8_t *)buf;
 
-        memset(sb, 0, n);
-        for (uint32_t y = 0; y < h; y++) {
-            for (uint32_t x = 0; x < w; x++) {
-                sb[sgx_zls_index(x, y, w)] = r->stencil[(size_t)y * w + x];
-            }
-        }
+        sgx_zls_tile_u8(r->stencil, sb, w, h, 0);
         if (!sgx_mem_write(r->mem, z->stencil, sb, n)) {
             note_error(r, "zls stencil at %#x not writable", z->stencil);
         }
@@ -284,6 +266,7 @@ static void free_renderer(Renderer *r)
         free(r->programs.ent[i].prog);
     }
     free(r->programs.ent);
+    pthread_mutex_destroy(&r->programs.lock);
     sgx_tex_cache_free(&r->tex);
     free(r->vcache_slot);
     free(r->vcache_stamp);
@@ -306,6 +289,7 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
     if (!r) {
         return false;
     }
+    pthread_mutex_init(&r->programs.lock, NULL);
     r->job = job;
     r->mem = mem;
     r->fb = fb;

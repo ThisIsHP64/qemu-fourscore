@@ -127,6 +127,18 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr);
 void tlb_flush(CPUState *cpu);
 
 /**
+ * tlb_flush_asid_switch:
+ * @cpu: CPU whose TLB should be flushed, which must be the calling vcpu
+ * @asid: the address space id the guest has just switched to
+ *
+ * Flush the entire TLB like tlb_flush, but keep the jump cache of the
+ * previous address space id and make @asid's jump cache active instead of
+ * clearing it.  only valid when nothing but the id changes: any page table
+ * or permission change must still go through a real flush.
+ */
+void tlb_flush_asid_switch(CPUState *cpu, uint64_t asid);
+
+/**
  * tlb_flush_all_cpus_synced:
  * @cpu: src CPU of the flush
  *
@@ -234,6 +246,9 @@ static inline void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
 {
 }
 static inline void tlb_flush(CPUState *cpu)
+{
+}
+static inline void tlb_flush_asid_switch(CPUState *cpu, uint64_t asid)
 {
 }
 static inline void tlb_flush_all_cpus_synced(CPUState *src_cpu)

@@ -315,7 +315,7 @@ static bool shade_key(Stage *s, const DrawState *ds, KeyHead *k, uint32_t *rec)
     k->phase1 = pix->code->phase1;
     k->count = pix->code->count;
     /* relative, like the shader source (usse-shader.c), so the key does not change with where the code sits */
-    k->code_base = pix->code->code_base - pix->code->base_va;
+    k->code_base = sgx_usse_relative_code_base(pix->code);
     k->base_va = 0;
     return true;
 }
