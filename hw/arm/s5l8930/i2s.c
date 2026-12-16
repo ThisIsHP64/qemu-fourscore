@@ -19,8 +19,10 @@
  * timer running at the sample rate) drains the fifo on its own; when it falls a
  * whole fifo behind, the oldest samples are dropped.
  * the sample rate is not visible in the i2s registers: ios writes the bit clock
- * of the interface to a pmgr word (rate-reg), 64 bit clocks per frame, before it
- * starts a stream. each start reads it, and a new rate reopens the host voices.
+ * of the interface to a pmgr word (rate-reg), 64 bit clocks per frame. that word
+ * drives the clock directly, so a stream follows it while it runs: unity games
+ * drop a running stream to 24 khz without restarting it. each start and every
+ * clock tick reads it, and a new rate reopens the host voices.
  * the sample-rate property covers controllers without that word.
  *
  * recording mirrors it: the driver's stop path clears rxcom (+0x34) next to
@@ -205,10 +207,13 @@ static size_t i2s_dma_push(void *opaque, const uint8_t *buf, size_t len)
     return got;
 }
 
+static void i2s_follow_rate(S5L8930I2SState *s);
+
 static void i2s_pace_tick(void *opaque)
 {
     S5L8930I2SState *s = opaque;
 
+    i2s_follow_rate(s);
     i2s_kick(s);
     timer_mod(s->pace_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + I2S_PACE_PERIOD_NS);
 }
@@ -287,8 +292,12 @@ static void i2s_audio_in_cb(void *opaque, int avail)
 static void i2s_sink_tick(void *opaque)
 {
     S5L8930I2SState *s = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    uint64_t frames = i2s_clock_frames(s, now, &s->sink_last_ns);
+    int64_t now;
+    uint64_t frames;
+
+    i2s_follow_rate(s);
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    frames = i2s_clock_frames(s, now, &s->sink_last_ns);
 
     if (frames) {
         i2s_fifo_take(&s->tx, NULL, MIN(frames * I2S_FRAME_BYTES, (uint64_t)s->tx.len));
@@ -300,8 +309,12 @@ static void i2s_sink_tick(void *opaque)
 static void i2s_source_tick(void *opaque)
 {
     S5L8930I2SState *s = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    uint64_t frames = i2s_clock_frames(s, now, &s->source_last_ns);
+    int64_t now;
+    uint64_t frames;
+
+    i2s_follow_rate(s);
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    frames = i2s_clock_frames(s, now, &s->source_last_ns);
 
     if (frames) {
         /* with no host microphone the guest records silence at the real rate */
@@ -359,7 +372,7 @@ static uint32_t i2s_programmed_rate(S5L8930I2SState *s)
     return rate;
 }
 
-/* called as a stream starts: moves the voices and timers to the programmed rate */
+/* called as a stream starts and on every clock tick: moves the voices and timers to the programmed rate */
 static void i2s_follow_rate(S5L8930I2SState *s)
 {
     uint32_t rate = i2s_programmed_rate(s);

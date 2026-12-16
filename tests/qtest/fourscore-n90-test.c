@@ -2130,6 +2130,35 @@ static void test_i2s_follows_pmgr_bit_clock(void)
 }
 
 /*
+ * the bit clock word drives the running stream too: unity games move a stream that already runs at
+ * 44.1 khz to 24 khz without restarting it, and a transmit fifo still draining at the old rate plays
+ * the game's audio twice as fast
+ */
+static void test_i2s_follows_bit_clock_while_running(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    const uint32_t e0 = AUDIO_RING, e1 = AUDIO_RING + 32;
+
+    qtest_writel(qts, PMGR_I2S0_BCLK, 44100 * 64);
+    audio_entry(qts, e0, e1, 0x303, AUDIO_BUF, 16384);
+    audio_entry(qts, e1, 0, 0, 0, 0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x04, AUDIO_SETTINGS);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x08, I2S_BASE(0) + I2S_TXDATA);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x14, e0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), 0x19);
+    qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, 6);
+    qtest_clock_step(qts, 2 * SCALE_MS);
+    qtest_writel(qts, PMGR_I2S0_BCLK, 24000 * 64);
+
+    /* the 8 kb past the fifo need ~85 ms at 24 khz, ~46 ms had the stream kept 44.1 */
+    qtest_clock_step(qts, 70 * SCALE_MS);
+    g_assert_false(vic_line_raw(qts, AUDIO_IRQ));
+    qtest_clock_step(qts, 40 * SCALE_MS);
+    g_assert_true(vic_line_raw(qts, AUDIO_IRQ));
+    qtest_quit(qts);
+}
+
+/*
  * ios times its input reads from how far the transmit dma has got, so the transfer must move
  * with the word clock in small steady steps; moving it in host sized bursts made recordings
  * splice. after one fifo of lead, every millisecond moves about 176 bytes (44.1 khz x 4)
@@ -5618,6 +5647,7 @@ int main(int argc, char **argv)
                    test_i2s_running_after_mode_write);
     qtest_add_func("/fourscore-n90/i2s/config-readback", test_i2s_config_readback);
     qtest_add_func("/fourscore-n90/i2s/follows-pmgr-bit-clock", test_i2s_follows_pmgr_bit_clock);
+    qtest_add_func("/fourscore-n90/i2s/follows-bit-clock-while-running", test_i2s_follows_bit_clock_while_running);
     qtest_add_func("/fourscore-n90/i2s/dma-moves-every-millisecond",
                    test_i2s_dma_moves_every_millisecond);
     qtest_add_func("/fourscore-n90/i2s/cdma-paced-playback", test_i2s_cdma_paced_playback);
