@@ -14,8 +14,13 @@
  * the window size as end minus start; openiboot leaves the start at zero, so
  * there the end reads as a size. window a lives at 0x4000 and window b at
  * 0x5000; iboot leaves its framebuffer in window b, and AppleCLCD derives the
- * panel size it reports to userland from that window. everything else (timing,
- * blend and underrun colour) is stored but does not affect the emulated panel.
+ * panel size it reports to userland from that window. window b sits above
+ * window a: coreanimation puts a full screen gl layer (a game) in window a and
+ * the ui above it (a counter, buttons) in window b, premultiplied and clear
+ * elsewhere, so a window over anything drawn beneath blends by its alpha while
+ * the lowest one is opaque (its alpha byte is not meaningful then). everything
+ * else (timing, blend registers and underrun colour) is stored but does not
+ * affect the emulated panel.
  * a window is drawn only while its bit in the layer enable register (0x1038) is
  * set; the control register has no enable of its own. the ios swap code
  * (kernel 0x80894bd6) writes control = !surface tiled | format and stride =
@@ -278,10 +283,10 @@ unreadable:
 }
 
 /*
- * draws window n into the composed panel (rows of dst_stride bytes). over the video plane
- * the window's premultiplied alpha lets the picture through
+ * draws window n into the composed panel (rows of dst_stride bytes). with blend set (the video plane
+ * or a lower window is beneath) its premultiplied alpha lets that picture through. false if it is off
  */
-static void dp_draw_window(S5L8930DisplayPipeState *s, int n, uint8_t *panel, int dst_stride, bool blend)
+static bool dp_draw_window(S5L8930DisplayPipeState *s, int n, uint8_t *panel, int dst_stride, bool blend)
 {
     hwaddr base = WIN_BASE(n);
     uint32_t ctrl = dp_reg(s, base + WIN_CTRL);
@@ -299,11 +304,11 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, uint8_t *panel, in
     uint32_t w, h;
 
     if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n)) || x1 <= x0 || y1 <= y0) {
-        return;
+        return false;
     }
     if (fmt != WIN_FMT_XRGB && fmt != WIN_FMT_RGB565) {
         qemu_log_mask(LOG_UNIMP, "s5l8930-displaypipe: window %d format %u\n", n, fmt);
-        return;
+        return false;
     }
     /* the source rows start at the window's own origin; only the panel position moves */
     w = x1 - x0;
@@ -329,7 +334,7 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, uint8_t *panel, in
         } else if (!dp_read_row(s, addr, stride, tiled, y, s->scratch, w * bpp)) {
             qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: window %d row %u of 0x%08x unreadable\n",
                           n, y, addr);
-            return;
+            return true;
         }
         if (bpp == 4 && blend) {
             for (uint32_t x = 0; x < w; x++) {
@@ -353,6 +358,7 @@ static void dp_draw_window(S5L8930DisplayPipeState *s, int n, uint8_t *panel, in
             }
         }
     }
+    return true;
 }
 
 /* the device frame never changes, so it is copied only into a new surface or after an invalidate */
@@ -447,12 +453,13 @@ static void dp_count_present(S5L8930DisplayPipeState *s)
 static void dp_compose_panel(S5L8930DisplayPipeState *s)
 {
     int stride = N90_PANEL_WIDTH * 4;
-    bool video;
+    bool under;
 
     memset(s->panel, 0, (size_t)N90_PANEL_HEIGHT * stride);
-    video = dp_draw_video(s, (uint8_t *)s->panel, stride);
+    /* each layer blends over whatever is already drawn beneath it, bottom up */
+    under = dp_draw_video(s, (uint8_t *)s->panel, stride);
     for (int n = 0; n < NUM_WINDOWS; n++) {
-        dp_draw_window(s, n, (uint8_t *)s->panel, stride, video);
+        under |= dp_draw_window(s, n, (uint8_t *)s->panel, stride, under);
     }
 }
 

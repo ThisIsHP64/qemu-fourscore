@@ -3204,6 +3204,70 @@ static void test_dart_unmapped_is_black(void)
     qtest_quit(qts);
 }
 
+/*
+ * window b sits above window a and blends by its premultiplied alpha, as when coreanimation puts a
+ * full screen game in window a and a ui overlay in window b; the lowest window stays opaque whatever
+ * its alpha byte holds
+ */
+#define DP_WIN_B            0x5000
+#define DP_LAYER_B          0x200
+#define DP_FB_B_ADDR        0x5f010000ULL
+
+static void test_displaypipe_window_blend(void)
+{
+    /* window a: two pixels with a zero alpha byte, which must still show (b, g, r, a in memory) */
+    static const uint8_t under[] = { 0x10, 0x20, 0xc0, 0x00, 0x40, 0x80, 0xfe, 0x00, 0x40, 0x80, 0xfe, 0x00 };
+    /* window b: clear, then half covered black, then opaque green */
+    static const uint8_t over[] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0xff, 0x00, 0xff };
+    QTestState *qts = qtest_init(N90_ARGS);
+    g_autofree uint8_t *ppm = NULL;
+    const uint8_t *rgb;
+    gsize len;
+
+    qtest_memwrite(qts, DP_FB_ADDR, under, sizeof(under));
+    qtest_memwrite(qts, DP_FB_B_ADDR, over, sizeof(over));
+    for (unsigned n = 0; n < 2; n++) {
+        uint64_t win = DISPLAYPIPE_BASE + (n ? DP_WIN_B : DP_WIN_A);
+
+        qtest_writel(qts, win + DP_WIN_ADDR, n ? DP_FB_B_ADDR : DP_FB_ADDR);
+        qtest_writel(qts, win + DP_WIN_STRIDE, 640 * 4);
+        qtest_writel(qts, win + DP_WIN_END, (3u << 16) | 1);
+        qtest_writel(qts, win + DP_WIN_CTRL, 1);
+    }
+    /* window a alone is opaque */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_LAYER_ENABLE, DP_LAYER_A);
+    dp_dump(qts, &ppm, &len);
+    rgb = ppm + strlen(DP_PPM_HEADER);
+    g_assert_cmphex(rgb[0], ==, 0xc0);
+    g_assert_cmphex(rgb[3], ==, 0xfe);
+    g_free(ppm);
+    ppm = NULL;
+
+    /* both: clear shows window a, half alpha darkens it to half, opaque replaces it */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_LAYER_ENABLE, DP_LAYER_A | DP_LAYER_B);
+    dp_dump(qts, &ppm, &len);
+    rgb = ppm + strlen(DP_PPM_HEADER);
+    g_assert_cmphex(rgb[0], ==, 0xc0);
+    g_assert_cmphex(rgb[1], ==, 0x20);
+    g_assert_cmphex(rgb[2], ==, 0x10);
+    g_assert_cmphex(rgb[3], ==, 0x7f);
+    g_assert_cmphex(rgb[4], ==, 0x40);
+    g_assert_cmphex(rgb[5], ==, 0x20);
+    g_assert_cmphex(rgb[6], ==, 0x00);
+    g_assert_cmphex(rgb[7], ==, 0xff);
+    g_assert_cmphex(rgb[8], ==, 0x00);
+    g_free(ppm);
+    ppm = NULL;
+
+    /* window b alone is the lowest, so opaque: its clear pixel is black, not see-through */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_LAYER_ENABLE, DP_LAYER_B);
+    dp_dump(qts, &ppm, &len);
+    rgb = ppm + strlen(DP_PPM_HEADER);
+    g_assert_cmphex(rgb[0], ==, 0x00);
+    g_assert_cmphex(rgb[7], ==, 0xff);
+    qtest_quit(qts);
+}
+
 /* -------------------------------------------------------- video plane */
 
 /*
@@ -5749,6 +5813,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n90/sgx/dump-code", test_sgx_dump_code);
     qtest_add_func("/fourscore-n90/sgx/dump-full", test_sgx_dump_full);
     qtest_add_func("/fourscore-n90/displaypipe/video-plane", test_displaypipe_video_plane);
+    qtest_add_func("/fourscore-n90/displaypipe/window-blend", test_displaypipe_window_blend);
     qtest_add_func("/fourscore-n90/displaypipe/vblank-presents-changes",
                    test_displaypipe_vblank_presents_changes);
     qtest_add_func("/fourscore-n90/displaypipe/vblank-present-off", test_displaypipe_vblank_present_off);
