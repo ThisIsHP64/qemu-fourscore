@@ -1893,6 +1893,95 @@ static void test_i2c_mikey_reports_no_headset(void)
     qtest_quit(qts);
 }
 
+#define N90_HEADPHONES_ARGS N90_ARGS " -global cd3282-mikey.headphones=on"
+#define MIKEY_MASK_HEADSET  0x09
+#define MIKEY_EVENT_HEADSET 0x0e
+/* pmu event 0x17: status register 3 bit 7 */
+#define PMU_MIKEY_STATUS    0x03
+#define PMU_MIKEY_BIT       0x80
+
+static void mikey_write(QTestState *qts, uint8_t reg, uint8_t value)
+{
+    i2c_write_data(qts, 0, MIKEY_ADDR, reg, &value, 1);
+    g_assert_cmphex(i2c_status(qts, 0) & I2C_STATUS_NAK, ==, 0);
+    qtest_writeb(qts, I2C_BASE(0) + I2C_STATUS, 0xff);
+}
+
+static void test_i2c_mikey_reports_headphones(void)
+{
+    QTestState *qts = qtest_init(N90_HEADPHONES_ARGS);
+    uint8_t got[3] = { 0xff, 0xff, 0xff };
+    uint8_t ev = 0xff;
+
+    /* jack occupied (bit 3) by headphones without a mic (bit 0) */
+    i2c_read_data(qts, 0, MIKEY_ADDR, 0x0a, got, sizeof(got));
+    g_assert_cmphex(i2c_status(qts, 0) & I2C_STATUS_NAK, ==, 0);
+    g_assert_cmphex(got[0], ==, 0);
+    g_assert_cmphex(got[2], ==, 0x09);
+
+    /* the driver's burst sets address bit 7, the auto increment flag */
+    memset(got, 0xff, sizeof(got));
+    i2c_read_data(qts, 0, MIKEY_ADDR, 0x8a, got, sizeof(got));
+    g_assert_cmphex(got[0], ==, 0);
+    g_assert_cmphex(got[2], ==, 0x09);
+
+    /* plug events alone (the idle mode's mask 0xfc) give no identify result */
+    mikey_write(qts, MIKEY_MASK_HEADSET, 0xfc);
+    i2c_read_data(qts, 0, MIKEY_ADDR, MIKEY_EVENT_HEADSET, &ev, 1);
+    g_assert_cmphex(ev, ==, 0);
+
+    /* the identify mode unmasks bits 4:3 (mask 0xe4) and gets one result */
+    mikey_write(qts, MIKEY_MASK_HEADSET, 0xe4);
+    i2c_read_data(qts, 0, MIKEY_ADDR, MIKEY_EVENT_HEADSET, &ev, 1);
+    g_assert_cmphex(ev, ==, 0x08);
+    i2c_read_data(qts, 0, MIKEY_ADDR, MIKEY_EVENT_HEADSET, &ev, 1);
+    g_assert_cmphex(ev, ==, 0);
+    mikey_write(qts, MIKEY_MASK_HEADSET, 0xe4);
+    i2c_read_data(qts, 0, MIKEY_ADDR, MIKEY_EVENT_HEADSET, &ev, 1);
+    g_assert_cmphex(ev, ==, 0);
+
+    /* a reset command measures the plug again */
+    mikey_write(qts, 0x01, 0x80);
+    mikey_write(qts, MIKEY_MASK_HEADSET, 0xe4);
+    i2c_read_data(qts, 0, MIKEY_ADDR, MIKEY_EVENT_HEADSET, &ev, 1);
+    g_assert_cmphex(ev, ==, 0x08);
+    qtest_quit(qts);
+}
+
+static void test_i2c_mikey_headset_event_reaches_pmu(void)
+{
+    QTestState *qts = qtest_init(N90_HEADPHONES_ARGS);
+    uint8_t ev[6];
+
+    i2c_read_data(qts, 0, PMU_ADDR, 0x01, ev, 6);
+    g_assert_cmphex(ev[PMU_MIKEY_STATUS - 1], ==, 0);
+
+    /* the identify result raises pmu event 0x17 */
+    mikey_write(qts, MIKEY_MASK_HEADSET, 0xe4);
+    i2c_read_data(qts, 0, PMU_ADDR, 0x01, ev, 6);
+    g_assert_cmphex(ev[PMU_MIKEY_STATUS - 1], ==, PMU_MIKEY_BIT);
+
+    /* reading mikey's event drops its line; the pmu latched only one edge */
+    i2c_read_data(qts, 0, MIKEY_ADDR, MIKEY_EVENT_HEADSET, &ev[0], 1);
+    g_assert_cmphex(ev[0], ==, 0x08);
+    i2c_read_data(qts, 0, PMU_ADDR, 0x01, ev, 6);
+    g_assert_cmphex(ev[PMU_MIKEY_STATUS - 1], ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_i2c_mikey_no_headset_no_event(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+    uint8_t ev[6];
+
+    mikey_write(qts, MIKEY_MASK_HEADSET, 0xe4);
+    i2c_read_data(qts, 0, PMU_ADDR, 0x01, ev, 6);
+    g_assert_cmphex(ev[PMU_MIKEY_STATUS - 1], ==, 0);
+    i2c_read_data(qts, 0, MIKEY_ADDR, MIKEY_EVENT_HEADSET, &ev[0], 1);
+    g_assert_cmphex(ev[0], ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_i2c_codec_burst_readback(void)
 {
     static const uint8_t vals[3] = { 0x80, 0x3f, 0x40 };
@@ -6031,6 +6120,12 @@ int main(int argc, char **argv)
                    test_i2c_mikey_reset_sequence);
     qtest_add_func("/fourscore-n90/i2c/mikey-no-headset",
                    test_i2c_mikey_reports_no_headset);
+    qtest_add_func("/fourscore-n90/i2c/mikey-headphones",
+                   test_i2c_mikey_reports_headphones);
+    qtest_add_func("/fourscore-n90/i2c/mikey-headset-event-pmu",
+                   test_i2c_mikey_headset_event_reaches_pmu);
+    qtest_add_func("/fourscore-n90/i2c/mikey-no-headset-no-event",
+                   test_i2c_mikey_no_headset_no_event);
     qtest_add_func("/fourscore-n90/i2c/codec-burst-readback",
                    test_i2c_codec_burst_readback);
     qtest_add_func("/fourscore-n90/i2c/audio-parts-only-on-bus0",

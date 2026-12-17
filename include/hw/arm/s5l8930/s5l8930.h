@@ -85,6 +85,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930State, S5L8930)
 /* audio parts on i2c0, addresses from the n90 device tree */
 #define S5L8930_AUDIO_I2C_BUS   0
 #define S5L8930_MIKEY_I2C_ADDR  0x39
+/* device tree /arm-io/i2c0/mikey interrupts, an event of the pmu */
+#define S5L8930_MIKEY_PMU_EVENT 0x17
 #define S5L8930_CODEC_I2C_ADDR  0x4a
 /* lis331dlh accelerometer, device tree /arm-io/i2c2/accelerometer */
 #define S5L8930_ACCEL_I2C_BUS   2

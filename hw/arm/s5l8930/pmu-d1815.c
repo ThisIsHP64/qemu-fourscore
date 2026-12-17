@@ -41,6 +41,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(D1815PMUState, D1815_PMU)
 #define D1815_EVENT_FIRST    0x01
 #define D1815_EVENT_LAST     0x06
 #define D1815_MASK_OFFSET    0x0b
+/*
+ * board parts raise events through these inputs, numbered as in the device
+ * tree interrupts of pmu,d1815: event n is status register 1 + n / 8, bit n % 8
+ */
+#define D1815_NUM_EVENTS     ((D1815_EVENT_LAST - D1815_EVENT_FIRST + 1) * 8)
 
 /* register meanings from openiboot plat-a4/hardware/pmu.h and pmu.c */
 #define D1815_ADC_STATUS     0x02
@@ -101,6 +106,8 @@ struct D1815PMUState {
     /* whether a usb cable supplies vbus */
     bool vbus;
     qemu_irq irq;
+    /* current level of each event input, so only rising edges latch */
+    uint64_t event_level;
     /* unix seconds minus rtc_clock seconds, fixed at realize like pl031 */
     int64_t tick_offset;
 };
@@ -130,6 +137,19 @@ static void d1815_update_irq(D1815PMUState *s)
         pending |= (s->regs[n] & ~s->regs[n + D1815_MASK_OFFSET]) != 0;
     }
     qemu_set_irq(s->irq, pending);
+}
+
+/* a rising input latches its event, like the pmu's edge triggered gpio events */
+static void d1815_event_in(void *opaque, int n, int level)
+{
+    D1815PMUState *s = opaque;
+    uint32_t bit = 1u << n;
+
+    if (level && !(s->event_level & bit)) {
+        s->regs[D1815_EVENT_FIRST + n / 8] |= 1u << (n % 8);
+    }
+    s->event_level = level ? s->event_level | bit : s->event_level & ~bit;
+    d1815_update_irq(s);
 }
 
 static int d1815_event(I2CSlave *i2c, enum i2c_event event)
@@ -236,11 +256,12 @@ static void d1815_init(Object *obj)
     D1815PMUState *s = D1815_PMU(obj);
 
     qdev_init_gpio_out_named(DEVICE(obj), &s->irq, "irq", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), d1815_event_in, "event", D1815_NUM_EVENTS);
 }
 
 static const VMStateDescription d1815_vmstate = {
     .name = TYPE_D1815_PMU,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, D1815PMUState),
@@ -248,6 +269,7 @@ static const VMStateDescription d1815_vmstate = {
         VMSTATE_UINT8(ptr, D1815PMUState),
         VMSTATE_BOOL(ptr_pending, D1815PMUState),
         VMSTATE_INT64_V(tick_offset, D1815PMUState, 2),
+        VMSTATE_UINT64_V(event_level, D1815PMUState, 3),
         VMSTATE_END_OF_LIST()
     },
 };

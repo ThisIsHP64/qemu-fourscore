@@ -27,6 +27,9 @@ static uint8_t regfile_recv(I2CSlave *i2c)
     uint8_t v = s->regs[s->ptr];
 
     qemu_log_mask(LOG_UNIMP, "%s: read reg 0x%02x = 0x%02x\n", k->log_name, s->ptr, v);
+    if (k->post_read) {
+        k->post_read(s, s->ptr);
+    }
     s->ptr++;
     return v;
 }
@@ -38,7 +41,7 @@ static int regfile_send(I2CSlave *i2c, uint8_t data)
     uint8_t reg;
 
     if (s->ptr_pending) {
-        s->ptr = data;
+        s->ptr = k->addr_mask ? data & k->addr_mask : data;
         s->ptr_pending = false;
         return 0;
     }

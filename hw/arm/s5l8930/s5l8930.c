@@ -418,19 +418,24 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
     {
         I2CSlave *pmu = i2c_slave_create_simple(s->i2c[S5L8930_PMU_I2C_BUS].bus,
                                                 "d1815-pmu", S5L8930_PMU_I2C_ADDR);
+        I2CSlave *mikey;
 
         /* the device tree wires the pmu interrupt to gpio pin 13 */
         qdev_connect_gpio_out_named(DEVICE(pmu), "irq", 0,
                                     qdev_get_gpio_in_named(s->gpio, "pin",
                                                            S5L8930_PMU_GPIO_PIN));
-    }
 
-    /*
-     * the headset controller must acknowledge its reset, otherwise it never
-     * publishes and the codec driver that references it stalls before probing
-     */
-    i2c_slave_create_simple(s->i2c[S5L8930_AUDIO_I2C_BUS].bus, "cd3282-mikey",
-                            S5L8930_MIKEY_I2C_ADDR);
+        /*
+         * the headset controller must acknowledge its reset, otherwise it never
+         * publishes and the codec driver that references it stalls before
+         * probing. its interrupt is a pmu event.
+         */
+        mikey = i2c_slave_create_simple(s->i2c[S5L8930_AUDIO_I2C_BUS].bus,
+                                        "cd3282-mikey", S5L8930_MIKEY_I2C_ADDR);
+        qdev_connect_gpio_out_named(DEVICE(mikey), "irq", 0,
+                                    qdev_get_gpio_in_named(DEVICE(pmu), "event",
+                                                           S5L8930_MIKEY_PMU_EVENT));
+    }
     i2c_slave_create_simple(s->i2c[S5L8930_AUDIO_I2C_BUS].bus, "cs42l61-codec",
                             S5L8930_CODEC_I2C_ADDR);
 

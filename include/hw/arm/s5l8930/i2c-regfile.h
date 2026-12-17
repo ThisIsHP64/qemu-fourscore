@@ -36,10 +36,17 @@ struct FourscoreI2CRegfileClass {
 
     /* prefix of the -d unimp access log lines */
     const char *log_name;
+    /*
+     * register address bits that select a register; parts that use the top
+     * bit of the address byte as a flag clear it here. zero keeps all 8 bits.
+     */
+    uint8_t addr_mask;
     /* power on register contents; null leaves every register zero */
     void (*reset_regs)(FourscoreI2CRegfileState *s);
     /* runs after a host write has been stored in regs[reg]; may be null */
     void (*post_write)(FourscoreI2CRegfileState *s, uint8_t reg, uint8_t value);
+    /* runs after the host has read regs[reg], for read to clear registers; may be null */
+    void (*post_read)(FourscoreI2CRegfileState *s, uint8_t reg);
 };
 
 #endif
