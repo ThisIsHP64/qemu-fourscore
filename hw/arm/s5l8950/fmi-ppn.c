@@ -45,6 +45,8 @@
 #define FMI_META            0x00018
 #define FMI_FIFO_STATUS     0x0001c
 #define FMI_TRANSFER        0x00034
+/* the seed that scrambles data for packages that cannot do it themselves; the boot page writer sets it */
+#define FMI_SEED            0x0003c
 #define FMI_NAND_ON         0x40000
 #define FMI_IF_CTRL         0x40008
 #define FMI_CE_MASK         0x4000c
@@ -137,7 +139,7 @@
 #define ROW_CELL_BITS       1
 
 #define FEATURE_FIRMWARE    0x9080
-/* plus the cau in bits 8 and up: one bit per block, set for a bad one */
+/* plus the cau in bits 8 and up: one bit per block, set for a good one */
 #define FEATURE_BAD_BLOCKS  0x0084
 
 typedef struct PPNPage {
@@ -366,11 +368,15 @@ static void ppn_get_feature(S5L8950FMIBus *b)
 
     if (b->feature == FEATURE_FIRMWARE) {
         ppn_reply(b, firmware, sizeof(firmware));
+    } else if ((b->feature & 0xff) == FEATURE_BAD_BLOCKS) {
+        uint8_t good[DIV_ROUND_UP(PPN_BLOCKS, 8)];
+
+        memset(good, 0xff, sizeof(good));
+        ppn_reply(b, good, sizeof(good));
     } else if (f) {
         ppn_reply(b, f->value, sizeof(f->value));
     } else {
-        /* the bad block tables are among these: no block is bad */
-        if ((b->feature & 0xff) != FEATURE_BAD_BLOCKS && b->fmi->trace_pages) {
+        if (b->fmi->trace_pages) {
             qemu_log("ppn%d: feature 0x%04x read, never set\n", b->index, b->feature);
         }
         ppn_reply(b, "", 0);
@@ -589,6 +595,18 @@ static void fmi_transfer_done(S5L8950FMIBus *b)
     fmi_update_irq(b);
 }
 
+static void fmi_data_arrived(S5L8950FMIBus *b)
+{
+    if (b->pio_tx) {
+        if (fmi_transmit(b)) {
+            b->pio_tx = 0;
+            fmi_transfer_done(b);
+        }
+    } else {
+        fmi_seq_run(b);
+    }
+}
+
 /* a transfer the driver starts itself; the driver or dma then fills or drains the fifo */
 static void fmi_start_transfer(S5L8950FMIBus *b)
 {
@@ -601,19 +619,9 @@ static void fmi_start_transfer(S5L8950FMIBus *b)
         fmi_kick(b);
     } else if (b->control & CONTROL_TX) {
         b->pio_tx = fmi_transfer_data(b) + fmi_transfer_meta(b);
+        /* dma may have filled the fifo before the start */
+        fmi_data_arrived(b);
         fmi_kick(b);
-    }
-}
-
-static void fmi_data_arrived(S5L8950FMIBus *b)
-{
-    if (b->pio_tx) {
-        if (fmi_transmit(b)) {
-            b->pio_tx = 0;
-            fmi_transfer_done(b);
-        }
-    } else {
-        fmi_seq_run(b);
     }
 }
 
@@ -841,6 +849,8 @@ static uint32_t fmi_read_reg(S5L8950FMIBus *b, hwaddr offset)
         return FIFO_READY;
     case FMI_TRANSFER:
         return b->transfer;
+    case FMI_SEED:
+        return b->seed;
     case FMI_NAND_ON:
         return b->nand_on;
     case FMI_IF_CTRL:
@@ -940,6 +950,9 @@ static void fmi_write_reg(S5L8950FMIBus *b, hwaddr offset, uint32_t v)
         break;
     case FMI_TRANSFER:
         b->transfer = v;
+        break;
+    case FMI_SEED:
+        b->seed = v;
         break;
     case FMI_NAND_ON:
         b->nand_on = v;

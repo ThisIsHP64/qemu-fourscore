@@ -77,6 +77,7 @@ typedef struct S5L8950FMIBus {
     uint32_t events;
     uint32_t event_en;
     uint32_t transfer;
+    uint32_t seed;
     uint32_t nand_on;
     uint32_t if_ctrl;
     uint32_t ce_mask;
