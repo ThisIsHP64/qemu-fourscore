@@ -8,6 +8,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
 
@@ -126,6 +127,46 @@
 #define CDMA_START          0x180019u
 #define CDMA_RUNNING        (1u << 16)
 #define CDMA_TO_PERIPH      0x2
+
+#define FMI_BASE(n)         (0x31200000ULL + (n) * 0x100000)
+#define FMI_IRQ(n)          (33 + (n))
+#define FMI_CONTROL         0x00004
+#define FMI_EVENTS          0x0000c
+#define FMI_EVENT_EN        0x00010
+#define FMI_DATA            0x00014
+#define FMI_META            0x00018
+#define FMI_TRANSFER        0x00034
+#define FMI_CE_MASK         0x4000c
+#define FMI_TRIGGER         0x40010
+#define FMI_CMD             0x40014
+#define FMI_ADDR0           0x40018
+#define FMI_ADDR1           0x4001c
+#define FMI_NADDR           0x40020
+#define FMI_STATUS_BYTE     0x40048
+#define FMI_SEQ_CMD         0xc0000
+#define FMI_SEQ_CODE        0xc0010
+#define FMI_SEQ_EVENTS      0xc0020
+#define FMI_SEQ_EVENT_EN    0xc0024
+#define FMI_CMD0            0x1
+#define FMI_CMD1            0x2
+#define FMI_ADDR            0x8
+#define FMI_POLL            0x50
+#define FMI_START_RX        0x3
+#define FMI_START_TX        0x5
+#define FMI_RESET_FIFOS     0x6
+#define FMI_SEQ_RUN         0x100
+#define FMI_SEQ_EVENT       (1u << 28)
+#define PPN_UNITS           4
+#define PPN_UNIT_WORDS      1024
+#define PPN_META_WORDS      4
+#define PPN_UNIT            (8 | 512 << 8 | 16 << 19)
+#define PPN_ROW(cau, block, page) ((cau) << 19 | (block) << 8 | (page))
+#define PPN_SLC             (1u << 23)
+#define PPN_IMAGE_BYTES     17855152128LL
+#define PPN_RECORD_BYTES    16512
+#define PPN_GOOD            0x40
+#define PPN_FAILED          0x41
+#define PPN_ERASED          0x49
 
 #define MS_TO_NS(ms)        ((ms) * 1000000LL)
 
@@ -722,6 +763,237 @@ static void test_cdma_feeds_spi(void)
     qtest_quit(qts);
 }
 
+static uint32_t fmi_reg(QTestState *qts, unsigned bus, uint32_t reg)
+{
+    return qtest_readl(qts, FMI_BASE(bus) + reg);
+}
+
+static void fmi_set(QTestState *qts, unsigned bus, uint32_t reg, uint32_t v)
+{
+    qtest_writel(qts, FMI_BASE(bus) + reg, v);
+}
+
+static void fmi_command(QTestState *qts, unsigned bus, uint8_t op, uint8_t confirm, uint32_t phases)
+{
+    fmi_set(qts, bus, FMI_CMD, op | confirm << 8);
+    fmi_set(qts, bus, FMI_TRIGGER, phases);
+}
+
+static uint8_t ppn_status(QTestState *qts, unsigned bus)
+{
+    fmi_command(qts, bus, 0x77, 0x7d, FMI_CMD0 | FMI_CMD1);
+    fmi_set(qts, bus, FMI_TRIGGER, FMI_POLL);
+    return fmi_reg(qts, bus, FMI_STATUS_BYTE);
+}
+
+static uint32_t ppn_pattern(uint32_t row, unsigned n)
+{
+    return row * 2654435761u + n;
+}
+
+/* metadata words follow the data words in the pattern */
+static uint8_t ppn_program(QTestState *qts, unsigned bus, uint32_t row)
+{
+    fmi_set(qts, bus, FMI_CONTROL, FMI_RESET_FIFOS);
+    fmi_set(qts, bus, FMI_ADDR0, row);
+    fmi_set(qts, bus, FMI_NADDR, 3);
+    fmi_command(qts, bus, 0x8a, 0, FMI_CMD0 | FMI_ADDR);
+    fmi_set(qts, bus, FMI_TRANSFER, PPN_UNIT);
+    for (unsigned u = 0; u < PPN_UNITS; u++) {
+        fmi_set(qts, bus, FMI_CONTROL, FMI_START_TX);
+        for (unsigned i = 0; i < PPN_META_WORDS; i++) {
+            fmi_set(qts, bus, FMI_META, ppn_pattern(row, PPN_UNITS * PPN_UNIT_WORDS + u * PPN_META_WORDS + i));
+        }
+        for (unsigned i = 0; i < PPN_UNIT_WORDS; i++) {
+            fmi_set(qts, bus, FMI_DATA, ppn_pattern(row, u * PPN_UNIT_WORDS + i));
+        }
+    }
+    fmi_command(qts, bus, 0x17, 0, FMI_CMD0);
+    return ppn_status(qts, bus);
+}
+
+static uint8_t ppn_read(QTestState *qts, unsigned bus, uint32_t row)
+{
+    fmi_set(qts, bus, FMI_CONTROL, FMI_RESET_FIFOS);
+    fmi_set(qts, bus, FMI_ADDR0, 0);
+    fmi_set(qts, bus, FMI_ADDR1, row);
+    fmi_set(qts, bus, FMI_NADDR, 7);
+    fmi_command(qts, bus, 0x0a, 0, FMI_CMD0 | FMI_ADDR);
+    return ppn_status(qts, bus);
+}
+
+/* takes the page a read has loaded off the bus */
+static void ppn_check_page(QTestState *qts, unsigned bus, uint32_t row)
+{
+    fmi_command(qts, bus, 0x7a, 0, FMI_CMD0);
+    fmi_set(qts, bus, FMI_TRANSFER, PPN_UNIT);
+    for (unsigned u = 0; u < PPN_UNITS; u++) {
+        fmi_set(qts, bus, FMI_CONTROL, FMI_START_RX);
+        for (unsigned i = 0; i < PPN_UNIT_WORDS; i++) {
+            g_assert_cmphex(fmi_reg(qts, bus, FMI_DATA), ==, ppn_pattern(row, u * PPN_UNIT_WORDS + i));
+        }
+        for (unsigned i = 0; i < PPN_META_WORDS; i++) {
+            g_assert_cmphex(fmi_reg(qts, bus, FMI_META), ==,
+                            ppn_pattern(row, PPN_UNITS * PPN_UNIT_WORDS + u * PPN_META_WORDS + i));
+        }
+    }
+}
+
+static uint8_t ppn_erase(QTestState *qts, unsigned bus, uint32_t row)
+{
+    fmi_set(qts, bus, FMI_ADDR0, row);
+    fmi_set(qts, bus, FMI_NADDR, 3);
+    fmi_command(qts, bus, 0x6a, 0, FMI_CMD0 | FMI_ADDR);
+    return ppn_status(qts, bus);
+}
+
+/* boots with a blank flash image; the caller removes it */
+static QTestState *ppn_start(char **path)
+{
+    GError *err = NULL;
+    int fd = g_file_open_tmp("fourscore-ppn-XXXXXX", path, &err);
+    QTestState *qts;
+
+    g_assert_no_error(err);
+    g_assert_cmpint(ftruncate(fd, PPN_IMAGE_BYTES), ==, 0);
+    close(fd);
+    qts = qtest_initf(N42_ARGS " -drive if=mtd,file=%s,format=raw,discard=unmap", *path);
+    for (unsigned bus = 0; bus < 2; bus++) {
+        fmi_set(qts, bus, FMI_CE_MASK, 1);
+    }
+    return qts;
+}
+
+static void ppn_stop(QTestState *qts, char *path)
+{
+    qtest_quit(qts);
+    unlink(path);
+    g_free(path);
+}
+
+static void test_ppn_identify(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    for (unsigned bus = 0; bus < 2; bus++) {
+        fmi_set(qts, bus, FMI_CE_MASK, 1);
+        fmi_set(qts, bus, FMI_ADDR0, 0);
+        fmi_set(qts, bus, FMI_NADDR, 0);
+        fmi_command(qts, bus, 0x90, 0, FMI_CMD0 | FMI_ADDR);
+        fmi_set(qts, bus, FMI_TRANSFER, 1 | 8 << 8);
+        fmi_set(qts, bus, FMI_CONTROL, FMI_START_RX);
+        g_assert_cmphex(fmi_reg(qts, bus, FMI_DATA), ==, 0x014e5050);
+        g_assert_cmphex(fmi_reg(qts, bus, FMI_DATA), ==, 0x0505);
+
+        /* the parameter page: its title, then the caus and the blocks of each */
+        fmi_command(qts, bus, 0x92, 0x97, FMI_CMD0 | FMI_CMD1);
+        fmi_set(qts, bus, FMI_TRANSFER, 1 | 512 << 8);
+        fmi_set(qts, bus, FMI_CONTROL, FMI_START_RX);
+        for (unsigned i = 0; i < 128; i++) {
+            uint32_t v = fmi_reg(qts, bus, FMI_DATA);
+
+            if (i == 0) {
+                g_assert_cmphex(v, ==, 0x204e5050);
+            } else if (i == 0x10 / 4) {
+                g_assert_cmpuint(v, ==, 2);
+            } else if (i == 0x18 / 4) {
+                g_assert_cmpuint(v, ==, 1056);
+            }
+        }
+    }
+    qtest_quit(qts);
+}
+
+static void test_ppn_program_read_erase(void)
+{
+    char *path = NULL;
+    QTestState *qts = ppn_start(&path);
+    const uint32_t row = PPN_ROW(1, 1055, 255);
+
+    g_assert_cmphex(ppn_read(qts, 1, row), ==, PPN_ERASED);
+    g_assert_cmphex(ppn_program(qts, 1, row), ==, PPN_GOOD);
+    g_assert_cmphex(ppn_read(qts, 1, row), ==, PPN_GOOD);
+    ppn_check_page(qts, 1, row);
+    /* its neighbours, the other cau, and the other bus are untouched */
+    g_assert_cmphex(ppn_read(qts, 1, row - 1), ==, PPN_ERASED);
+    g_assert_cmphex(ppn_read(qts, 1, PPN_ROW(0, 1055, 255)), ==, PPN_ERASED);
+    g_assert_cmphex(ppn_read(qts, 0, row), ==, PPN_ERASED);
+    /* a page takes one program between erases */
+    g_assert_cmphex(ppn_program(qts, 1, row), ==, PPN_FAILED);
+    g_assert_cmphex(ppn_erase(qts, 1, PPN_ROW(1, 1055, 0)), ==, PPN_GOOD);
+    g_assert_cmphex(ppn_read(qts, 1, row), ==, PPN_ERASED);
+    /* there is no block 1056 */
+    g_assert_cmphex(ppn_read(qts, 1, PPN_ROW(0, 1056, 0)), ==, PPN_FAILED);
+    ppn_stop(qts, path);
+}
+
+static void test_ppn_slc(void)
+{
+    char *path = NULL;
+    QTestState *qts = ppn_start(&path);
+    const uint32_t row = PPN_ROW(0, 3, 127);
+
+    g_assert_cmphex(ppn_program(qts, 0, row | PPN_SLC), ==, PPN_GOOD);
+    g_assert_cmphex(ppn_read(qts, 0, row | PPN_SLC), ==, PPN_GOOD);
+    ppn_check_page(qts, 0, row | PPN_SLC);
+    /* the same cells mean nothing when they are read as two bits */
+    g_assert_cmphex(ppn_read(qts, 0, row), ==, PPN_FAILED);
+    /* a block has half the pages in this mode */
+    g_assert_cmphex(ppn_program(qts, 0, PPN_ROW(0, 3, 128) | PPN_SLC), ==, PPN_FAILED);
+    ppn_stop(qts, path);
+}
+
+/* the layout of the image, which the tools that build one depend on */
+static void test_ppn_image(void)
+{
+    char *path = NULL;
+    QTestState *qts = ppn_start(&path);
+    const uint32_t row = PPN_ROW(1, 2, 5);
+    const int64_t record = ((1 * 2 + 1) * 1056 + 2) * 256 + 5;
+    uint32_t words[PPN_RECORD_BYTES / 4];
+    FILE *f;
+
+    g_assert_cmphex(ppn_program(qts, 1, row), ==, PPN_GOOD);
+    qtest_quit(qts);
+    f = fopen(path, "rb");
+    g_assert_nonnull(f);
+    g_assert_cmpint(fseeko(f, record * PPN_RECORD_BYTES, SEEK_SET), ==, 0);
+    g_assert_cmpint(fread(words, sizeof(words), 1, f), ==, 1);
+    fclose(f);
+    for (unsigned i = 0; i < PPN_UNITS * (PPN_UNIT_WORDS + PPN_META_WORDS); i++) {
+        g_assert_cmphex(le32_to_cpu(words[i]), ==, ppn_pattern(row, i));
+    }
+    g_assert_cmphex(le32_to_cpu(words[PPN_UNITS * (PPN_UNIT_WORDS + PPN_META_WORDS)]), ==, 1);
+
+    qts = qtest_initf(N42_ARGS " -drive if=mtd,file=%s,format=raw", path);
+    fmi_set(qts, 1, FMI_CE_MASK, 1);
+    g_assert_cmphex(ppn_read(qts, 1, row), ==, PPN_GOOD);
+    ppn_check_page(qts, 1, row);
+    ppn_stop(qts, path);
+}
+
+static void test_fmi_sequencer(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    fmi_set(qts, 1, FMI_SEQ_EVENT_EN, 1);
+    fmi_set(qts, 1, FMI_EVENT_EN, FMI_SEQ_EVENT);
+    /* raise an event, stop, and raise another once told to go on */
+    fmi_set(qts, 1, FMI_SEQ_CMD, 0x0c001234);
+    g_assert_cmphex(fmi_reg(qts, 1, FMI_SEQ_CODE), ==, 0x1234);
+    g_assert_true(aic_line(qts, FMI_IRQ(1)));
+    g_assert_false(aic_line(qts, FMI_IRQ(0)));
+    fmi_set(qts, 1, FMI_SEQ_EVENTS, 1);
+    fmi_set(qts, 1, FMI_EVENTS, FMI_SEQ_EVENT);
+    g_assert_false(aic_line(qts, FMI_IRQ(1)));
+    fmi_set(qts, 1, FMI_SEQ_CMD, 0x0d000000);
+    fmi_set(qts, 1, FMI_SEQ_CMD, 0x0c005678);
+    g_assert_cmphex(fmi_reg(qts, 1, FMI_SEQ_CODE), ==, 0x1234);
+    fmi_set(qts, 1, FMI_CONTROL, FMI_SEQ_RUN);
+    g_assert_cmphex(fmi_reg(qts, 1, FMI_SEQ_CODE), ==, 0x5678);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -754,6 +1026,11 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/uart/console", test_uart_console);
     qtest_add_func("/fourscore-n42/cdma/channels", test_cdma_channels);
     qtest_add_func("/fourscore-n42/cdma/feeds-spi", test_cdma_feeds_spi);
+    qtest_add_func("/fourscore-n42/ppn/identify", test_ppn_identify);
+    qtest_add_func("/fourscore-n42/ppn/program-read-erase", test_ppn_program_read_erase);
+    qtest_add_func("/fourscore-n42/ppn/slc", test_ppn_slc);
+    qtest_add_func("/fourscore-n42/ppn/image", test_ppn_image);
+    qtest_add_func("/fourscore-n42/fmi/sequencer", test_fmi_sequencer);
 
     return g_test_run();
 }

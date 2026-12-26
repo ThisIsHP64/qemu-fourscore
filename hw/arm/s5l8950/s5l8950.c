@@ -33,6 +33,8 @@ static void s5l8950_init(Object *obj)
     object_initialize_child(obj, "pmgr", &s->pmgr, TYPE_S5L8950_PMGR);
     object_initialize_child(obj, "iop", &s->iop, TYPE_S5L8950_IOP);
     object_initialize_child(obj, "cdma", &s->cdma, TYPE_S5L8930_CDMA);
+    object_initialize_child(obj, "fmi", &s->fmi, TYPE_S5L8950_FMI);
+    object_property_add_alias(obj, "nand-drive", OBJECT(&s->fmi), "drive");
     for (int i = 0; i < S5L8950_NUM_SPI; i++) {
         g_autofree char *name = g_strdup_printf("spi%d", i);
 
@@ -83,6 +85,7 @@ static void s5l8950_realize(DeviceState *dev, Error **errp)
     MemoryRegion *sysmem = get_system_memory();
     SysBusDevice *sbd;
     QList *pull_ups;
+    hwaddr fmi_base[S5L8950_FMI_BUSES];
 
     if (!s->dram) {
         error_setg(errp, "s5l8950: dram link not set");
@@ -132,6 +135,16 @@ static void s5l8950_realize(DeviceState *dev, Error **errp)
     for (int n = 1; n < S5L8930_CDMA_MAX_CHANNELS - 1; n++) {
         sysbus_connect_irq(SYS_BUS_DEVICE(&s->cdma), n, s5l8950_irq(s, S5L8950_CDMA_IRQ_BASE + n));
     }
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->fmi), errp)) {
+        return;
+    }
+    for (int i = 0; i < S5L8950_FMI_BUSES; i++) {
+        fmi_base[i] = S5L8950_FMI_BASE(i);
+        sysbus_mmio_map(SYS_BUS_DEVICE(&s->fmi), i, fmi_base[i]);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->fmi), i, s5l8950_irq(s, S5L8950_FMI_IRQ(i)));
+    }
+    s5l8950_fmi_connect_cdma(&s->fmi, &s->cdma, fmi_base);
 
     for (int i = 0; i < S5L8950_NUM_SPI; i++) {
         if (!s5l8950_map(SYS_BUS_DEVICE(&s->spi[i]), S5L8950_SPI_BASE(i), errp)) {

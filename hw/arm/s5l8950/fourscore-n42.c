@@ -17,7 +17,10 @@
 #include "hw/arm/s5l8950/pmu-d1972.h"
 #include "hw/arm/s5l8950/s5l8950.h"
 #include "hw/core/boards.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/i2c/i2c.h"
+#include "system/block-backend.h"
+#include "system/blockdev.h"
 #include "system/qtest.h"
 #include "system/reset.h"
 
@@ -69,6 +72,7 @@ static void n42_connect_pmu(S5L8950State *soc)
 static void fourscore_n42_init(MachineState *machine)
 {
     FourscoreN42MachineState *m = FOURSCORE_N42_MACHINE(machine);
+    DriveInfo *dinfo;
 
     if (machine->ram_size != N42_DRAM_SIZE) {
         error_report("fourscore-n42: the a6 has exactly 1024 MiB of dram");
@@ -79,6 +83,11 @@ static void fourscore_n42_init(MachineState *machine)
     object_property_add_child(OBJECT(machine), "soc", OBJECT(m->soc));
     object_unref(OBJECT(m->soc));
     object_property_set_link(OBJECT(m->soc), "dram", OBJECT(machine->ram), &error_abort);
+    /* the nand image is attached with -drive if=mtd,file=<image>,format=raw */
+    dinfo = drive_get(IF_MTD, 0, 0);
+    if (dinfo) {
+        qdev_prop_set_drive_err(DEVICE(m->soc), "nand-drive", blk_by_legacy_dinfo(dinfo), &error_fatal);
+    }
     qdev_realize(DEVICE(m->soc), NULL, &error_fatal);
     n42_connect_pmu(m->soc);
 

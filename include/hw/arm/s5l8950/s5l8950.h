@@ -12,6 +12,7 @@
 #include "hw/arm/s5l8930/iotrace.h"
 #include "hw/arm/s5l8930/spi.h"
 #include "hw/arm/s5l8950/aic.h"
+#include "hw/arm/s5l8950/fmi-ppn.h"
 #include "hw/arm/s5l8950/i2c.h"
 #include "hw/arm/s5l8950/iop.h"
 #include "hw/arm/s5l8950/pmgr.h"
@@ -57,6 +58,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8950State, S5L8950)
 #define S5L8950_CDMA_AES_BASE   0x37800000
 #define S5L8950_CDMA_IRQ_BASE   50
 
+#define S5L8950_FMI_BASE(n)     (0x31200000 + (n) * 0x100000)
+#define S5L8950_FMI_IRQ(n)      (33 + (n))
+
 #define S5L8950_GPIO_BASE       0x3fa00000
 #define S5L8950_GPIO_IRQ        119
 #define S5L8950_GPIO_GROUPS     8
@@ -70,6 +74,7 @@ struct S5L8950State {
     S5L8950PMGRState pmgr;
     S5L8950IOPState iop;
     S5L8930CDMAState cdma;
+    S5L8950FMIState fmi;
     S5L8930SPIState spi[S5L8950_NUM_SPI];
     S5L8950I2CState i2c[S5L8950_NUM_I2C];
     DeviceState *gpio;
