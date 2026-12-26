@@ -13,6 +13,7 @@
 #include "hw/arm/s5l8930/spi.h"
 #include "hw/arm/s5l8950/aic.h"
 #include "hw/arm/s5l8950/i2c.h"
+#include "hw/arm/s5l8950/iop.h"
 #include "hw/arm/s5l8950/pmgr.h"
 #include "qom/object.h"
 #include "target/arm/cpu.h"
@@ -35,6 +36,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8950State, S5L8950)
 
 #define S5L8950_PMGR_BASE       0x3f100000
 #define S5L8950_AIC_BASE        0x3f200000
+#define S5L8950_IOP_BASE        0x3f300000
 
 #define S5L8950_NUM_UART        7
 #define S5L8950_UART_BASE(n)    (0x32500000 + (n) * 0x100000)
@@ -66,6 +68,7 @@ struct S5L8950State {
     S5L8930IOTraceState iotrace;
     S5L8950AICState aic;
     S5L8950PMGRState pmgr;
+    S5L8950IOPState iop;
     S5L8930CDMAState cdma;
     S5L8930SPIState spi[S5L8950_NUM_SPI];
     S5L8950I2CState i2c[S5L8950_NUM_I2C];

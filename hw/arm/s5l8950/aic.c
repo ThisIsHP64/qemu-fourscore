@@ -15,13 +15,22 @@
  *                   1 when another core sent it and 2 when the core sent it to itself
  *   +0x08 +0x0c     processor interrupt send and clear; bit n is core n to send and "from another core"
  *                   in bit 0 to clear, and bit 31 is the core itself in both
- *   +0x10 +0x18     local timer config and status, write 1 to clear
- *   +0x1c +0x20     local timer mask set and clear
+ *   +0x10 config    bit 0 runs the local timer; bit 1 sends it to irq instead of fiq, and bit 3 does the
+ *                   same for the software event
+ *   +0x14 count     the local timer counts down from here at 24 mhz
+ *   +0x18 status    bit 0 is set when the count ends, write 1 to clear
+ *   +0x1c +0x20     set and clear: bit 0 is the software event and bit 1 the mask of the local timer
  *   +0x24 +0x28     processor interrupt mask set and clear, with the bits of the clear register
  * reading an event masks what it reports, and the driver unmasks it once it is handled.
  *
- * the local timer never raises its event. ios runs each core on its own arm generic timer, and its aic
- * driver panics on an event of that type.
+ * local events have type 7, with number 1 for the timer and 4 for the software event. only the iop uses
+ * them: its firmware runs on the timer, and the kernel's nmi to it is the software event, which arrives
+ * as a fiq. the application cores run on their own arm generic timers and never start this one, and the
+ * kernel's driver panics on an event of that type. the meaning of the routing bits is read from what the
+ * iop firmware does to them (0x21d8 in its image).
+ *
+ * the number of cores counts the helper cores too: 0 and 1 are the application cores, 2 is the iop, and
+ * 3 is the one in the audio engine. the driver ignores an nmi to a core beyond that number.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -55,9 +64,10 @@
 #define WIN_IPI_SET         0x08
 #define WIN_IPI_CLR         0x0c
 #define WIN_LOCAL_CONFIG    0x10
+#define WIN_LOCAL_COUNT     0x14
 #define WIN_LOCAL_STATUS    0x18
-#define WIN_LOCAL_MASK_SET  0x1c
-#define WIN_LOCAL_MASK_CLR  0x20
+#define WIN_LOCAL_SET       0x1c
+#define WIN_LOCAL_CLR       0x20
 #define WIN_IPI_MASK_SET    0x24
 #define WIN_IPI_MASK_CLR    0x28
 
@@ -67,8 +77,19 @@
 #define IPI_BITS            (IPI_OTHER | IPI_SELF)
 #define EVENT_IRQ           (1u << 16)
 #define EVENT_IPI           (4u << 16)
+#define EVENT_LOCAL         (7u << 16)
 #define EVENT_IPI_OTHER     1
 #define EVENT_IPI_SELF      2
+#define EVENT_LOCAL_TIMER   1
+#define EVENT_LOCAL_SW      4
+
+#define LOCAL_RUN           (1u << 0)
+#define LOCAL_TIMER_IRQ     (1u << 1)
+#define LOCAL_SW_IRQ        (1u << 3)
+#define LOCAL_ENDED         (1u << 0)
+#define LOCAL_SW            (1u << 0)
+#define LOCAL_TIMER_MASK    (1u << 1)
+#define LOCAL_BITS          (LOCAL_SW | LOCAL_TIMER_MASK)
 
 #define AIC_TIMEBASE_HZ     24000000
 
@@ -90,14 +111,78 @@ static int aic_pending_irq(S5L8950AICState *s, unsigned cpu)
     return -1;
 }
 
+/* the local events of a core that go to its irq, or to its fiq */
+static uint32_t aic_local_events(S5L8950AICState *s, unsigned cpu, bool fiq)
+{
+    uint32_t config = s->local_config[cpu];
+    uint32_t events = 0;
+
+    if ((s->local_status[cpu] & LOCAL_ENDED) && !(s->local_set[cpu] & LOCAL_TIMER_MASK) &&
+        fiq == !(config & LOCAL_TIMER_IRQ)) {
+        events |= 1u << EVENT_LOCAL_TIMER;
+    }
+    if ((s->local_set[cpu] & LOCAL_SW) && fiq == !(config & LOCAL_SW_IRQ)) {
+        events |= 1u << EVENT_LOCAL_SW;
+    }
+    return events;
+}
+
 static void aic_update(S5L8950AICState *s)
 {
     for (unsigned cpu = 0; cpu < S5L8950_AIC_CPUS; cpu++) {
         bool level = (s->config & CONFIG_ENABLE) &&
-                     ((s->ipi_pending[cpu] & ~s->ipi_mask[cpu]) || aic_pending_irq(s, cpu) >= 0);
+                     ((s->ipi_pending[cpu] & ~s->ipi_mask[cpu]) || aic_local_events(s, cpu, false) ||
+                      aic_pending_irq(s, cpu) >= 0);
 
         qemu_set_irq(s->cpu_irq[cpu], level);
+        qemu_set_irq(s->cpu_fiq[cpu], (s->config & CONFIG_ENABLE) && aic_local_events(s, cpu, true));
     }
+}
+
+static uint32_t aic_local_count(S5L8950AICState *s, unsigned cpu)
+{
+    int64_t left = s->local_deadline[cpu] - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!(s->local_config[cpu] & LOCAL_RUN)) {
+        return s->local_count[cpu];
+    }
+    return left > 0 ? muldiv64(left, AIC_TIMEBASE_HZ, NANOSECONDS_PER_SECOND) : 0;
+}
+
+/* counts down from the stored count, starting now */
+static void aic_local_start(S5L8950AICState *s, unsigned cpu)
+{
+    s->local_deadline[cpu] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                             muldiv64(s->local_count[cpu], NANOSECONDS_PER_SECOND, AIC_TIMEBASE_HZ);
+    timer_mod(s->local_timer[cpu], s->local_deadline[cpu]);
+}
+
+static void aic_local_configure(S5L8950AICState *s, unsigned cpu, uint32_t v)
+{
+    uint32_t count = aic_local_count(s, cpu);
+    bool was_running = s->local_config[cpu] & LOCAL_RUN;
+
+    s->local_config[cpu] = v;
+    if (was_running && !(v & LOCAL_RUN)) {
+        s->local_count[cpu] = count;
+        timer_del(s->local_timer[cpu]);
+    } else if (!was_running && (v & LOCAL_RUN)) {
+        aic_local_start(s, cpu);
+    }
+}
+
+static void aic_local_timer(void *opaque)
+{
+    S5L8950AICState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (unsigned cpu = 0; cpu < S5L8950_AIC_CPUS; cpu++) {
+        if ((s->local_config[cpu] & LOCAL_RUN) && !timer_pending(s->local_timer[cpu]) &&
+            now >= s->local_deadline[cpu]) {
+            s->local_status[cpu] |= LOCAL_ENDED;
+        }
+    }
+    aic_update(s);
 }
 
 static void aic_set_irq(void *opaque, int n, int level)
@@ -111,6 +196,7 @@ static void aic_set_irq(void *opaque, int n, int level)
 static uint32_t aic_take_event(S5L8950AICState *s, unsigned cpu)
 {
     uint32_t ipi = s->ipi_pending[cpu] & ~s->ipi_mask[cpu];
+    uint32_t local = aic_local_events(s, cpu, false);
     uint32_t event = 0;
     int n;
 
@@ -122,6 +208,11 @@ static uint32_t aic_take_event(S5L8950AICState *s, unsigned cpu)
 
         s->ipi_mask[cpu] |= other ? IPI_OTHER : IPI_SELF;
         event = EVENT_IPI | (other ? EVENT_IPI_OTHER : EVENT_IPI_SELF);
+    } else if (local & (1u << EVENT_LOCAL_TIMER)) {
+        s->local_set[cpu] |= LOCAL_TIMER_MASK;
+        event = EVENT_LOCAL | EVENT_LOCAL_TIMER;
+    } else if (local) {
+        event = EVENT_LOCAL | EVENT_LOCAL_SW;
     } else if ((n = aic_pending_irq(s, cpu)) >= 0) {
         s->mask[n / 32] |= 1u << (n % 32);
         event = EVENT_IRQ | n;
@@ -191,11 +282,13 @@ static uint64_t aic_read(void *opaque, hwaddr offset, unsigned size)
             return s->ipi_pending[cpu];
         case WIN_LOCAL_CONFIG:
             return s->local_config[cpu];
+        case WIN_LOCAL_COUNT:
+            return aic_local_count(s, cpu);
         case WIN_LOCAL_STATUS:
-            return 0;
-        case WIN_LOCAL_MASK_SET:
-        case WIN_LOCAL_MASK_CLR:
-            return s->local_mask[cpu];
+            return s->local_status[cpu];
+        case WIN_LOCAL_SET:
+        case WIN_LOCAL_CLR:
+            return s->local_set[cpu];
         case WIN_IPI_MASK_SET:
         case WIN_IPI_MASK_CLR:
             return s->ipi_mask[cpu];
@@ -239,16 +332,22 @@ static void aic_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
             s->ipi_pending[cpu] &= ~v;
             break;
         case WIN_LOCAL_CONFIG:
-            s->local_config[cpu] = v;
+            aic_local_configure(s, cpu, v);
+            break;
+        case WIN_LOCAL_COUNT:
+            s->local_count[cpu] = v;
+            if (s->local_config[cpu] & LOCAL_RUN) {
+                aic_local_start(s, cpu);
+            }
             break;
         case WIN_LOCAL_STATUS:
-            /* the timer never fires, so there is nothing to clear */
+            s->local_status[cpu] &= ~v;
             break;
-        case WIN_LOCAL_MASK_SET:
-            s->local_mask[cpu] |= v;
+        case WIN_LOCAL_SET:
+            s->local_set[cpu] |= v & LOCAL_BITS;
             break;
-        case WIN_LOCAL_MASK_CLR:
-            s->local_mask[cpu] &= ~v;
+        case WIN_LOCAL_CLR:
+            s->local_set[cpu] &= ~v;
             break;
         case WIN_IPI_MASK_SET:
             s->ipi_mask[cpu] |= v & IPI_BITS;
@@ -305,7 +404,11 @@ static void aic_reset_hold(Object *obj, ResetType type)
     for (unsigned cpu = 0; cpu < S5L8950_AIC_CPUS; cpu++) {
         s->ipi_pending[cpu] = 0;
         s->ipi_mask[cpu] = IPI_BITS;
-        s->local_mask[cpu] = UINT32_MAX;
+        s->local_set[cpu] = LOCAL_TIMER_MASK;
+        s->local_status[cpu] = 0;
+        s->local_count[cpu] = 0;
+        s->local_deadline[cpu] = 0;
+        timer_del(s->local_timer[cpu]);
     }
 }
 
@@ -322,8 +425,17 @@ static void aic_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     for (unsigned cpu = 0; cpu < S5L8950_AIC_CPUS; cpu++) {
         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->cpu_irq[cpu]);
+        s->local_timer[cpu] = timer_new_ns(QEMU_CLOCK_VIRTUAL, aic_local_timer, s);
     }
+    qdev_init_gpio_out_named(DEVICE(obj), s->cpu_fiq, "fiq", S5L8950_AIC_CPUS);
     qdev_init_gpio_in(DEVICE(obj), aic_set_irq, S5L8950_AIC_IRQS);
+}
+
+static void aic_finalize(Object *obj)
+{
+    for (unsigned cpu = 0; cpu < S5L8950_AIC_CPUS; cpu++) {
+        timer_free(S5L8950_AIC(obj)->local_timer[cpu]);
+    }
 }
 
 static const VMStateDescription aic_vmstate = {
@@ -339,7 +451,11 @@ static const VMStateDescription aic_vmstate = {
         VMSTATE_UINT32_ARRAY(ipi_pending, S5L8950AICState, S5L8950_AIC_CPUS),
         VMSTATE_UINT32_ARRAY(ipi_mask, S5L8950AICState, S5L8950_AIC_CPUS),
         VMSTATE_UINT32_ARRAY(local_config, S5L8950AICState, S5L8950_AIC_CPUS),
-        VMSTATE_UINT32_ARRAY(local_mask, S5L8950AICState, S5L8950_AIC_CPUS),
+        VMSTATE_UINT32_ARRAY(local_set, S5L8950AICState, S5L8950_AIC_CPUS),
+        VMSTATE_UINT32_ARRAY(local_status, S5L8950AICState, S5L8950_AIC_CPUS),
+        VMSTATE_UINT32_ARRAY(local_count, S5L8950AICState, S5L8950_AIC_CPUS),
+        VMSTATE_INT64_ARRAY(local_deadline, S5L8950AICState, S5L8950_AIC_CPUS),
+        VMSTATE_TIMER_PTR_ARRAY(local_timer, S5L8950AICState, S5L8950_AIC_CPUS),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -360,6 +476,7 @@ static const TypeInfo aic_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(S5L8950AICState),
     .instance_init = aic_init,
+    .instance_finalize = aic_finalize,
     .class_init = aic_class_init,
 };
 

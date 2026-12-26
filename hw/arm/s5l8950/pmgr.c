@@ -7,6 +7,7 @@
  *                   is 24 mhz * (bits 26:18 + 1) / (bits 17:9 + 1) / (bits 8:0 + 1)
  *   0x0140 to 0x02ac  clock words; bit 31 enables and bit 30 is set while a change is under way
  *   0x1000 + 4n     power gates; bits 3:0 are the state asked for and bits 7:4 the state reached
+ *   0x1204          bit 6 is a request the iop firmware makes when it starts, clear once it is done
  *   0x1210 0x1214   stop and start cores, one bit each; 0x1220 lets the started ones run
  *   0x1400 + 0x20n  cpu speed slots: pll dividers, then a word whose low byte is set when the slot is valid
  *   0x1700          performance state; bit 31 is set while a change is under way and bits 30:24 ask for one
@@ -41,6 +42,8 @@
 #define PMGR_GATE_BASE      0x1000
 #define PMGR_GATE_END       0x1148
 #define GATE_ON             0xff
+#define PMGR_IOP_REQUEST    0x1204
+#define IOP_REQUEST_BUSY    (1u << 6)
 #define PMGR_CORE_STOP      0x1210
 #define PMGR_CORE_START     0x1214
 #define PMGR_SPEED_BASE     0x1400
@@ -159,6 +162,9 @@ static void pmgr_write(void *opaque, hwaddr offset, uint64_t value, unsigned siz
     case PMGR_CORE_STOP:
     case PMGR_CORE_START:
         pmgr_switch_cores(v, offset == PMGR_CORE_START);
+        return;
+    case PMGR_IOP_REQUEST:
+        s->regs[offset / 4] = v & ~IOP_REQUEST_BUSY;
         return;
     case PMGR_PERF:
         s->regs[offset / 4] = v & ~PERF_REQUEST;

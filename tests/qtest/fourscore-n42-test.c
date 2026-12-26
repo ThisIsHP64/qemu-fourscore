@@ -22,6 +22,13 @@
 #define AIC_IPI_SET         0x2008
 #define AIC_IPI_CLR         0x200c
 #define AIC_LOCAL_STATUS    0x2018
+/* offsets in a core's window */
+#define WIN_EVENT           0x04
+#define WIN_LOCAL_CONFIG    0x10
+#define WIN_LOCAL_COUNT     0x14
+#define WIN_LOCAL_STATUS    0x18
+#define WIN_LOCAL_SET       0x1c
+#define WIN_LOCAL_CLR       0x20
 #define AIC_IPI_MASK_CLR    0x2028
 #define AIC_TARGET(n)       (0x3000 + 4 * (n))
 #define AIC_SW_SET          0x4000
@@ -35,6 +42,12 @@
 #define EVENT_IPI_OTHER     0x40001
 #define EVENT_IPI_SELF      0x40002
 #define IPI_SELF            0x80000000u
+#define EVENT_LOCAL_TIMER   0x70001
+#define CORE_IOP            2
+
+#define IOP_BASE            0x3f300000ULL
+#define IOP_CONTROL         0x00
+#define IOP_FIRMWARE        0x04
 
 #define PMGR_BASE           0x3f100000ULL
 #define PMGR_WDT            0x3020
@@ -160,7 +173,8 @@ static void test_aic_info(void)
     uint32_t info = aic_read(qts, AIC_INFO);
 
     g_assert_cmpuint(info & 0x3ff, ==, AIC_IRQS);
-    g_assert_cmpuint((info >> 16) & 0x1f, ==, 1);
+    /* less one; the kernel sends no nmi to the iop, core 2, when the number does not include it */
+    g_assert_cmpuint((info >> 16) & 0x1f, ==, 3);
     g_assert_cmpuint(aic_read(qts, AIC_WHOAMI), ==, 0);
     /* everything starts masked */
     for (unsigned w = 0; w < AIC_IRQS / 32; w++) {
@@ -237,6 +251,84 @@ static void test_aic_ipi(void)
     /* the kernel clears the local timer status, which never has anything in it */
     aic_write(qts, AIC_LOCAL_STATUS, 1);
     g_assert_cmphex(aic_read(qts, AIC_LOCAL_STATUS), ==, 0);
+    qtest_quit(qts);
+}
+
+/* the timer the iop firmware runs on, set up the way its driver does */
+static void test_aic_local_timer(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const uint32_t win = AIC_CPU(CORE_IOP);
+
+    qtest_irq_intercept_out_named(qts, "/machine/soc/aic", "sysbus-irq");
+    aic_write(qts, win + WIN_LOCAL_CONFIG, 0xe);
+    aic_write(qts, win + WIN_LOCAL_CLR, 2);
+    aic_write(qts, win + WIN_LOCAL_COUNT, 0xffffffff);
+    aic_write(qts, win + WIN_LOCAL_CONFIG, 0xf);
+    aic_write(qts, win + WIN_LOCAL_STATUS, 1);
+    /* one millisecond */
+    aic_write(qts, win + WIN_LOCAL_COUNT, 24000);
+
+    qtest_clock_step(qts, MS_TO_NS(1) / 2);
+    g_assert_false(qtest_get_irq(qts, CORE_IOP));
+    g_assert_cmpuint(aic_read(qts, win + WIN_LOCAL_COUNT), <=, 12000);
+    qtest_clock_step(qts, MS_TO_NS(1));
+    g_assert_true(qtest_get_irq(qts, CORE_IOP));
+    g_assert_false(qtest_get_irq(qts, 0));
+    g_assert_cmphex(aic_read(qts, win + WIN_EVENT), ==, EVENT_LOCAL_TIMER);
+    g_assert_false(qtest_get_irq(qts, CORE_IOP));
+
+    aic_write(qts, win + WIN_LOCAL_CONFIG, 0xe);
+    aic_write(qts, win + WIN_LOCAL_STATUS, 1);
+    aic_write(qts, win + WIN_LOCAL_CLR, 2);
+    g_assert_cmphex(aic_read(qts, win + WIN_EVENT), ==, 0);
+    qtest_quit(qts);
+}
+
+/* the kernel's nmi to the iop, which its firmware has routed to the fiq */
+static void test_aic_nmi(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const uint32_t win = AIC_CPU(CORE_IOP);
+
+    qtest_irq_intercept_out_named(qts, "/machine/soc/aic", "fiq");
+    aic_write(qts, win + WIN_LOCAL_CONFIG, 0x16);
+    aic_write(qts, win + WIN_LOCAL_SET, 1);
+    g_assert_true(qtest_get_irq(qts, CORE_IOP));
+    g_assert_cmphex(aic_read(qts, win + WIN_EVENT), ==, 0);
+    aic_write(qts, win + WIN_LOCAL_CLR, 1);
+    g_assert_false(qtest_get_irq(qts, CORE_IOP));
+    qtest_quit(qts);
+}
+
+/* software interrupt 3 rings the iop and 2 the kernel */
+static void test_iop_doorbells(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    aic_write(qts, AIC_TARGET(2), 1);
+    aic_write(qts, AIC_TARGET(3), 1u << CORE_IOP);
+    aic_write(qts, AIC_MASK_CLR, 0xc);
+    aic_write(qts, AIC_SW_SET, 1u << 3);
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, 0);
+    g_assert_cmphex(aic_read(qts, AIC_CPU(CORE_IOP) + WIN_EVENT), ==, EVENT_IRQ(3));
+    aic_write(qts, AIC_SW_SET, 1u << 2);
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, EVENT_IRQ(2));
+    qtest_quit(qts);
+}
+
+static void test_iop_start_stop(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    qtest_writel(qts, IOP_BASE + IOP_CONTROL, 0);
+    qtest_writel(qts, IOP_BASE + IOP_FIRMWARE, DRAM_BASE + 0x100000);
+    qtest_writel(qts, IOP_BASE + 0x34, 0x01ff01ff);
+    qtest_writel(qts, IOP_BASE + IOP_CONTROL, 1);
+    g_assert_cmphex(qtest_readl(qts, IOP_BASE + IOP_CONTROL), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, IOP_BASE + IOP_FIRMWARE), ==, DRAM_BASE + 0x100000);
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, IOP_BASE + IOP_CONTROL), ==, 0);
     qtest_quit(qts);
 }
 
@@ -639,6 +731,10 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/aic/event-masks", test_aic_event_masks);
     qtest_add_func("/fourscore-n42/aic/target-selects-core", test_aic_target_selects_core);
     qtest_add_func("/fourscore-n42/aic/ipi", test_aic_ipi);
+    qtest_add_func("/fourscore-n42/aic/local-timer", test_aic_local_timer);
+    qtest_add_func("/fourscore-n42/aic/nmi", test_aic_nmi);
+    qtest_add_func("/fourscore-n42/iop/doorbells", test_iop_doorbells);
+    qtest_add_func("/fourscore-n42/iop/start-stop", test_iop_start_stop);
     qtest_add_func("/fourscore-n42/pmgr/changes-complete", test_pmgr_changes_complete);
     qtest_add_func("/fourscore-n42/pmgr/watchdog", test_watchdog);
     qtest_add_func("/fourscore-n42/i2c/transfer", test_i2c_transfer);

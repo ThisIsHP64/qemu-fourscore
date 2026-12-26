@@ -22,6 +22,7 @@
 #include "system/reset.h"
 
 #define N42_DRAM_SIZE       (1 * GiB)
+#define N42_CORES           (S5L8950_NUM_CPUS + 1)
 #define N42_PANEL_WIDTH     640
 #define N42_PANEL_HEIGHT    1136
 
@@ -121,9 +122,10 @@ static void fourscore_n42_class_init(ObjectClass *oc, const void *data)
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("apple-swift");
     mc->default_ram_size = N42_DRAM_SIZE;
     mc->default_ram_id = "dram";
-    mc->min_cpus = S5L8950_NUM_CPUS;
-    mc->max_cpus = S5L8950_NUM_CPUS;
-    mc->default_cpus = S5L8950_NUM_CPUS;
+    /* the soc creates its cores itself; the count, which includes the iop, sizes tcg's threads */
+    mc->min_cpus = N42_CORES;
+    mc->max_cpus = N42_CORES;
+    mc->default_cpus = N42_CORES;
 
     object_class_property_add_str(oc, "boot-bundle", n42_get_boot_bundle, n42_set_boot_bundle);
     object_class_property_set_description(oc, "boot-bundle",

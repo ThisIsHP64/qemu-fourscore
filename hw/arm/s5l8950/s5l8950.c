@@ -31,6 +31,7 @@ static void s5l8950_init(Object *obj)
     object_initialize_child(obj, "io", &s->iotrace, TYPE_S5L8930_IOTRACE);
     object_initialize_child(obj, "aic", &s->aic, TYPE_S5L8950_AIC);
     object_initialize_child(obj, "pmgr", &s->pmgr, TYPE_S5L8950_PMGR);
+    object_initialize_child(obj, "iop", &s->iop, TYPE_S5L8950_IOP);
     object_initialize_child(obj, "cdma", &s->cdma, TYPE_S5L8930_CDMA);
     for (int i = 0; i < S5L8950_NUM_SPI; i++) {
         g_autofree char *name = g_strdup_printf("spi%d", i);
@@ -112,6 +113,15 @@ static void s5l8950_realize(DeviceState *dev, Error **errp)
         sysbus_connect_irq(SYS_BUS_DEVICE(&s->aic), i,
                            qdev_get_gpio_in(DEVICE(&s->cpu[i]), ARM_CPU_IRQ));
     }
+
+    object_property_set_link(OBJECT(&s->iop), "dram", OBJECT(s->dram), &error_abort);
+    if (!s5l8950_map(SYS_BUS_DEVICE(&s->iop), S5L8950_IOP_BASE, errp)) {
+        return;
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->aic), S5L8950_IOP_CORE,
+                       qdev_get_gpio_in(DEVICE(&s->iop.cpu), ARM_CPU_IRQ));
+    qdev_connect_gpio_out_named(DEVICE(&s->aic), "fiq", S5L8950_IOP_CORE,
+                                qdev_get_gpio_in(DEVICE(&s->iop.cpu), ARM_CPU_FIQ));
 
     /* channel 0 is the engine's global page and the last channel has no interrupt line */
     qdev_prop_set_uint32(DEVICE(&s->cdma), "channels", S5L8930_CDMA_MAX_CHANNELS);
