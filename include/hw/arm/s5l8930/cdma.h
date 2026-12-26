@@ -18,6 +18,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930CDMAState, S5L8930_CDMA)
 #define S5L8930_CDMA_CHAN_SIZE    0x26000
 #define S5L8930_CDMA_AES_SIZE     0x9000
 #define S5L8930_CDMA_CHANNELS     (S5L8930_CDMA_CHAN_SIZE >> 12)
+/* the a6 has the same engine with 43 usable channels in a 0x2d000 window */
+#define S5L8930_CDMA_MAX_CHANNELS 45
 #define S5L8930_CDMA_AES_CTXS     (S5L8930_CDMA_AES_SIZE >> 12)
 #define S5L8930_CDMA_IRQ_BASE     0x30
 #define S5L8930_CDMA_MAX_PERIPHS  16
@@ -65,10 +67,12 @@ struct S5L8930CDMAState {
 
     MemoryRegion chan_iomem;
     MemoryRegion aes_iomem;
-    qemu_irq irq[S5L8930_CDMA_CHANNELS];
+    qemu_irq irq[S5L8930_CDMA_MAX_CHANNELS];
 
     uint32_t active_mask[2];
-    S5L8930CDMAChannel chan[S5L8930_CDMA_CHANNELS];
+    S5L8930CDMAChannel chan[S5L8930_CDMA_MAX_CHANNELS];
+    /* channel windows this chip has, counting the global one */
+    uint32_t num_channels;
     S5L8930CDMAAesCtx aes[S5L8930_CDMA_AES_CTXS];
 
     S5L8930CDMAPeripheral periph[S5L8930_CDMA_MAX_PERIPHS];

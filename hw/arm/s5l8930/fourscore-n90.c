@@ -19,6 +19,7 @@
 #include "qemu/units.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
+#include "hw/arm/fourscore-bundle.h"
 #include "hw/arm/machines-qom.h"
 #include "system/qtest.h"
 #include "system/reset.h"
@@ -55,23 +56,6 @@ struct FourscoreN90MachineState {
     uint64_t ecid;
 };
 
-/* boot bundle container, see tools/fourscore_tools/kernelboot.py */
-#define BUNDLE_MAGIC        "FSBT"
-#define BUNDLE_VERSION      1
-#define BUNDLE_HEADER_BYTES 20
-#define BUNDLE_SEGMENT_BYTES 8
-#define BUNDLE_MAX_SEGMENTS 64
-
-/* boot_args layout (kernelboot.py): 6 word video block at offset 20, then base, display, stride, w, h, depth */
-#define BOOT_ARGS_BYTES      320
-#define BOOT_ARGS_VIDEO      20
-#define BOOT_VIDEO_BASE      0
-#define BOOT_VIDEO_STRIDE    8
-#define BOOT_VIDEO_WIDTH     12
-#define BOOT_VIDEO_HEIGHT    16
-#define BOOT_VIDEO_DEPTH     20
-#define BOOT_VIDEO_XRGB_BITS 32
-
 /*
  * iboot refuses to run ("this unit is not supported") unless bits 15:10 of the
  * high ecid word exceed 16, so the synthetic default has to satisfy that.
@@ -93,84 +77,21 @@ static void n90_cpu_reset(void *opaque)
     cpu_set_pc(cs, m->entry);
 }
 
-static bool n90_in_dram(uint64_t addr, uint64_t len)
-{
-    return addr >= S5L8930_DRAM_BASE && len <= N90_DRAM_SIZE &&
-           addr - S5L8930_DRAM_BASE <= N90_DRAM_SIZE - len;
-}
-
-/* reads the video block of the boot_args segment; only a sane xrgb8888 mode inside dram is shown */
-static void n90_parse_boot_fb(FourscoreN90MachineState *m, const uint8_t *args)
-{
-    const uint8_t *video = args + BOOT_ARGS_VIDEO;
-    uint32_t base = ldl_le_p(video + BOOT_VIDEO_BASE);
-    uint32_t stride = ldl_le_p(video + BOOT_VIDEO_STRIDE);
-    uint32_t width = ldl_le_p(video + BOOT_VIDEO_WIDTH);
-    uint32_t height = ldl_le_p(video + BOOT_VIDEO_HEIGHT);
-    uint32_t depth = ldl_le_p(video + BOOT_VIDEO_DEPTH);
-
-    if (!base || depth != BOOT_VIDEO_XRGB_BITS || width == 0 || height == 0 ||
-        width > N90_PANEL_WIDTH || height > N90_PANEL_HEIGHT || stride < width * 4 ||
-        !n90_in_dram(base, (uint64_t)stride * height)) {
-        return;
-    }
-    s5l8930_displaypipe_set_boot_fb(&m->soc->displaypipe, base, width, height, stride);
-}
-
-/* loads every segment of a kernel-prep bundle and arms the reset hook; all fields are untrusted */
+/* arms the reset hook with the kernel entry a kernel-prep bundle names */
 static bool n90_load_bundle(FourscoreN90MachineState *m, Error **errp)
 {
-    g_autofree uint8_t *data = NULL;
-    g_autoptr(GError) gerr = NULL;
-    gsize len = 0;
-    uint32_t entry, r0, count;
-    uint64_t data_off;
+    FourscoreBundle bundle;
 
-    if (!g_file_get_contents(m->boot_bundle, (gchar **)&data, &len, &gerr)) {
-        error_setg(errp, "cannot read boot bundle '%s': %s", m->boot_bundle, gerr->message);
+    if (!fourscore_bundle_load(m->boot_bundle, S5L8930_DRAM_BASE, N90_DRAM_SIZE,
+                               N90_PANEL_WIDTH, N90_PANEL_HEIGHT, &bundle, errp)) {
         return false;
     }
-    if (len < BUNDLE_HEADER_BYTES || memcmp(data, BUNDLE_MAGIC, 4) ||
-        ldl_le_p(data + 4) != BUNDLE_VERSION) {
-        error_setg(errp, "'%s' is not a fourscore boot bundle (run fourscore-tools kernel-prep)",
-                   m->boot_bundle);
-        return false;
+    if (bundle.fb_width) {
+        s5l8930_displaypipe_set_boot_fb(&m->soc->displaypipe, bundle.fb_base, bundle.fb_width,
+                                        bundle.fb_height, bundle.fb_stride);
     }
-    entry = ldl_le_p(data + 8);
-    r0 = ldl_le_p(data + 12);
-    count = ldl_le_p(data + 16);
-    if (count == 0 || count > BUNDLE_MAX_SEGMENTS ||
-        BUNDLE_HEADER_BYTES + (uint64_t)count * BUNDLE_SEGMENT_BYTES > len) {
-        error_setg(errp, "boot bundle has a bad segment table");
-        return false;
-    }
-    if (!n90_in_dram(entry, 4) || !n90_in_dram(r0, 4)) {
-        error_setg(errp, "boot bundle entry 0x%08x or argument 0x%08x lies outside dram", entry, r0);
-        return false;
-    }
-    data_off = BUNDLE_HEADER_BYTES + (uint64_t)count * BUNDLE_SEGMENT_BYTES;
-    for (uint32_t i = 0; i < count; i++) {
-        const uint8_t *rec = data + BUNDLE_HEADER_BYTES + i * BUNDLE_SEGMENT_BYTES;
-        uint32_t phys = ldl_le_p(rec);
-        uint32_t seg_len = ldl_le_p(rec + 4);
-        g_autofree char *name = NULL;
-
-        if (!n90_in_dram(phys, seg_len) || seg_len > len - data_off) {
-            error_setg(errp, "boot bundle segment %u (0x%08x, %u bytes) is out of range",
-                       i, phys, seg_len);
-            return false;
-        }
-        if (seg_len) {
-            name = g_strdup_printf("bundle%u", i);
-            rom_add_blob_fixed(name, data + data_off, seg_len, phys);
-        }
-        if (phys == r0 && seg_len >= BOOT_ARGS_BYTES) {
-            n90_parse_boot_fb(m, data + data_off);
-        }
-        data_off += seg_len;
-    }
-    m->entry = entry;
-    m->entry_r0 = r0;
+    m->entry = bundle.entry;
+    m->entry_r0 = bundle.r0;
     qemu_register_reset(n90_cpu_reset, m);
     return true;
 }

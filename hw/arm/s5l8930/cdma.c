@@ -344,7 +344,7 @@ static void cdma_run_channel(S5L8930CDMAState *s, int n)
 
 void s5l8930_cdma_kick(S5L8930CDMAState *s)
 {
-    for (int n = 1; n < S5L8930_CDMA_CHANNELS; n++) {
+    for (int n = 1; n < s->num_channels; n++) {
         if (s->chan[n].running) {
             cdma_run_channel(s, n);
         }
@@ -481,7 +481,7 @@ static void cdma_m2m_go(S5L8930CDMAState *s, int n)
     c->done_pending = false;
     c->start_cmd = c->m2m_cfg | CTRL_DONE_ACK;
     cdma_update_irq(s, n);
-    for (int q = 1; q < S5L8930_CDMA_CHANNELS; q++) {
+    for (int q = 1; q < s->num_channels; q++) {
         if (q != n && s->chan[q].m2m_armed) {
             int tx = n, rx = q;
 
@@ -716,7 +716,7 @@ static void cdma_reset_exit(Object *obj, ResetType type)
 {
     S5L8930CDMAState *s = S5L8930_CDMA(obj);
 
-    for (int n = 0; n < S5L8930_CDMA_CHANNELS; n++) {
+    for (int n = 0; n < s->num_channels; n++) {
         cdma_update_irq(s, n);
     }
 }
@@ -726,13 +726,14 @@ static void cdma_init(Object *obj)
     S5L8930CDMAState *s = S5L8930_CDMA(obj);
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
 
+    /* cut to the chip's own window at realize, which knows the channel count */
     memory_region_init_io(&s->chan_iomem, obj, &cdma_chan_ops, s, "s5l8930-cdma",
-                          S5L8930_CDMA_CHAN_SIZE);
+                          (uint64_t)S5L8930_CDMA_MAX_CHANNELS << 12);
     memory_region_init_io(&s->aes_iomem, obj, &cdma_aes_ops, s, "s5l8930-cdma-aes",
                           S5L8930_CDMA_AES_SIZE);
     sysbus_init_mmio(sbd, &s->chan_iomem);
     sysbus_init_mmio(sbd, &s->aes_iomem);
-    for (int n = 0; n < S5L8930_CDMA_CHANNELS; n++) {
+    for (int n = 0; n < S5L8930_CDMA_MAX_CHANNELS; n++) {
         sysbus_init_irq(sbd, &s->irq[n]);
     }
 }
@@ -773,21 +774,55 @@ static const VMStateDescription cdma_aes_vmstate = {
     },
 };
 
+static bool cdma_more_channels_needed(void *opaque)
+{
+    return S5L8930_CDMA(opaque)->num_channels > S5L8930_CDMA_CHANNELS;
+}
+
+static const VMStateDescription cdma_more_channels_vmstate = {
+    .name = TYPE_S5L8930_CDMA "/more-channels",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cdma_more_channels_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_SUB_ARRAY(chan, S5L8930CDMAState, S5L8930_CDMA_CHANNELS,
+                                 S5L8930_CDMA_MAX_CHANNELS - S5L8930_CDMA_CHANNELS, 1,
+                                 cdma_chan_vmstate, S5L8930CDMAChannel),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription cdma_vmstate = {
     .name = TYPE_S5L8930_CDMA,
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(active_mask, S5L8930CDMAState, 2),
-        VMSTATE_STRUCT_ARRAY(chan, S5L8930CDMAState, S5L8930_CDMA_CHANNELS, 1,
-                             cdma_chan_vmstate, S5L8930CDMAChannel),
+        VMSTATE_STRUCT_SUB_ARRAY(chan, S5L8930CDMAState, 0, S5L8930_CDMA_CHANNELS, 1,
+                                 cdma_chan_vmstate, S5L8930CDMAChannel),
         VMSTATE_STRUCT_ARRAY(aes, S5L8930CDMAState, S5L8930_CDMA_AES_CTXS, 1,
                              cdma_aes_vmstate, S5L8930CDMAAesCtx),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &cdma_more_channels_vmstate,
+        NULL
+    },
 };
 
+static void cdma_realize(DeviceState *dev, Error **errp)
+{
+    S5L8930CDMAState *s = S5L8930_CDMA(dev);
+
+    if (s->num_channels < 2 || s->num_channels > S5L8930_CDMA_MAX_CHANNELS) {
+        error_setg(errp, "channels must be 2 to %d", S5L8930_CDMA_MAX_CHANNELS);
+        return;
+    }
+    memory_region_set_size(&s->chan_iomem, (uint64_t)s->num_channels << 12);
+}
+
 static const Property cdma_properties[] = {
+    DEFINE_PROP_UINT32("channels", S5L8930CDMAState, num_channels, S5L8930_CDMA_CHANNELS),
     DEFINE_PROP_BOOL("debug", S5L8930CDMAState, debug, false),
 };
 
@@ -798,6 +833,7 @@ static void cdma_class_init(ObjectClass *klass, const void *data)
 
     rc->phases.hold = cdma_reset_hold;
     rc->phases.exit = cdma_reset_exit;
+    dc->realize = cdma_realize;
     dc->vmsd = &cdma_vmstate;
     device_class_set_props(dc, cdma_properties);
     dc->user_creatable = false;

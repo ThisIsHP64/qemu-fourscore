@@ -112,6 +112,8 @@ arm_common_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('vexpress.c'))
 
 arm_common_ss.add(files('boot.c'))
 
+arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: files('fourscore-bundle.c'))
 subdir('s5l8930')
+subdir('s5l8950')
 
 hw_common_arch += {'arm': arm_common_ss}

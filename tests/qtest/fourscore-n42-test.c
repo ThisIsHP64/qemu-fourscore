@@ -1,0 +1,663 @@
+/*
+ * QTest testcase for the Fourscore n42 board (iPhone 5, Apple A6 / S5L8950X)
+ *
+ * The register sequences are the ones the iOS 7.0.6 drivers use. The board skips the boot bundle under
+ * qtest, so the machine starts without one.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "libqtest.h"
+#include "qobject/qdict.h"
+
+#define N42_ARGS            "-M fourscore-n42"
+#define DRAM_BASE           0x80000000ULL
+#define DRAM_SIZE           0x40000000ULL
+
+#define AIC_BASE            0x3f200000ULL
+#define AIC_INFO            0x0004
+#define AIC_WHOAMI          0x2000
+#define AIC_EVENT           0x2004
+#define AIC_IPI_SET         0x2008
+#define AIC_IPI_CLR         0x200c
+#define AIC_LOCAL_STATUS    0x2018
+#define AIC_IPI_MASK_CLR    0x2028
+#define AIC_TARGET(n)       (0x3000 + 4 * (n))
+#define AIC_SW_SET          0x4000
+#define AIC_SW_CLR          0x4080
+#define AIC_MASK_SET        0x4100
+#define AIC_MASK_CLR        0x4180
+#define AIC_LINES           0x4200
+#define AIC_CPU(n)          (0x5000 + 0x80 * (n))
+#define AIC_IRQS            192
+#define EVENT_IRQ(n)        (0x10000 | (n))
+#define EVENT_IPI_OTHER     0x40001
+#define EVENT_IPI_SELF      0x40002
+#define IPI_SELF            0x80000000u
+
+#define PMGR_BASE           0x3f100000ULL
+#define PMGR_WDT            0x3020
+#define WDT_RESET_ENABLE    0x4
+
+#define I2C_BASE(n)         (0x33200000ULL + (n) * 0x100000)
+#define I2C_IRQ(n)          (18 + (n))
+#define I2C_TXFIFO          0x00
+#define I2C_RXFIFO          0x04
+#define I2C_LEVELS          0x08
+#define I2C_RESET           0x10
+#define I2C_STATUS          0x14
+#define I2C_IRQ_MASK        0x18
+#define I2C_CONTROL         0x1c
+#define I2C_READ_COUNT      0x2c
+#define TX_START            0x100
+#define TX_STOP             0x200
+#define TX_READ             0x400
+#define RX_EMPTY            0x100
+#define STATUS_ENDED        0x08000000u
+#define STATUS_NAK          0x00200000u
+#define STATUS_RECEIVED     0x00100000u
+/* what the driver enables for a write and for a read */
+#define WRITE_IRQS          0x08800040u
+#define READ_IRQS           0x00b00040u
+
+#define PMU_ADDR            0x74
+#define PMU_EVENTS          0x01
+#define PMU_STATUS          0x0a
+#define PMU_MASKS           0x12
+#define PMU_STANDBY         0x1b
+#define PMU_PAGE            0x1e
+#define PMU_ADC             0x48
+#define PMU_RTC             0x64
+#define PMU_WATCHDOG        0x99
+#define ADC_DONE            0x20
+
+#define GPIO_BASE           0x3fa00000ULL
+#define GPIO_IRQ            119
+#define GPIO_PIN(n)         (GPIO_BASE + 4 * (n))
+#define GPIO_MASK(g)        (GPIO_BASE + 0x800 + 4 * (g))
+#define GPIO_UNMASK(g)      (GPIO_BASE + 0x840 + 4 * (g))
+#define GPIO_STATUS(g)      (GPIO_BASE + 0x880 + 4 * (g))
+#define GPIO_SUMMARY        (GPIO_BASE + 0xc00)
+#define PIN_OUTPUT_HIGH     0x3
+#define PIN_OUTPUT_LOW      0x2
+#define PIN_LEVEL_IRQ       0x4
+#define PIN_KEEPACT         19
+#define PIN_PMU             6
+
+#define SPI_BASE(n)         (0x32000000ULL + (n) * 0x100000)
+#define SPI_IRQ(n)          (28 + (n))
+#define SPI_CTRL            0x00
+#define SPI_SETUP           0x04
+#define SPI_STATUS          0x08
+#define SPI_TXDATA          0x10
+#define SPI_TXLENGTH        0x4c
+#define SPI_SETUP_DMA_TX    (1u << 6)
+#define SPI_SETUP_TX_IRQ    (1u << 21)
+#define SPI_DRAINED         (1u << 1)
+
+#define UART_BASE(n)        (0x32500000ULL + (n) * 0x100000)
+#define UART_IRQ(n)         (21 + (n))
+#define UART_UCON           0x04
+#define UART_UTRSTAT        0x10
+#define UART_UTXH           0x20
+#define UCON_TXTHRESH_ENA   (1u << 13)
+#define UTRSTAT_EMPTY       0x6
+
+#define CDMA_CH(n)          (0x37000000ULL + ((uint64_t)(n) << 12))
+#define CDMA_IRQ(n)         (50 + (n))
+#define CDMA_CHANNELS       45
+#define CDMA_FLUSH          0x4u
+#define CDMA_FLUSHED        (1u << 21)
+/* go, with an interrupt at the end of the command */
+#define CDMA_START          0x180019u
+#define CDMA_RUNNING        (1u << 16)
+#define CDMA_TO_PERIPH      0x2
+
+#define MS_TO_NS(ms)        ((ms) * 1000000LL)
+
+static uint32_t aic_read(QTestState *qts, uint32_t reg)
+{
+    return qtest_readl(qts, AIC_BASE + reg);
+}
+
+static void aic_write(QTestState *qts, uint32_t reg, uint32_t v)
+{
+    qtest_writel(qts, AIC_BASE + reg, v);
+}
+
+/* input line n of the interrupt controller, which is how device interrupts are seen */
+static bool aic_line(QTestState *qts, unsigned n)
+{
+    return (aic_read(qts, AIC_LINES + 4 * (n / 32)) >> (n % 32)) & 1;
+}
+
+static uint32_t pmgr_read(QTestState *qts, uint32_t reg)
+{
+    return qtest_readl(qts, PMGR_BASE + reg);
+}
+
+static void pmgr_write(QTestState *qts, uint32_t reg, uint32_t v)
+{
+    qtest_writel(qts, PMGR_BASE + reg, v);
+}
+
+static void test_memory_map(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    /* a core that leaves reset at address 0 sees the first page of dram */
+    qtest_writel(qts, DRAM_BASE + 0xffc, 0x12345678);
+    g_assert_cmphex(qtest_readl(qts, 0xffc), ==, 0x12345678);
+    qtest_writel(qts, DRAM_BASE + DRAM_SIZE - 4, 0xcafef00d);
+    g_assert_cmphex(qtest_readl(qts, DRAM_BASE + DRAM_SIZE - 4), ==, 0xcafef00d);
+    qtest_quit(qts);
+}
+
+static void test_aic_info(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    uint32_t info = aic_read(qts, AIC_INFO);
+
+    g_assert_cmpuint(info & 0x3ff, ==, AIC_IRQS);
+    g_assert_cmpuint((info >> 16) & 0x1f, ==, 1);
+    g_assert_cmpuint(aic_read(qts, AIC_WHOAMI), ==, 0);
+    /* everything starts masked */
+    for (unsigned w = 0; w < AIC_IRQS / 32; w++) {
+        g_assert_cmphex(aic_read(qts, AIC_MASK_SET + 4 * w), ==, 0xffffffff);
+    }
+    qtest_quit(qts);
+}
+
+/* the driver takes an event, handles it, and unmasks the interrupt again */
+static void test_aic_event_masks(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const unsigned n = 133;
+
+    qtest_irq_intercept_out_named(qts, "/machine/soc/aic", "sysbus-irq");
+    aic_write(qts, AIC_TARGET(n), 1);
+    aic_write(qts, AIC_SW_SET + 4 * (n / 32), 1u << (n % 32));
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, 0);
+    g_assert_false(qtest_get_irq(qts, 0));
+
+    aic_write(qts, AIC_MASK_CLR + 4 * (n / 32), 1u << (n % 32));
+    /* output 0 is the interrupt line of core 0 and output 1 that of core 1 */
+    g_assert_true(qtest_get_irq(qts, 0));
+    g_assert_false(qtest_get_irq(qts, 1));
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, EVENT_IRQ(n));
+    g_assert_false(qtest_get_irq(qts, 0));
+    g_assert_cmphex(aic_read(qts, AIC_MASK_SET + 4 * (n / 32)), ==, 0xffffffff);
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, 0);
+
+    /* still asserted, so unmasking reports it again */
+    aic_write(qts, AIC_MASK_CLR + 4 * (n / 32), 1u << (n % 32));
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, EVENT_IRQ(n));
+
+    aic_write(qts, AIC_SW_CLR + 4 * (n / 32), 1u << (n % 32));
+    aic_write(qts, AIC_MASK_CLR + 4 * (n / 32), 1u << (n % 32));
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_aic_target_selects_core(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const unsigned n = 40;
+
+    aic_write(qts, AIC_TARGET(n), 2);
+    aic_write(qts, AIC_SW_SET + 4, 1u << (n % 32));
+    aic_write(qts, AIC_MASK_CLR + 4, 1u << (n % 32));
+    /* qtest reads as core 0; the other core's window shows that the event went there */
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, 0);
+    g_assert_cmphex(aic_read(qts, AIC_CPU(1) + 4), ==, EVENT_IRQ(n));
+    qtest_quit(qts);
+}
+
+static void test_aic_ipi(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    aic_write(qts, AIC_IPI_MASK_CLR, IPI_SELF | 1);
+    aic_write(qts, AIC_CPU(1) + 0x28, IPI_SELF | 1);
+
+    aic_write(qts, AIC_IPI_SET, 1u << 1);
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, 0);
+    g_assert_cmphex(aic_read(qts, AIC_CPU(1) + 4), ==, EVENT_IPI_OTHER);
+    aic_write(qts, AIC_CPU(1) + 0xc, 1);
+    aic_write(qts, AIC_CPU(1) + 0x28, 1);
+    g_assert_cmphex(aic_read(qts, AIC_CPU(1) + 4), ==, 0);
+
+    aic_write(qts, AIC_IPI_SET, IPI_SELF);
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, EVENT_IPI_SELF);
+    aic_write(qts, AIC_IPI_CLR, IPI_SELF);
+    aic_write(qts, AIC_IPI_MASK_CLR, IPI_SELF);
+    g_assert_cmphex(aic_read(qts, AIC_EVENT), ==, 0);
+
+    /* the kernel clears the local timer status, which never has anything in it */
+    aic_write(qts, AIC_LOCAL_STATUS, 1);
+    g_assert_cmphex(aic_read(qts, AIC_LOCAL_STATUS), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_pmgr_changes_complete(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    /* power gate: the state reached follows the state asked for */
+    pmgr_write(qts, 0x1040, 0x0);
+    g_assert_cmphex(pmgr_read(qts, 0x1040) & 0xff, ==, 0x00);
+    pmgr_write(qts, 0x1040, 0xf);
+    g_assert_cmphex(pmgr_read(qts, 0x1040) & 0xff, ==, 0xff);
+    /* clock: the driver polls bit 30 until the change is over */
+    pmgr_write(qts, 0x150, 0xc0000002);
+    g_assert_cmphex(pmgr_read(qts, 0x150), ==, 0x80000002);
+    /* pll: enabling locks it */
+    pmgr_write(qts, 0x0, 0x80000000);
+    g_assert_cmphex(pmgr_read(qts, 0x0) & (1u << 29), !=, 0);
+    /* performance state: the request bits read back clear once it has changed */
+    pmgr_write(qts, 0x1700, 0x81300300);
+    g_assert_cmphex(pmgr_read(qts, 0x1700), ==, 0x00300300);
+    qtest_quit(qts);
+}
+
+static void expect_event(QTestState *qts, const char *event, const char *reason)
+{
+    QDict *resp = qtest_qmp_eventwait_ref(qts, event);
+
+    g_assert_cmpstr(qdict_get_str(qdict_get_qdict(resp, "data"), "reason"), ==, reason);
+    qobject_unref(resp);
+}
+
+static void test_watchdog(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS " -action reboot=shutdown");
+
+    pmgr_write(qts, PMGR_WDT, 0);
+    qtest_clock_step(qts, MS_TO_NS(1));
+    g_assert_cmpuint(pmgr_read(qts, PMGR_WDT), ==, 24000);
+
+    /* the kernel moves the compare ahead before the count gets there */
+    pmgr_write(qts, PMGR_WDT + 4, 240000);
+    pmgr_write(qts, PMGR_WDT + 0xc, WDT_RESET_ENABLE);
+    qtest_clock_step(qts, MS_TO_NS(8));
+    pmgr_write(qts, PMGR_WDT, 0);
+    qtest_clock_step(qts, MS_TO_NS(9));
+    g_assert_cmpuint(pmgr_read(qts, PMGR_WDT), ==, 216000);
+    qtest_clock_step(qts, MS_TO_NS(2));
+    expect_event(qts, "SHUTDOWN", "guest-reset");
+    qtest_quit(qts);
+}
+
+static uint32_t i2c_reg(QTestState *qts, unsigned n, uint32_t reg)
+{
+    return qtest_readl(qts, I2C_BASE(n) + reg);
+}
+
+static void i2c_set(QTestState *qts, unsigned n, uint32_t reg, uint32_t v)
+{
+    qtest_writel(qts, I2C_BASE(n) + reg, v);
+}
+
+/* the driver's transfers, register number first; both end with a check of the status it waits for */
+static void pmu_write_many(QTestState *qts, uint8_t reg, const uint8_t *data, unsigned len)
+{
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | PMU_ADDR << 1);
+    i2c_set(qts, 0, I2C_TXFIFO, reg);
+    for (unsigned i = 0; i < len; i++) {
+        i2c_set(qts, 0, I2C_TXFIFO, data[i] | (i == len - 1 ? TX_STOP : 0));
+    }
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_STATUS), ==, STATUS_ENDED);
+    i2c_set(qts, 0, I2C_STATUS, STATUS_ENDED);
+}
+
+static void pmu_read_many(QTestState *qts, uint8_t reg, uint8_t *data, unsigned len)
+{
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | PMU_ADDR << 1);
+    i2c_set(qts, 0, I2C_TXFIFO, reg);
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | PMU_ADDR << 1 | 1);
+    i2c_set(qts, 0, I2C_READ_COUNT, len << 8);
+    i2c_set(qts, 0, I2C_TXFIFO, len | TX_READ | TX_STOP);
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_STATUS), ==, STATUS_ENDED | STATUS_RECEIVED);
+    i2c_set(qts, 0, I2C_STATUS, STATUS_ENDED | STATUS_RECEIVED);
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_LEVELS), ==, len << 8);
+    for (unsigned i = 0; i < len; i++) {
+        uint32_t v = i2c_reg(qts, 0, I2C_RXFIFO);
+
+        g_assert_cmphex(v & RX_EMPTY, ==, 0);
+        data[i] = v;
+    }
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_RXFIFO), ==, RX_EMPTY);
+}
+
+static void pmu_write(QTestState *qts, uint8_t reg, uint8_t v)
+{
+    pmu_write_many(qts, reg, &v, 1);
+}
+
+static uint8_t pmu_read(QTestState *qts, uint8_t reg)
+{
+    uint8_t v;
+
+    pmu_read_many(qts, reg, &v, 1);
+    return v;
+}
+
+static void test_i2c_transfer(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const uint8_t out[9] = { 0xff, 0x5f, 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0xf9 };
+    uint8_t in[9];
+
+    pmu_write_many(qts, PMU_MASKS, out, sizeof(out));
+    pmu_read_many(qts, PMU_MASKS, in, sizeof(in));
+    g_assert_cmpmem(in, sizeof(in), out, sizeof(out));
+    qtest_quit(qts);
+}
+
+static void test_i2c_irq(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    for (unsigned n = 0; n < 3; n++) {
+        i2c_set(qts, n, I2C_TXFIFO, TX_START | 0x7e << 1);
+        i2c_set(qts, n, I2C_TXFIFO, 0 | TX_STOP);
+        g_assert_false(aic_line(qts, I2C_IRQ(n)));
+        i2c_set(qts, n, I2C_IRQ_MASK, WRITE_IRQS);
+        g_assert_true(aic_line(qts, I2C_IRQ(n)));
+        i2c_set(qts, n, I2C_STATUS, i2c_reg(qts, n, I2C_STATUS));
+        g_assert_false(aic_line(qts, I2C_IRQ(n)));
+    }
+    qtest_quit(qts);
+}
+
+/* a part that is not there: the driver sees the missing acknowledge, and the next transfer works */
+static void test_i2c_nak(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const unsigned missing = 0x1a;
+
+    i2c_set(qts, 0, I2C_IRQ_MASK, READ_IRQS);
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | missing << 1);
+    i2c_set(qts, 0, I2C_TXFIFO, 0x0f);
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | missing << 1 | 1);
+    i2c_set(qts, 0, I2C_READ_COUNT, 1 << 8);
+    i2c_set(qts, 0, I2C_TXFIFO, 1 | TX_READ | TX_STOP);
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_STATUS), ==, STATUS_ENDED | STATUS_NAK);
+    g_assert_true(aic_line(qts, I2C_IRQ(0)));
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_RXFIFO), ==, RX_EMPTY);
+
+    i2c_set(qts, 0, I2C_CONTROL, 0x200 | 0x04);
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_CONTROL), ==, 0x04);
+    i2c_set(qts, 0, I2C_RESET, 0x80000000);
+    i2c_set(qts, 0, I2C_STATUS, 0x0aa00040);
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_STATUS), ==, 0);
+    pmu_write(qts, 0x1c, 0x5a);
+    g_assert_cmphex(pmu_read(qts, 0x1c), ==, 0x5a);
+    qtest_quit(qts);
+}
+
+static void test_pmu_defaults(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    g_assert_cmphex(pmu_read(qts, PMU_STATUS), ==, 0x08);
+    pmu_write(qts, PMU_STATUS, 0xff);
+    g_assert_cmphex(pmu_read(qts, PMU_STATUS), ==, 0x08);
+    g_assert_cmphex(pmu_read(qts, PMU_MASKS), ==, 0xff);
+    qtest_quit(qts);
+
+    qts = qtest_init(N42_ARGS " -global d1972-pmu.vbus=off");
+    g_assert_cmphex(pmu_read(qts, PMU_STATUS), ==, 0x00);
+    qtest_quit(qts);
+}
+
+/* registers from 0x5e up exist twice, and those below only once */
+static void test_pmu_pages(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    pmu_write(qts, 0x1c, 0x11);
+    pmu_write(qts, 0x5f, 0x22);
+    pmu_write(qts, PMU_PAGE, 1);
+    g_assert_cmphex(pmu_read(qts, 0x1c), ==, 0x11);
+    g_assert_cmphex(pmu_read(qts, 0x5f), ==, 0x00);
+    pmu_write(qts, 0x5f, 0x33);
+    pmu_write(qts, PMU_PAGE, 0);
+    g_assert_cmphex(pmu_read(qts, 0x5f), ==, 0x22);
+    qtest_quit(qts);
+}
+
+/* the end of a conversion travels from the pmu through its gpio pin to the interrupt controller */
+static void test_pmu_adc_interrupt(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    uint8_t result[2], events[9];
+
+    pmu_write(qts, PMU_MASKS + 1, 0x5f);
+    qtest_writel(qts, GPIO_PIN(PIN_PMU), PIN_LEVEL_IRQ);
+    qtest_writel(qts, GPIO_UNMASK(0), 1u << PIN_PMU);
+    g_assert_false(aic_line(qts, GPIO_IRQ));
+
+    pmu_write(qts, PMU_ADC, 0x20 | 0x02);
+    g_assert_true(aic_line(qts, GPIO_IRQ));
+    g_assert_cmphex(qtest_readl(qts, GPIO_STATUS(0)), ==, 1u << PIN_PMU);
+    pmu_read_many(qts, PMU_EVENTS, events, sizeof(events));
+    g_assert_cmphex(events[1], ==, ADC_DONE);
+    /* reading the events clears them, and with them the level the pin interrupts on */
+    qtest_writel(qts, GPIO_STATUS(0), 1u << PIN_PMU);
+    g_assert_false(aic_line(qts, GPIO_IRQ));
+
+    /* the battery thermistor reads 25 degrees: 10000 ohms in the driver's scale of raw * 800000 / 65536 */
+    pmu_read_many(qts, PMU_ADC + 1, result, sizeof(result));
+    g_assert_cmpuint(((result[1] << 4 | (result[0] & 0xf)) * 800000ull) >> 16, ==, 9997);
+    qtest_quit(qts);
+}
+
+static void test_pmu_clock(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS " -rtc base=2014-02-21T00:00:00,clock=vm");
+    uint8_t c[4];
+
+    pmu_read_many(qts, PMU_RTC, c, sizeof(c));
+    g_assert_cmpuint(c[0] | c[1] << 8 | c[2] << 16 | (uint32_t)c[3] << 24, ==, 1392940800);
+    qtest_clock_step(qts, MS_TO_NS(5000));
+    pmu_read_many(qts, PMU_RTC, c, sizeof(c));
+    g_assert_cmpuint(c[0] | c[1] << 8 | c[2] << 16 | (uint32_t)c[3] << 24, ==, 1392940805);
+    qtest_quit(qts);
+}
+
+/* the kernel arms the watchdog and toggles the keepact line every 500 ms */
+static void test_pmu_watchdog_is_fed(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS " -action reboot=shutdown");
+
+    pmu_write(qts, PMU_WATCHDOG, 0x2f);
+    for (unsigned i = 0; i < 40; i++) {
+        qtest_clock_step(qts, MS_TO_NS(500));
+        qtest_writel(qts, GPIO_PIN(PIN_KEEPACT), i & 1 ? PIN_OUTPUT_LOW : PIN_OUTPUT_HIGH);
+    }
+    /* still running after 20 s; a machine that had stopped would not take the write */
+    pmu_write(qts, 0x1c, 0x77);
+    g_assert_cmphex(pmu_read(qts, 0x1c), ==, 0x77);
+    qtest_clock_step(qts, MS_TO_NS(9000));
+    expect_event(qts, "SHUTDOWN", "guest-reset");
+    qtest_quit(qts);
+}
+
+static void test_pmu_restart(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS " -action reboot=shutdown");
+
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | PMU_ADDR << 1);
+    i2c_set(qts, 0, I2C_TXFIFO, PMU_WATCHDOG);
+    i2c_set(qts, 0, I2C_TXFIFO, 0x2b | TX_STOP);
+    expect_event(qts, "SHUTDOWN", "guest-reset");
+    qtest_quit(qts);
+}
+
+static void test_pmu_power_off(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | PMU_ADDR << 1);
+    i2c_set(qts, 0, I2C_TXFIFO, PMU_STANDBY);
+    i2c_set(qts, 0, I2C_TXFIFO, 0x01 | TX_STOP);
+    expect_event(qts, "SHUTDOWN", "guest-shutdown");
+    qtest_quit(qts);
+}
+
+static void test_gpio_pull_ups(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    static const unsigned bus_pins[] = { 58, 59, 60, 61, 88, 89 };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(bus_pins); i++) {
+        g_assert_cmphex(qtest_readl(qts, GPIO_PIN(bus_pins[i])) & 1, ==, 1);
+    }
+    g_assert_cmphex(qtest_readl(qts, GPIO_PIN(57)) & 1, ==, 0);
+    /* a restart keeps them */
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, GPIO_PIN(58)) & 1, ==, 1);
+    qtest_quit(qts);
+}
+
+/* the a6 has two more groups of interrupt pins than the a4 */
+static void test_gpio_last_group(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const unsigned pin = 0xe6;
+
+    qtest_writel(qts, GPIO_PIN(pin), PIN_LEVEL_IRQ);
+    qtest_set_irq_in(qts, "/machine/soc/gpio", "pin", pin, 1);
+    g_assert_false(aic_line(qts, GPIO_IRQ));
+    qtest_writel(qts, GPIO_UNMASK(7), 1u << (pin % 32));
+    g_assert_true(aic_line(qts, GPIO_IRQ));
+    g_assert_cmphex(qtest_readl(qts, GPIO_SUMMARY), ==, 1u << 7);
+    g_assert_cmphex(qtest_readl(qts, GPIO_STATUS(7)), ==, 1u << (pin % 32));
+    qtest_writel(qts, GPIO_MASK(7), 1u << (pin % 32));
+    g_assert_false(aic_line(qts, GPIO_IRQ));
+    qtest_quit(qts);
+}
+
+static void test_spi_interrupts(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    for (unsigned n = 0; n < 4; n++) {
+        qtest_writel(qts, SPI_BASE(n) + SPI_SETUP, SPI_SETUP_TX_IRQ);
+        qtest_writel(qts, SPI_BASE(n) + SPI_TXDATA, 0xa5);
+        g_assert_false(aic_line(qts, SPI_IRQ(n)));
+        qtest_writel(qts, SPI_BASE(n) + SPI_CTRL, 1);
+        g_assert_true(aic_line(qts, SPI_IRQ(n)));
+        qtest_writel(qts, SPI_BASE(n) + SPI_STATUS, SPI_DRAINED);
+        g_assert_false(aic_line(qts, SPI_IRQ(n)));
+    }
+    qtest_quit(qts);
+}
+
+static void test_uart_ports(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    for (unsigned n = 0; n < 7; n++) {
+        g_assert_cmphex(qtest_readl(qts, UART_BASE(n) + UART_UTRSTAT) & UTRSTAT_EMPTY, ==, UTRSTAT_EMPTY);
+        qtest_writel(qts, UART_BASE(n) + UART_UCON, UCON_TXTHRESH_ENA);
+        qtest_writel(qts, UART_BASE(n) + UART_UTXH, 'a');
+        g_assert_true(aic_line(qts, UART_IRQ(n)));
+    }
+    qtest_quit(qts);
+}
+
+/* the console is the last port, which the device tree marks boot-console */
+static void test_uart_console(void)
+{
+    g_autofree char *dir = g_dir_make_tmp("n42-uart-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "log", NULL);
+    g_autofree char *log = NULL;
+    QTestState *qts = qtest_initf(N42_ARGS " -serial file:%s", path);
+
+    qtest_writel(qts, UART_BASE(0) + UART_UTXH, 'x');
+    qtest_writel(qts, UART_BASE(6) + UART_UTXH, 'o');
+    qtest_writel(qts, UART_BASE(6) + UART_UTXH, 'k');
+    qtest_quit(qts);
+    g_assert_true(g_file_get_contents(path, &log, NULL, NULL));
+    g_assert_cmpstr(log, ==, "ok");
+    unlink(path);
+    rmdir(dir);
+}
+
+static void test_cdma_channels(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    /* channels 38 to 44 are the ones the a4 does not have */
+    for (unsigned n = 1; n < CDMA_CHANNELS; n++) {
+        g_assert_cmphex(qtest_readl(qts, CDMA_CH(n)), ==, 0);
+        qtest_writel(qts, CDMA_CH(n), CDMA_FLUSH);
+        g_assert_cmphex(qtest_readl(qts, CDMA_CH(n)) & CDMA_FLUSHED, ==, CDMA_FLUSHED);
+    }
+    qtest_quit(qts);
+}
+
+/* a transfer from memory to the transmit fifo of spi port 1 on channel 17, as the touch driver sets it up */
+static void test_cdma_feeds_spi(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const uint32_t entry = DRAM_BASE + 0x1000, buffer = DRAM_BASE + 0x2000;
+    const unsigned ch = 0x11;
+
+    /* one descriptor with data that ends the command, then a terminator */
+    qtest_writel(qts, entry, entry + 32);
+    qtest_writel(qts, entry + 4, 0x103);
+    qtest_writel(qts, entry + 8, buffer);
+    qtest_writel(qts, entry + 12, 8);
+    qtest_writel(qts, entry + 36, 0);
+    qtest_writel(qts, CDMA_CH(ch) + 0x04, CDMA_TO_PERIPH);
+    qtest_writel(qts, CDMA_CH(ch) + 0x08, SPI_BASE(1) + SPI_TXDATA);
+    qtest_writel(qts, CDMA_CH(ch) + 0x14, entry);
+
+    /* the channel waits until the port asks for data */
+    qtest_writel(qts, SPI_BASE(1) + SPI_TXLENGTH, 8);
+    qtest_writel(qts, CDMA_CH(ch), CDMA_START);
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(ch)) & CDMA_RUNNING, ==, CDMA_RUNNING);
+    g_assert_false(aic_line(qts, CDMA_IRQ(ch)));
+    qtest_writel(qts, SPI_BASE(1) + SPI_SETUP, SPI_SETUP_DMA_TX | SPI_SETUP_TX_IRQ);
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(ch)) & CDMA_RUNNING, ==, 0);
+    g_assert_true(aic_line(qts, CDMA_IRQ(ch)));
+    g_assert_cmphex(qtest_readl(qts, SPI_BASE(1) + SPI_STATUS) & SPI_DRAINED, ==, SPI_DRAINED);
+    g_assert_true(aic_line(qts, SPI_IRQ(1)));
+    qtest_quit(qts);
+}
+
+int main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+
+    qtest_add_func("/fourscore-n42/memory-map", test_memory_map);
+    qtest_add_func("/fourscore-n42/aic/info", test_aic_info);
+    qtest_add_func("/fourscore-n42/aic/event-masks", test_aic_event_masks);
+    qtest_add_func("/fourscore-n42/aic/target-selects-core", test_aic_target_selects_core);
+    qtest_add_func("/fourscore-n42/aic/ipi", test_aic_ipi);
+    qtest_add_func("/fourscore-n42/pmgr/changes-complete", test_pmgr_changes_complete);
+    qtest_add_func("/fourscore-n42/pmgr/watchdog", test_watchdog);
+    qtest_add_func("/fourscore-n42/i2c/transfer", test_i2c_transfer);
+    qtest_add_func("/fourscore-n42/i2c/irq", test_i2c_irq);
+    qtest_add_func("/fourscore-n42/i2c/nak", test_i2c_nak);
+    qtest_add_func("/fourscore-n42/pmu/defaults", test_pmu_defaults);
+    qtest_add_func("/fourscore-n42/pmu/pages", test_pmu_pages);
+    qtest_add_func("/fourscore-n42/pmu/adc-interrupt", test_pmu_adc_interrupt);
+    qtest_add_func("/fourscore-n42/pmu/clock", test_pmu_clock);
+    qtest_add_func("/fourscore-n42/pmu/watchdog-is-fed", test_pmu_watchdog_is_fed);
+    qtest_add_func("/fourscore-n42/pmu/restart", test_pmu_restart);
+    qtest_add_func("/fourscore-n42/pmu/power-off", test_pmu_power_off);
+    qtest_add_func("/fourscore-n42/gpio/pull-ups", test_gpio_pull_ups);
+    qtest_add_func("/fourscore-n42/gpio/last-group", test_gpio_last_group);
+    qtest_add_func("/fourscore-n42/spi/interrupts", test_spi_interrupts);
+    qtest_add_func("/fourscore-n42/uart/ports", test_uart_ports);
+    qtest_add_func("/fourscore-n42/uart/console", test_uart_console);
+    qtest_add_func("/fourscore-n42/cdma/channels", test_cdma_channels);
+    qtest_add_func("/fourscore-n42/cdma/feeds-spi", test_cdma_feeds_spi);
+
+    return g_test_run();
+}

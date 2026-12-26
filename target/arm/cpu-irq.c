@@ -58,6 +58,9 @@ static inline bool arm_excp_unmasked(CPUState *cs, unsigned int excp_idx,
         return !allIntMask;
     case EXCP_FIQ:
         pstate_unmasked = (!(env->daif & PSTATE_F)) && (!allIntMask);
+        if (env_archcpu(env)->fiq_enters_irq_mode && (env->daif & PSTATE_I)) {
+            pstate_unmasked = false;
+        }
         break;
 
     case EXCP_IRQ:

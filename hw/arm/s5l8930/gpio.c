@@ -33,6 +33,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qapi/error.h"
 #include "migration/vmstate.h"
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
@@ -53,7 +54,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930GPIOState, S5L8930_GPIO)
 #define GPIO_IC_UNMASK   0x840
 #define GPIO_IC_STATUS   0x880
 #define GPIO_IC_SUMMARY  0xc00
-#define GPIO_IC_GROUPS   6
+/* the a4 has 6 groups and the a6 has 8 */
+#define GPIO_IC_GROUPS   8
+#define GPIO_IC_GROUPS_A4 6
 #define GPIO_IC_PINS     (GPIO_IC_GROUPS * 32)
 #define PIN_TYPE_MASK    0xc
 #define PIN_TYPE_LEVEL   0x4
@@ -86,6 +89,11 @@ struct S5L8930GPIOState {
     uint32_t ic_mask[GPIO_IC_GROUPS];
     uint32_t ic_latched[GPIO_IC_GROUPS];
     uint32_t ic_line[GPIO_IC_GROUPS];
+    /* groups this chip has; the registers of the others are plain storage */
+    uint32_t ic_groups;
+    /* input pins that rest high because the board pulls them up */
+    uint32_t num_pull_ups;
+    uint8_t *pull_ups;
     uint32_t boot_hold_ms;
     /* buttons held at power on, bit n for button n; the default is the power button */
     uint32_t boot_buttons;
@@ -126,7 +134,7 @@ static void gpio_ic_update(S5L8930GPIOState *s)
 {
     bool any = false;
 
-    for (unsigned g = 0; g < GPIO_IC_GROUPS; g++) {
+    for (unsigned g = 0; g < s->ic_groups; g++) {
         any |= gpio_ic_status(s, g) != 0;
     }
     qemu_set_irq(s->irq, any);
@@ -139,10 +147,10 @@ static uint32_t gpio_ic_read(S5L8930GPIOState *s, hwaddr offset)
 
     if (offset == GPIO_IC_SUMMARY) {
         v = 0;
-        for (unsigned i = 0; i < GPIO_IC_GROUPS; i++) {
+        for (unsigned i = 0; i < s->ic_groups; i++) {
             v |= (gpio_ic_status(s, i) != 0) << i;
         }
-    } else if (g < GPIO_IC_GROUPS) {
+    } else if (g < s->ic_groups) {
         switch (offset & ~0x3f) {
         case GPIO_IC_MASK_SET:
         case GPIO_IC_UNMASK:
@@ -167,7 +175,7 @@ static void gpio_ic_write(S5L8930GPIOState *s, hwaddr offset, uint32_t value)
     qemu_log_mask(LOG_UNIMP, "gpio: ic write 0x%03x = 0x%08x pc 0x%08x\n",
                   (unsigned)offset, value, gpio_pc());
     s->regs[offset / 4] = value;
-    if (g >= GPIO_IC_GROUPS) {
+    if (g >= s->ic_groups) {
         return;
     }
     switch (offset & ~0x3f) {
@@ -351,6 +359,9 @@ static void gpio_reset_hold(Object *obj, ResetType type)
     for (int n = 0; n < GPIO_NUM_BUTTONS; n++) {
         s->level[n] = gpio_button_level(n, false);
     }
+    for (uint32_t i = 0; i < s->num_pull_ups; i++) {
+        s->level[s->pull_ups[i]] = 1;
+    }
     gpio_ic_update(s);
     if (s->boot_hold_ms) {
         for (int n = 0; n < GPIO_NUM_BUTTONS; n++) {
@@ -381,9 +392,40 @@ static void gpio_finalize(Object *obj)
     timer_free(S5L8930_GPIO(obj)->release_timer);
 }
 
+static void gpio_realize(DeviceState *dev, Error **errp)
+{
+    S5L8930GPIOState *s = S5L8930_GPIO(dev);
+
+    if (!s->ic_groups || s->ic_groups > GPIO_IC_GROUPS) {
+        error_setg(errp, "ic-groups must be 1 to %d", GPIO_IC_GROUPS);
+    }
+}
+
 static const Property gpio_properties[] = {
+    DEFINE_PROP_UINT32("ic-groups", S5L8930GPIOState, ic_groups, GPIO_IC_GROUPS_A4),
+    DEFINE_PROP_ARRAY("pull-ups", S5L8930GPIOState, num_pull_ups, pull_ups, qdev_prop_uint8, uint8_t),
     DEFINE_PROP_UINT32("boot-hold-ms", S5L8930GPIOState, boot_hold_ms, 3000),
     DEFINE_PROP_UINT32("boot-buttons", S5L8930GPIOState, boot_buttons, 1u << GPIO_BUTTON_HOLD),
+};
+
+static bool gpio_more_groups_needed(void *opaque)
+{
+    return S5L8930_GPIO(opaque)->ic_groups > GPIO_IC_GROUPS_A4;
+}
+
+#define GPIO_IC_GROUPS_MORE (GPIO_IC_GROUPS - GPIO_IC_GROUPS_A4)
+
+static const VMStateDescription gpio_more_groups_vmstate = {
+    .name = TYPE_S5L8930_GPIO "/more-groups",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gpio_more_groups_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_SUB_ARRAY(ic_mask, S5L8930GPIOState, GPIO_IC_GROUPS_A4, GPIO_IC_GROUPS_MORE),
+        VMSTATE_UINT32_SUB_ARRAY(ic_latched, S5L8930GPIOState, GPIO_IC_GROUPS_A4, GPIO_IC_GROUPS_MORE),
+        VMSTATE_UINT32_SUB_ARRAY(ic_line, S5L8930GPIOState, GPIO_IC_GROUPS_A4, GPIO_IC_GROUPS_MORE),
+        VMSTATE_END_OF_LIST()
+    },
 };
 
 static const VMStateDescription gpio_vmstate = {
@@ -393,12 +435,16 @@ static const VMStateDescription gpio_vmstate = {
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, S5L8930GPIOState, GPIO_WORDS),
         VMSTATE_UINT8_ARRAY(level, S5L8930GPIOState, GPIO_PIN_WORDS),
-        VMSTATE_UINT32_ARRAY(ic_mask, S5L8930GPIOState, GPIO_IC_GROUPS),
-        VMSTATE_UINT32_ARRAY(ic_latched, S5L8930GPIOState, GPIO_IC_GROUPS),
-        VMSTATE_UINT32_ARRAY(ic_line, S5L8930GPIOState, GPIO_IC_GROUPS),
+        VMSTATE_UINT32_SUB_ARRAY(ic_mask, S5L8930GPIOState, 0, GPIO_IC_GROUPS_A4),
+        VMSTATE_UINT32_SUB_ARRAY(ic_latched, S5L8930GPIOState, 0, GPIO_IC_GROUPS_A4),
+        VMSTATE_UINT32_SUB_ARRAY(ic_line, S5L8930GPIOState, 0, GPIO_IC_GROUPS_A4),
         VMSTATE_UINT32_V(btn_unseen, S5L8930GPIOState, 3),
         VMSTATE_UINT32_V(btn_release_pending, S5L8930GPIOState, 3),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &gpio_more_groups_vmstate,
+        NULL
     },
 };
 
@@ -408,6 +454,7 @@ static void gpio_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     rc->phases.hold = gpio_reset_hold;
+    dc->realize = gpio_realize;
     dc->vmsd = &gpio_vmstate;
     device_class_set_props(dc, gpio_properties);
     dc->user_creatable = false;

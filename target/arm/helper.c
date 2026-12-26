@@ -9188,6 +9188,8 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
         if (env->cp15.scr_el3 & SCR_FIQ) {
             /* FIQ routed to monitor mode */
             new_mode = ARM_CPU_MODE_MON;
+        } else if (cpu->fiq_enters_irq_mode) {
+            new_mode = ARM_CPU_MODE_IRQ;
         }
         offset = 4;
         break;

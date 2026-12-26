@@ -1123,6 +1123,11 @@ struct ArchCPU {
     uint64_t reset_cbar;
     uint32_t reset_auxcr;
     bool reset_hivecs;
+    /*
+     * apple swift: the core timer comes in on the fiq input. it enters at the fiq vector, but in irq mode,
+     * and CPSR.I masks it as well as CPSR.F
+     */
+    bool fiq_enters_irq_mode;
     uint8_t reset_l0gptsz;
 
     /*

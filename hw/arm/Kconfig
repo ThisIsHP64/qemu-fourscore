@@ -739,3 +739,10 @@ config FOURSCORE_N90
     select SSI_M25P80
     select SAMSUNG_UART
     select I2C
+
+# shares the models of the a4 whose registers the a6 kept, so it needs the iphone 4 board's sources
+config FOURSCORE_N42
+    bool
+    default y
+    depends on TCG && ARM
+    select FOURSCORE_N90

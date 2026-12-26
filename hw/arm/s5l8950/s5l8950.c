@@ -1,0 +1,208 @@
+/*
+ * fourscore s5l8950x (apple a6) soc
+ *
+ * addresses and interrupt numbers are the ones in the iphone 5 device tree of ios 7.0.6. the uart, spi,
+ * gpio, and cdma blocks kept the registers they have in the a4, so those models are shared.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "exec/cpu-common.h"
+#include "hw/arm/s5l8930/uart.h"
+#include "hw/arm/s5l8950/s5l8950.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "qobject/qlist.h"
+#include "system/address-spaces.h"
+#include "system/system.h"
+
+static void s5l8950_init(Object *obj)
+{
+    S5L8950State *s = S5L8950(obj);
+
+    for (int i = 0; i < S5L8950_NUM_CPUS; i++) {
+        g_autofree char *name = g_strdup_printf("cpu%d", i);
+
+        object_initialize_child(obj, name, &s->cpu[i], ARM_CPU_TYPE_NAME("apple-swift"));
+    }
+    object_initialize_child(obj, "io", &s->iotrace, TYPE_S5L8930_IOTRACE);
+    object_initialize_child(obj, "aic", &s->aic, TYPE_S5L8950_AIC);
+    object_initialize_child(obj, "pmgr", &s->pmgr, TYPE_S5L8950_PMGR);
+    object_initialize_child(obj, "cdma", &s->cdma, TYPE_S5L8930_CDMA);
+    for (int i = 0; i < S5L8950_NUM_SPI; i++) {
+        g_autofree char *name = g_strdup_printf("spi%d", i);
+
+        object_initialize_child(obj, name, &s->spi[i], TYPE_S5L8930_SPI);
+    }
+    for (int i = 0; i < S5L8950_NUM_I2C; i++) {
+        g_autofree char *name = g_strdup_printf("i2c%d", i);
+
+        object_initialize_child(obj, name, &s->i2c[i], TYPE_S5L8950_I2C);
+    }
+}
+
+/*
+ * pins with a pull up on the board: data and clock of the three i2c buses. the i2c driver reads them before
+ * its first transfer and gives up on a bus that is held low.
+ */
+static const uint8_t s5l8950_pull_ups[] = { 58, 59, 60, 61, 88, 89 };
+
+static bool s5l8950_map(SysBusDevice *sbd, hwaddr base, Error **errp)
+{
+    if (!sysbus_realize(sbd, errp)) {
+        return false;
+    }
+    sysbus_mmio_map(sbd, 0, base);
+    return true;
+}
+
+static bool s5l8950_realize_cpus(S5L8950State *s, Error **errp)
+{
+    for (int i = 0; i < S5L8950_NUM_CPUS; i++) {
+        DeviceState *cpu = DEVICE(&s->cpu[i]);
+
+        qdev_prop_set_uint64(cpu, "cntfrq", S5L8950_TIMEBASE_HZ);
+        /* the kernel starts every core but the first through the power manager */
+        if (!object_property_set_bool(OBJECT(cpu), "start-powered-off", i != 0, errp) ||
+            !qdev_realize(cpu, NULL, errp)) {
+            return false;
+        }
+        /* the kernel runs each core on its own virtual timer, which does not pass through the aic */
+        qdev_connect_gpio_out(cpu, GTIMER_VIRT, qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
+    }
+    return true;
+}
+
+static void s5l8950_realize(DeviceState *dev, Error **errp)
+{
+    S5L8950State *s = S5L8950(dev);
+    MemoryRegion *sysmem = get_system_memory();
+    SysBusDevice *sbd;
+    QList *pull_ups;
+
+    if (!s->dram) {
+        error_setg(errp, "s5l8950: dram link not set");
+        return;
+    }
+    if (!s5l8950_realize_cpus(s, errp)) {
+        return;
+    }
+
+    memory_region_add_subregion(sysmem, S5L8950_DRAM_BASE, s->dram);
+    memory_region_init_alias(&s->reset_page, OBJECT(dev), "reset-page", s->dram, 0,
+                             S5L8950_RESET_PAGE_SIZE);
+    memory_region_add_subregion(sysmem, S5L8950_RESET_PAGE, &s->reset_page);
+
+    sbd = SYS_BUS_DEVICE(&s->iotrace);
+    qdev_prop_set_string(DEVICE(sbd), "name", "io");
+    qdev_prop_set_uint64(DEVICE(sbd), "size", S5L8950_IO_SIZE);
+    if (!sysbus_realize(sbd, errp)) {
+        return;
+    }
+    sysbus_mmio_map_overlap(sbd, 0, S5L8950_IO_BASE, S5L8950_IOTRACE_PRIORITY);
+
+    if (!s5l8950_map(SYS_BUS_DEVICE(&s->pmgr), S5L8950_PMGR_BASE, errp) ||
+        !s5l8950_map(SYS_BUS_DEVICE(&s->aic), S5L8950_AIC_BASE, errp)) {
+        return;
+    }
+    for (int i = 0; i < S5L8950_NUM_CPUS; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->aic), i,
+                           qdev_get_gpio_in(DEVICE(&s->cpu[i]), ARM_CPU_IRQ));
+    }
+
+    /* channel 0 is the engine's global page and the last channel has no interrupt line */
+    qdev_prop_set_uint32(DEVICE(&s->cdma), "channels", S5L8930_CDMA_MAX_CHANNELS);
+    if (!s5l8950_map(SYS_BUS_DEVICE(&s->cdma), S5L8950_CDMA_BASE, errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->cdma), 1, S5L8950_CDMA_AES_BASE);
+    for (int n = 1; n < S5L8930_CDMA_MAX_CHANNELS - 1; n++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->cdma), n, s5l8950_irq(s, S5L8950_CDMA_IRQ_BASE + n));
+    }
+
+    for (int i = 0; i < S5L8950_NUM_SPI; i++) {
+        if (!s5l8950_map(SYS_BUS_DEVICE(&s->spi[i]), S5L8950_SPI_BASE(i), errp)) {
+            return;
+        }
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->spi[i]), 0, s5l8950_irq(s, S5L8950_SPI_IRQ(i)));
+        s5l8930_spi_connect_cdma(&s->spi[i], &s->cdma, S5L8950_SPI_BASE(i));
+    }
+
+    for (int i = 0; i < S5L8950_NUM_I2C; i++) {
+        if (!s5l8950_map(SYS_BUS_DEVICE(&s->i2c[i]), S5L8950_I2C_BASE(i), errp)) {
+            return;
+        }
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->i2c[i]), 0, s5l8950_irq(s, S5L8950_I2C_IRQ(i)));
+    }
+
+    pull_ups = qlist_new();
+    for (int i = 0; i < ARRAY_SIZE(s5l8950_pull_ups); i++) {
+        qlist_append_int(pull_ups, s5l8950_pull_ups[i]);
+    }
+    s->gpio = qdev_new("s5l8930-gpio");
+    qdev_prop_set_array(s->gpio, "pull-ups", pull_ups);
+    object_property_add_child(OBJECT(dev), "gpio", OBJECT(s->gpio));
+    qdev_prop_set_uint32(s->gpio, "ic-groups", S5L8950_GPIO_GROUPS);
+    /* the kernel is entered directly, so nobody has to hold the power button for iboot */
+    qdev_prop_set_uint32(s->gpio, "boot-hold-ms", 0);
+    if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(s->gpio), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(s->gpio), 0, S5L8950_GPIO_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(s->gpio), 0, s5l8950_irq(s, S5L8950_GPIO_IRQ));
+
+    for (int i = 0; i < S5L8950_NUM_UART; i++) {
+        g_autofree char *name = g_strdup_printf("uart%d", i);
+        DeviceState *uart = qdev_new(TYPE_S5L8930_UART);
+
+        object_property_add_child(OBJECT(dev), name, OBJECT(uart));
+        /* the first -serial is the console, whichever port the board puts it on */
+        if (i == S5L8950_CONSOLE_UART) {
+            qdev_prop_set_chr(uart, "chardev", serial_hd(0));
+        }
+        qdev_prop_set_uint32(uart, "channel", i);
+        if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), errp)) {
+            return;
+        }
+        sysbus_mmio_map(SYS_BUS_DEVICE(uart), 0, S5L8950_UART_BASE(i));
+        sysbus_connect_irq(SYS_BUS_DEVICE(uart), 0, s5l8950_irq(s, S5L8950_UART_IRQ(i)));
+    }
+}
+
+qemu_irq s5l8950_irq(S5L8950State *s, unsigned n)
+{
+    g_assert(n < S5L8950_AIC_IRQS);
+    return qdev_get_gpio_in(DEVICE(&s->aic), n);
+}
+
+static const Property s5l8950_properties[] = {
+    DEFINE_PROP_LINK("dram", S5L8950State, dram, TYPE_MEMORY_REGION, MemoryRegion *),
+};
+
+static void s5l8950_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->realize = s5l8950_realize;
+    device_class_set_props(dc, s5l8950_properties);
+    /* the soc owns global address space mappings, so only one may exist */
+    dc->user_creatable = false;
+}
+
+static const TypeInfo s5l8950_type_info = {
+    .name = TYPE_S5L8950,
+    .parent = TYPE_DEVICE,
+    .instance_size = sizeof(S5L8950State),
+    .instance_init = s5l8950_init,
+    .class_init = s5l8950_class_init,
+};
+
+static void s5l8950_register_types(void)
+{
+    type_register_static(&s5l8950_type_info);
+}
+
+type_init(s5l8950_register_types)

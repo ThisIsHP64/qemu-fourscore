@@ -1,0 +1,147 @@
+/*
+ * fourscore n42ap board: iphone 5 (iPhone5,2)
+ *
+ * the board wires up what is outside the soc: 1g of dram, the pmu, and the boot image. the kernel starts directly
+ * from a bundle built by fourscore-tools kernel-prep --device iphone5, standing in for iboot:
+ *   -M fourscore-n42,boot-bundle=<file>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "qemu/units.h"
+#include "hw/arm/fourscore-bundle.h"
+#include "hw/arm/machines-qom.h"
+#include "hw/arm/s5l8950/pmu-d1972.h"
+#include "hw/arm/s5l8950/s5l8950.h"
+#include "hw/core/boards.h"
+#include "hw/i2c/i2c.h"
+#include "system/qtest.h"
+#include "system/reset.h"
+
+#define N42_DRAM_SIZE       (1 * GiB)
+#define N42_PANEL_WIDTH     640
+#define N42_PANEL_HEIGHT    1136
+
+#define N42_PMU_ADDR        0x74
+/* soc gpio pins, port * 8 + pin: the interrupt of the pmu, and the line that feeds its watchdog */
+#define N42_PIN_PMU_IRQ     6
+#define N42_PIN_KEEPACT     19
+
+#define TYPE_FOURSCORE_N42_MACHINE MACHINE_TYPE_NAME("fourscore-n42")
+OBJECT_DECLARE_SIMPLE_TYPE(FourscoreN42MachineState, FOURSCORE_N42_MACHINE)
+
+struct FourscoreN42MachineState {
+    MachineState parent_obj;
+
+    S5L8950State *soc;
+    char *boot_bundle;
+    FourscoreBundle bundle;
+};
+
+static void n42_cpu_reset(void *opaque)
+{
+    FourscoreN42MachineState *m = opaque;
+
+    for (int i = 0; i < S5L8950_NUM_CPUS; i++) {
+        cpu_reset(CPU(&m->soc->cpu[i]));
+    }
+    /* like iboot's handoff: svc mode, interrupts masked, mmu off, and boot_args in r0 */
+    m->soc->cpu[0].env.regs[0] = m->bundle.r0;
+    /* the kernel enables the timer before it can take the interrupt, so the deadline must not have passed */
+    m->soc->cpu[0].env.cp15.c14_timer[GTIMER_VIRT].cval = INT64_MAX;
+    cpu_set_pc(CPU(&m->soc->cpu[0]), m->bundle.entry);
+}
+
+static void n42_connect_pmu(S5L8950State *soc)
+{
+    DeviceState *pmu = DEVICE(i2c_slave_create_simple(soc->i2c[0].bus, TYPE_D1972_PMU, N42_PMU_ADDR));
+
+    qdev_connect_gpio_out_named(pmu, "irq", 0,
+                                qdev_get_gpio_in_named(soc->gpio, "pin", N42_PIN_PMU_IRQ));
+    qdev_connect_gpio_out_named(soc->gpio, "pin-out", N42_PIN_KEEPACT,
+                                qdev_get_gpio_in_named(pmu, "keepact", 0));
+}
+
+static void fourscore_n42_init(MachineState *machine)
+{
+    FourscoreN42MachineState *m = FOURSCORE_N42_MACHINE(machine);
+
+    if (machine->ram_size != N42_DRAM_SIZE) {
+        error_report("fourscore-n42: the a6 has exactly 1024 MiB of dram");
+        exit(EXIT_FAILURE);
+    }
+
+    m->soc = S5L8950(object_new(TYPE_S5L8950));
+    object_property_add_child(OBJECT(machine), "soc", OBJECT(m->soc));
+    object_unref(OBJECT(m->soc));
+    object_property_set_link(OBJECT(m->soc), "dram", OBJECT(machine->ram), &error_abort);
+    qdev_realize(DEVICE(m->soc), NULL, &error_fatal);
+    n42_connect_pmu(m->soc);
+
+    /* qtest drives registers directly and never executes guest code */
+    if (qtest_enabled()) {
+        return;
+    }
+    if (!m->boot_bundle) {
+        error_report("fourscore-n42: pass boot-bundle=<file>");
+        exit(EXIT_FAILURE);
+    }
+    fourscore_bundle_load(m->boot_bundle, S5L8950_DRAM_BASE, N42_DRAM_SIZE, N42_PANEL_WIDTH,
+                          N42_PANEL_HEIGHT, &m->bundle, &error_fatal);
+    qemu_register_reset(n42_cpu_reset, m);
+}
+
+static char *n42_get_boot_bundle(Object *obj, Error **errp)
+{
+    return g_strdup(FOURSCORE_N42_MACHINE(obj)->boot_bundle);
+}
+
+static void n42_set_boot_bundle(Object *obj, const char *value, Error **errp)
+{
+    FourscoreN42MachineState *m = FOURSCORE_N42_MACHINE(obj);
+
+    g_free(m->boot_bundle);
+    m->boot_bundle = g_strdup(value);
+}
+
+static void fourscore_n42_finalize(Object *obj)
+{
+    g_free(FOURSCORE_N42_MACHINE(obj)->boot_bundle);
+}
+
+static void fourscore_n42_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Fourscore iPhone 5 (n42ap, Apple A6 / S5L8950X)";
+    mc->init = fourscore_n42_init;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("apple-swift");
+    mc->default_ram_size = N42_DRAM_SIZE;
+    mc->default_ram_id = "dram";
+    mc->min_cpus = S5L8950_NUM_CPUS;
+    mc->max_cpus = S5L8950_NUM_CPUS;
+    mc->default_cpus = S5L8950_NUM_CPUS;
+
+    object_class_property_add_str(oc, "boot-bundle", n42_get_boot_bundle, n42_set_boot_bundle);
+    object_class_property_set_description(oc, "boot-bundle",
+        "kernel boot bundle from fourscore-tools kernel-prep, started instead of the securerom");
+}
+
+static const TypeInfo fourscore_n42_info = {
+    .name = TYPE_FOURSCORE_N42_MACHINE,
+    .parent = TYPE_MACHINE,
+    .instance_size = sizeof(FourscoreN42MachineState),
+    .instance_finalize = fourscore_n42_finalize,
+    .class_init = fourscore_n42_class_init,
+    .interfaces = arm_machine_interfaces,
+};
+
+static void fourscore_n42_register_types(void)
+{
+    type_register_static(&fourscore_n42_info);
+}
+
+type_init(fourscore_n42_register_types)

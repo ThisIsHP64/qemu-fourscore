@@ -479,6 +479,71 @@ static void cortex_a15_initfn(Object *obj)
     define_arm_cp_regs(cpu, cortexa15_cp_reginfo);
 }
 
+/*
+ * registers the ios 7 kernel uses that the architecture does not define for an el1 only core. the hardware
+ * power on tuning, error status, and level 2 cache registers of c15 read as zero through the dummy c15 space:
+ * the kernel only sets and clears bits there and never waits on one.
+ */
+static const ARMCPRegInfo swift_cp_reginfo[] = {
+    /* apple performance counters, never counting */
+    { .name = "SWIFT_PMC", .cp = 15, .crn = 9, .crm = 15, .opc1 = CP_ANY, .opc2 = CP_ANY,
+      .access = PL1_RW, .type = ARM_CP_CONST | ARM_CP_NO_RAW, .resetvalue = 0 },
+    /* the kernel zeroes the virtual timer offset itself, and with no hypervisor mode it is always zero */
+    { .name = "SWIFT_CNTVOFF", .cp = 15, .crm = 14, .opc1 = 4,
+      .access = PL1_RW, .type = ARM_CP_CONST | ARM_CP_64BIT | ARM_CP_NO_RAW, .resetvalue = 0 },
+};
+
+/* the core of apple's a6. id register values that no source documents follow the cortex-a15's */
+static void apple_swift_initfn(Object *obj)
+{
+    ARMCPU *cpu = ARM_CPU(obj);
+    ARMISARegisters *isar = &cpu->isar;
+
+    cpu->dtb_compatible = "apple,swift";
+    set_feature(&cpu->env, ARM_FEATURE_V7);
+    set_feature(&cpu->env, ARM_FEATURE_V7MP);
+    set_feature(&cpu->env, ARM_FEATURE_NEON);
+    set_feature(&cpu->env, ARM_FEATURE_GENERIC_TIMER);
+    set_feature(&cpu->env, ARM_FEATURE_DUMMY_C15_REGS);
+    set_feature(&cpu->env, ARM_FEATURE_PMU);
+    /*
+     * found from the handler at 0x8001cb18 in the ios 7.0.6 kernel: it is entered through the fiq vector,
+     * takes the return address and saved status from the irq mode bank, unmasks fiq at once, and leaves the
+     * timer expired for as long as CPSR.I is set
+     */
+    cpu->fiq_enters_irq_mode = true;
+    cpu->midr = 0x613f0001;
+    cpu->revidr = 0x0;
+    cpu->reset_fpsid = 0x410430f0;
+    cpu->isar.mvfr0 = 0x10110222;
+    cpu->isar.mvfr1 = 0x11111111;
+    cpu->ctr = 0x8444c004;
+    cpu->reset_sctlr = 0x00c50078;
+    SET_IDREG(isar, ID_PFR0, 0x00000131);
+    SET_IDREG(isar, ID_PFR1, 0x00010001);
+    SET_IDREG(isar, ID_DFR0, 0x02010555);
+    SET_IDREG(isar, ID_AFR0, 0x00000000);
+    /* privileged execute never, but no large physical addresses */
+    SET_IDREG(isar, ID_MMFR0, 0x10201104);
+    SET_IDREG(isar, ID_MMFR1, 0x20000000);
+    SET_IDREG(isar, ID_MMFR2, 0x01240000);
+    SET_IDREG(isar, ID_MMFR3, 0x02102211);
+    SET_IDREG(isar, ID_ISAR0, 0x02101110);
+    SET_IDREG(isar, ID_ISAR1, 0x13112111);
+    SET_IDREG(isar, ID_ISAR2, 0x21232041);
+    SET_IDREG(isar, ID_ISAR3, 0x11112131);
+    SET_IDREG(isar, ID_ISAR4, 0x10011142);
+    cpu->isar.dbgdidr = 0x3515f021;
+    cpu->isar.dbgdevid = 0x01110f13;
+    cpu->isar.dbgdevid1 = 0x0;
+    SET_IDREG(isar, CLIDR, 0x0a200023);
+    cpu->ccsidr[0] = 0x701fe00a; /* 32K L1 dcache */
+    cpu->ccsidr[1] = 0x201fe00a; /* 32K L1 icache */
+    cpu->ccsidr[2] = 0x70ffe03a; /* 1024K L2 unified cache */
+    cpu->isar.reset_pmcr_el0 = 0x61002000;
+    define_arm_cp_regs(cpu, swift_cp_reginfo);
+}
+
 static const ARMCPRegInfo cortexr5_cp_reginfo[] = {
     /* Dummy the TCM region regs for the moment */
     { .name = "BTCM", .cp = 15, .opc1 = 0, .crn = 9, .crm = 1, .opc2 = 0,
@@ -728,6 +793,7 @@ static const ARMCPUInfo arm_tcg_cpus[] = {
     { .name = "cortex-a8",   .initfn = cortex_a8_initfn },
     { .name = "cortex-a9",   .initfn = cortex_a9_initfn },
     { .name = "cortex-a15",  .initfn = cortex_a15_initfn },
+    { .name = "apple-swift", .initfn = apple_swift_initfn },
     { .name = "cortex-r5",   .initfn = cortex_r5_initfn },
     { .name = "cortex-r5f",  .initfn = cortex_r5f_initfn },
     { .name = "cortex-r52",  .initfn = cortex_r52_initfn },
