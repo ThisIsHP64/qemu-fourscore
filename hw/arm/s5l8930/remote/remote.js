@@ -115,9 +115,9 @@
         picture.close();
       }
       picture = img;
-      panelW = w;
-      panelH = h;
-      if (rot !== rotation) {
+      if (rot !== rotation || w !== panelW || h !== panelH) {
+        panelW = w;
+        panelH = h;
         rotation = rot;
         layout();
       }
