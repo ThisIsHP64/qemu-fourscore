@@ -146,26 +146,6 @@ uint as_bits(float f)
     return floatBitsToUint(f);
 }
 
-//@535
-/*
- * a / b rounded correctly, as the host's division is: gpu division may be off by a few ulp (vulkan allows
- * 2.5). one fused correction step on the reciprocal's quotient gives the correctly rounded result whenever
- * nothing overflows or goes denormal on the way
- */
-float usse_div(float a, float b)
-{
-    precise float y = 1.0 / b;
-    precise float q = a * y;
-    precise float r = fma(-q, b, a);
-    precise float q1 = fma(r, y, q);
-
-    if (isinf(y) || y == 0.0 || isnan(q1) || isinf(q1)) {
-        precise float plain = a / b;
-        return plain;
-    }
-    return q1;
-}
-//@543
 /*
  * a / b rounded correctly, as the host's division is: gpu division may be off by a few ulp (vulkan allows 2.5),
  * and a driver may split fma() into two rounded steps, so the remainder is taken in integers. it stays within a
@@ -201,7 +181,6 @@ float usse_div(float a, float b)
     /* a quotient that rounds up to the next power of two carries into the exponent */
     return uintBitsToFloat(((ua ^ ub) & 0x80000000u) | ((uint(e - 1) << 23) + q));
 }
-//@end
 
 /* a c10 channel value (-512 to 511) over 255, rounded as the host rounds it: the includer's table */
 float usse_c10_unit(int c)

@@ -1241,12 +1241,12 @@ static const char division_suffix[] =
 
 /* usse_div is the host's division bit for bit wherever the operands and the quotient are normal numbers. a pixel
  * weight goes through it, so a last bit off can move a texture coordinate to the next texel */
-static void test_usse2_division(void)
+static void run_division(bool usse2)
 {
     enum { N = LANES * STRIDE / 3 / 64 * 64 };
     static const uint32_t mantissa[] = { 0, 1, 2, 0x3fffff, 0x400000, 0x400001, 0x7ffffe, 0x7fffff };
     g_autofree uint32_t *v = g_new0(uint32_t, N * 3);
-    SGXUsseVariant variant = { .file = 128, .scratch = 0, .usse2 = true };
+    SGXUsseVariant variant = { .file = 128, .scratch = 0, .usse2 = usse2 };
     g_autofree char *prefix = NULL, *src = NULL;
     SGXVkPipeline pipe;
     uint32_t *spv, checked = 0, wrong = 0;
@@ -1254,10 +1254,10 @@ static void test_usse2_division(void)
     char err[1024];
     Harness h;
 
-    if (!harness_init(&h, true, INTERPRETER_NONE, 128, 0)) {
+    if (!harness_init(&h, usse2, INTERPRETER_NONE, 128, 0)) {
         return;
     }
-    src = sgx_usse_shader_source(&variant, prefix_for(true, &prefix), division_suffix);
+    src = sgx_usse_shader_source(&variant, prefix_for(usse2, &prefix), division_suffix);
     g_assert_nonnull(src);
     if (!sgx_vk_compile(h.vk, "usse-division", src, &spv, &nwords, err, sizeof(err))) {
         g_error("%s", err);
@@ -1308,6 +1308,16 @@ static void test_usse2_division(void)
     harness_free(&h);
 }
 
+static void test_division(void)
+{
+    run_division(false);
+}
+
+static void test_usse2_division(void)
+{
+    run_division(true);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1318,6 +1328,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse-glsl/specialised-lone", test_specialised_lone);
     g_test_add_func("/sgx/usse-glsl/specialised-quad", test_specialised_quad);
     g_test_add_func("/sgx/usse-glsl/moved-program-source", test_moved_program_source);
+    g_test_add_func("/sgx/usse-glsl/division", test_division);
     g_test_add_func("/sgx/usse-glsl/usse2-division", test_usse2_division);
     g_test_add_func("/sgx/usse-glsl/usse2-lone-exact", test_usse2_lone_exact);
     g_test_add_func("/sgx/usse-glsl/usse2-quad-exact", test_usse2_quad_exact);
