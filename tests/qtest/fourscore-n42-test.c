@@ -550,6 +550,25 @@ static void test_i2c_irq(void)
 }
 
 /* a part that is not there: the driver sees the missing acknowledge, and the next transfer works */
+/* the driver sets the count of a read after it has queued it, when the last read may have been longer */
+static void test_i2c_late_read_count(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    uint8_t longer[9];
+
+    pmu_read_many(qts, PMU_EVENTS, longer, sizeof(longer));
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | PMU_ADDR << 1);
+    i2c_set(qts, 0, I2C_TXFIFO, PMU_ADC);
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | PMU_ADDR << 1 | 1);
+    i2c_set(qts, 0, I2C_TXFIFO, 2 | TX_READ | TX_STOP);
+    i2c_set(qts, 0, I2C_IRQ_MASK, READ_IRQS);
+    g_assert_false(aic_line(qts, I2C_IRQ(0)));
+    i2c_set(qts, 0, I2C_READ_COUNT, 2 << 8);
+    g_assert_true(aic_line(qts, I2C_IRQ(0)));
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_STATUS), ==, STATUS_ENDED | STATUS_RECEIVED);
+    qtest_quit(qts);
+}
+
 static void test_i2c_nak(void)
 {
     QTestState *qts = qtest_init(N42_ARGS);
@@ -1398,6 +1417,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/pmgr/watchdog", test_watchdog);
     qtest_add_func("/fourscore-n42/i2c/transfer", test_i2c_transfer);
     qtest_add_func("/fourscore-n42/i2c/irq", test_i2c_irq);
+    qtest_add_func("/fourscore-n42/i2c/late-read-count", test_i2c_late_read_count);
     qtest_add_func("/fourscore-n42/i2c/nak", test_i2c_nak);
     qtest_add_func("/fourscore-n42/pmu/defaults", test_pmu_defaults);
     qtest_add_func("/fourscore-n42/pmu/pages", test_pmu_pages);

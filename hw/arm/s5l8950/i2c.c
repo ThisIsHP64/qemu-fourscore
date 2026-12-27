@@ -53,6 +53,15 @@ static void i2c_update_irq(S5L8950I2CState *s)
     qemu_set_irq(s->irq, (s->status & s->irq_mask) != 0);
 }
 
+/* the driver queues a read before it sets the count, so both the data and the count can complete it */
+static void i2c_check_received(S5L8950I2CState *s)
+{
+    if (!fifo8_is_empty(&s->rx_fifo) &&
+        fifo8_num_used(&s->rx_fifo) >= extract32(s->read_count, 8, 8)) {
+        s->status |= STATUS_RECEIVED;
+    }
+}
+
 static void i2c_receive(S5L8950I2CState *s, unsigned count)
 {
     for (unsigned i = 0; i < count; i++) {
@@ -62,9 +71,7 @@ static void i2c_receive(S5L8950I2CState *s, unsigned count)
         }
         fifo8_push(&s->rx_fifo, i2c_recv(s->bus));
     }
-    if (fifo8_num_used(&s->rx_fifo) >= extract32(s->read_count, 8, 8)) {
-        s->status |= STATUS_RECEIVED;
-    }
+    i2c_check_received(s);
 }
 
 static void i2c_transmit(S5L8950I2CState *s, uint32_t word)
@@ -150,6 +157,8 @@ static void i2c_write(void *opaque, hwaddr offset, uint64_t value, unsigned size
         break;
     case I2C_READ_COUNT:
         s->read_count = value;
+        i2c_check_received(s);
+        i2c_update_irq(s);
         break;
     case I2C_FILTER:
         s->filter = value;
