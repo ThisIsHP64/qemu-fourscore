@@ -234,7 +234,7 @@ void isp_raster_setup(Renderer *r, const PrimSetup *ps, int row0, int row1, uint
     uint32_t s_wmask = ispc & 0xff, s_cmask = ispc >> 8 & 0xff, s_func = ispc >> 25 & 7;
     bool can_kill = ds->pass == PASS_DISCARD || ds->pass == PASS_PUNCH || ds->pass == PASS_DEPTH_ONLY;
     bool colour = ds->pass != PASS_DEPTH_ONLY && !(ispa >> 21 & 1);
-    uint32_t wmask = colour_mask(ispa, ispb);
+    uint32_t wmask = r->job->core == SGX_CORE_543 ? UINT32_MAX : colour_mask(ispa, ispb);
     bool shade = ds->pass != PASS_VIEWPORT && (colour || can_kill);
 
     if (y0 >= y1) {

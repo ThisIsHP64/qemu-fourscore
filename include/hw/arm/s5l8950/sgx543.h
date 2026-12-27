@@ -67,6 +67,15 @@ struct S5L8950SGXState {
     SGXDump dump;
     uint32_t dump_next;
 
+    /* the software renderer (hw/arm/s5l8930/sgx). off, jobs still complete but draw nothing */
+    bool render;
+    uint32_t render_threads;
+    struct SGXTexStore *texstore;
+    /* its counters, written by the worker */
+    uint32_t render_errors, slow_renders;
+    uint32_t draws, draws_skipped;
+    uint64_t render_us;
+
     /* the worker's own while it runs */
     SGX543Channel channels[S5L8950_SGX_CHANNELS];
 

@@ -17,11 +17,30 @@
 /* a pixel event must yield this many words (pbe words 0 to 3) */
 #define SGX_PBE_WORDS 4
 
+/* the sgx543's packet and its render details block (packet word 0x50) */
+#define SGX543_PACKET_DETAILS_WORD 0x50
+#define SGX543_PACKET_VDM_WORD 0xd4
+#define SGX543_DETAILS_BG_DEPTH 0x80
+#define SGX543_DETAILS_PIXEL_EVENT 0x9c
+#define SGX543_DETAILS_PIXEL_ROWS 0xa0
+#define SGX543_PBE_WORDS 6
+
 /* converts a use code base register value to the device address it selects */
 static inline uint32_t sgx_code_base_address(uint32_t reg)
 {
     return (reg & 0x01ffffffu) << 7;
 }
+
+static inline uint32_t sgx543_code_base_address(uint32_t reg)
+{
+    return (reg & 0x03ffffffu) << 6;
+}
+
+/*
+ * the sgx543's end of tile state as the four words of the 535, which the pixel back end reads. NULL on success, else
+ * what the back end cannot store
+ */
+const char *sgx543_convert_pbe(const uint32_t words[SGX543_PBE_WORDS], uint32_t pbe[4]);
 
 /*
  * fills job from the packet at the given device address. code_base_regs are the sixteen
@@ -30,5 +49,7 @@ static inline uint32_t sgx_code_base_address(uint32_t reg)
  */
 bool sgx_job_from_packet(const SGXMem *mem, uint32_t packet, const uint32_t code_base_regs[SGX_CODE_BASES],
                          SGXRenderJob *job);
+bool sgx543_job_from_packet(const SGXMem *mem, uint32_t packet, const uint32_t code_base_regs[SGX_CODE_BASES],
+                            SGXRenderJob *job, const char **why);
 
 #endif

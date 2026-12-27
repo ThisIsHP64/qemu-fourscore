@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "job.h"
 #include "pbe.h"
 #include "render.h"
 #include "tex.h"
@@ -122,6 +123,7 @@ static void free_job(Job *j)
 static bool load_job(const char *path, Job *j, bool keep_pristine)
 {
     FILE *f = fopen(path, "rb");
+    bool sgx543;
     uint32_t head[3], n, cmd = 0, word_a = 0, bif[SGX_BIF_TILES];
     SGXRenderJob *job = &j->job;
 
@@ -134,10 +136,24 @@ static bool load_job(const char *path, Job *j, bool keep_pristine)
     }
     /* version 1: vdm start; 2 adds the 3d command block; 3 starts with the kind and, for a transfer, gives the
      * packet in place of the vdm start (the replay then decodes the transfer itself), and ends the header with
-     * the ten bif tiling registers. older files get the ranges iOS 5 programs */
+     * the ten bif tiling registers. older files get the ranges iOS 5 programs. 4 is a render of the sgx543: its
+     * packet, the 16 code base registers, the bif tiling registers, and the replay reads the packet itself */
     job->bif[1] = SGX_BIF_IOS5_TILE1;
     job->bif[2] = SGX_BIF_IOS5_TILE2;
-    if (fread(head, 4, 2, f) != 2 || head[0] != MAGIC || head[1] < 1 || head[1] > 3 ||
+    if (fread(head, 4, 2, f) != 2 || head[0] != MAGIC || head[1] < 1 || head[1] > 4) {
+        fprintf(stderr, "%s: not a job file\n", path);
+        fclose(f);
+        return false;
+    }
+    sgx543 = head[1] == 4;
+    if (sgx543) {
+        if (fread(&word_a, 4, 1, f) != 1 || fread(job->code_base, 4, SGX_CODE_BASES, f) != SGX_CODE_BASES ||
+            fread(bif, 4, SGX_BIF_TILES, f) != SGX_BIF_TILES || fread(&n, 4, 1, f) != 1) {
+            fprintf(stderr, "%s: truncated\n", path);
+            fclose(f);
+            return false;
+        }
+    } else if (
         (head[1] >= 3 && fread(&j->kind, 4, 1, f) != 1) || fread(&word_a, 4, 1, f) != 1 ||
         (head[1] >= 2 && fread(&cmd, 4, 1, f) != 1) || fread(job->pbe, 4, 4, f) != 4 ||
         fread(job->code_base, 4, SGX_CODE_BASES, f) != SGX_CODE_BASES ||
@@ -177,7 +193,17 @@ static bool load_job(const char *path, Job *j, bool keep_pristine)
     j->mem.opaque = &j->pages;
     j->mem.read = replay_read;
     j->mem.write = replay_write;
-    if (j->kind == SGX_JOB_TRANSFER) {
+    if (sgx543) {
+        uint32_t regs[SGX_CODE_BASES];
+        const char *why;
+
+        memcpy(regs, job->code_base, sizeof(regs));
+        if (!sgx543_job_from_packet(&j->mem, word_a, regs, job, &why)) {
+            fprintf(stderr, "%s: packet %#x: %s\n", path, word_a, why);
+            return false;
+        }
+        memcpy(job->bif, bif, sizeof(bif));
+    } else if (j->kind == SGX_JOB_TRANSFER) {
         uint32_t regs[SGX_CODE_BASES], keep[SGX_BIF_TILES];
 
         for (int i = 0; i < SGX_CODE_BASES; i++) {
@@ -265,7 +291,8 @@ static void print_time(const char *label, const SGXRenderStats *st)
     }
 }
 
-static bool write_ppm(const char *path, const uint32_t *px, uint32_t width, uint32_t height)
+/* rgba: red is in byte 0 of the frame's words, as on the sgx543 */
+static bool write_ppm(const char *path, const uint32_t *px, uint32_t width, uint32_t height, bool rgba)
 {
     FILE *f = strcmp(path, "-") ? fopen(path, "wb") : stdout;
 
@@ -275,7 +302,7 @@ static bool write_ppm(const char *path, const uint32_t *px, uint32_t width, uint
     }
     fprintf(f, "P6\n%u %u\n255\n", width, height);
     for (size_t i = 0; i < (size_t)width * height; i++) {
-        uint8_t rgb[3] = { px[i] >> 16 & 0xff, px[i] >> 8 & 0xff, px[i] & 0xff };
+        uint8_t rgb[3] = { px[i] >> (rgba ? 0 : 16) & 0xff, px[i] >> 8 & 0xff, px[i] >> (rgba ? 16 : 0) & 0xff };
 
         fwrite(rgb, 1, 3, f);
     }
@@ -374,7 +401,8 @@ int main(int argc, char **argv)
             if (timing) {
                 print_time("", &run.stats);
             }
-            if (!write_ppm(argv[first + 1], run.back, sgx_job_width(&j.job), sgx_job_height(&j.job))) {
+            if (!write_ppm(argv[first + 1], run.back, sgx_job_width(&j.job), sgx_job_height(&j.job),
+                           j.job.core == SGX_CORE_543)) {
                 status = 1;
             }
             free(run.back);

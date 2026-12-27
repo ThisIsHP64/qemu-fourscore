@@ -869,9 +869,9 @@ static void test_program_load_stops_at_end(void)
     SGXMem mem = { .opaque = (void *)code, .read = mem_read };
     USSEProgram prog;
 
-    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000, 0), ==, USSE_OK);
+    g_assert_cmpint(usse_program_load(&prog, &mem, false, 0x1000, 0x1000, 0), ==, USSE_OK);
     g_assert_cmpuint(prog.count, ==, 1);
-    g_assert_cmpint(usse_program_load(&prog, &mem, 0x2000, 0x2000, 0), ==, USSE_ERR_FETCH);
+    g_assert_cmpint(usse_program_load(&prog, &mem, false, 0x2000, 0x2000, 0), ==, USSE_ERR_FETCH);
 }
 
 /*
@@ -891,7 +891,7 @@ static void test_pck_end(void)
     g_assert_true(usse_insn_is_end(loader[1]));
     g_assert_true(usse_insn_is_end(swizzle));
     g_assert_true(usse_insn_is_end(expand));
-    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000, 0), ==, USSE_OK);
+    g_assert_cmpint(usse_program_load(&prog, &mem, false, 0x1000, 0x1000, 0), ==, USSE_OK);
     g_assert_cmpuint(prog.count, ==, 2);
 }
 
@@ -996,10 +996,10 @@ static void test_doutu_second_phase(void)
     USSEProgram prog;
     USSEState st;
 
-    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000, 0), ==, USSE_OK);
+    g_assert_cmpint(usse_program_load(&prog, &mem, false, 0x1000, 0x1000, 0), ==, USSE_OK);
     g_assert_cmpuint(prog.count, ==, 2);
     g_assert_cmpuint(prog.phase1, ==, UINT32_MAX);
-    g_assert_cmpint(usse_program_load(&prog, &mem, 0x1000, 0x1000, 0x1018), ==, USSE_OK);
+    g_assert_cmpint(usse_program_load(&prog, &mem, false, 0x1000, 0x1000, 0x1018), ==, USSE_OK);
     g_assert_cmpuint(prog.count, ==, 4);
     g_assert_cmpuint(prog.phase1, ==, 3);
 

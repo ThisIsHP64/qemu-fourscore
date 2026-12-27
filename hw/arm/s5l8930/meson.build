@@ -53,6 +53,9 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
   'sgx/usse-alu.c',
   'sgx/usse-int.c',
   'sgx/usse-flow.c',
+  'sgx/usse2-decode.c',
+  'sgx/usse2-alu.c',
+  'sgx/usse2-data.c',
 ), png])
 
 # host decoding for the vxd375 video decoder: built when libavcodec is found, else the core still

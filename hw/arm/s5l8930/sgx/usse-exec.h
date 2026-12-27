@@ -6,6 +6,8 @@
  * follows reference/powervr_sgx/docs/ISA.md (an sgx545 description) where the 535's own captures and driver
  * agree, and the captures where they differ (efo bus order, see usse-int.c). a form nothing describes ends the
  * run with USSE_ERR_UNSUPPORTED and the word that caused it, so a draw fails cleanly instead of drawing garbage.
+ *
+ * a program with usse2 set runs the sgx543's instruction set instead (usse2-internal.h).
  */
 #ifndef HW_ARM_S5L8930_SGX_USSE_EXEC_H
 #define HW_ARM_S5L8930_SGX_USSE_EXEC_H
@@ -33,6 +35,7 @@ typedef enum USSEStatus {
  * loaded, so the run itself never touches guest memory for code (pixel threads share one program)
  */
 typedef struct USSEProgram {
+    bool usse2;          /* the sgx543's instruction set */
     uint32_t base_va;    /* device address of insn[0] */
     uint32_t code_base;  /* the task's USE code base: origin of ba and phas.i targets */
     uint32_t entry;      /* index of the first instruction */
@@ -53,6 +56,7 @@ typedef struct USSESampleRequest {
     float grad[6];      /* d/dx of s, t, r then d/dy of s, t, r */
     bool has_grad;      /* false when no neighbour could give gradients (a single instance): level 0 */
     bool raw;           /* .rdata: the texel as stored, no filtering */
+    bool channels;      /* usse2: return each channel as f32 bits, not the texel's own packed format */
 } USSESampleRequest;
 
 typedef struct USSEEnv {
@@ -64,6 +68,8 @@ typedef struct USSEEnv {
 
 typedef struct USSEState {
     uint32_t r[USSE_REGS];   /* temporaries; r124 to r127 are the internal registers i0 to i3 */
+    bool usse2;              /* set from the program */
+    uint32_t internal_hi[4][3];  /* usse2: y, z and w of the 128 bit internal registers, x is in r124 to r127 */
     int16_t c10_alpha[4];    /* the 40 bit internal registers' fourth c10 channel, beside r124 to r127 */
     uint32_t pa[USSE_REGS];  /* primary attributes */
     uint32_t sa[USSE_REGS];  /* secondary attributes */
@@ -112,14 +118,15 @@ void usse_state_init(USSEState *st);
  * when not 0, is where the task's second phase starts: the 535's discard programs end their first phase at
  * the visibility test and name the second (the colour write) in the doutu, not with a phas instruction
  */
-USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code_base, uint32_t entry_va,
-                             uint32_t phase_va);
+USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, bool usse2, uint32_t code_base,
+                             uint32_t entry_va, uint32_t phase_va);
 
 /* true when some instruction names an absolute target (ba, phas.i): only then does the code base matter */
 bool usse_program_uses_code_base(const USSEProgram *prog);
 
 /* true when the instruction word carries an end flag */
 bool usse_insn_is_end(uint64_t word);
+bool usse2_insn_is_end(uint64_t word);
 
 /* runs one instance from the program's entry */
 USSEStatus usse_run(USSEState *st, const USSEProgram *prog);

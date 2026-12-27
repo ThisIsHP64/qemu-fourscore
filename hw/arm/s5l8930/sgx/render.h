@@ -6,12 +6,14 @@
 #define HW_ARM_S5L8930_SGX_RENDER_H
 
 #include "bif.h"
+#include "sgx-core.h"
 #include "sgx-mem.h"
 
 /* the gpu pixel stage (vk/vk-pixel.h), only built with vulkan and shaderc */
 typedef struct SGXVkPixel SGXVkPixel;
 
 #define SGX_PIXEL_PDS_BASE 0x8c000000u
+#define SGX543_PIXEL_PDS_BASE 0x80000000u
 #define SGX_CODE_BASES 16
 
 /*
@@ -22,6 +24,12 @@ typedef struct SGXVkPixel SGXVkPixel;
 static inline uint32_t sgx_doutu_offset(uint32_t w0)
 {
     return (w0 >> 8 & 0x7ffu) << 4 | (w0 >> 4 & 0xfu) << 15;
+}
+
+/* the sgx543's: 18 bits of 8 byte units above the code base. a second phase is named by the code itself */
+static inline uint32_t sgx543_doutu_offset(uint32_t w0)
+{
+    return (w0 >> 4 & 0x3ffffu) << 3;
 }
 
 /*
@@ -74,6 +82,7 @@ typedef struct SGXZls {
 } SGXZls;
 
 typedef struct SGXRenderJob {
+    SGXCore core;
     uint32_t kind;                       /* SGX_JOB_RENDER or SGX_JOB_TRANSFER */
     uint32_t vdm_start;                  /* device address of the vdm control stream (render) */
     uint32_t xfer_bg, xfer_stream;       /* device addresses of a transfer's background block and isp 2d
@@ -84,7 +93,8 @@ typedef struct SGXRenderJob {
     uint32_t bif[SGX_BIF_TILES];         /* the bif tiling registers every access of the job goes through */
     SGXZls zls;
     uint32_t code_base[SGX_CODE_BASES];  /* device addresses of the USE_CODE_BASE registers */
-    uint32_t pbe[4];                     /* end of tile state: word 1 holds the frame size, word 3 the target */
+    uint32_t pbe[4];                     /* end of tile state: word 1 holds the frame size, word 3 the target. in
+                                          * the 535's format, which an sgx543 job's words are converted to */
     uint32_t threads;                    /* worker threads for the pixel stage, 0 picks the cpu count */
     SGXVkPixel *gpu;                     /* gpu pixel stage, NULL draws on the cpu */
     struct SGXTexStore *texstore;        /* decoded textures kept between renders, NULL for none */

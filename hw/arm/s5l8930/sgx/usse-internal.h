@@ -82,6 +82,11 @@ Operand usse_bad_operand(void);
 Operand usse_decode_dst(uint64_t w, bool ext_allowed);
 Operand usse_decode_src(uint64_t w, int slot, bool ext_allowed);
 Operand usse_decode_src0(uint64_t w, int ext_bit);
+/* the same operands as the core running the program numbers them: usse, or usse2's indexed and internal ones
+ * (usse2-decode.c). src0 is the same on both */
+Operand usse_operand_dst(const USSEState *st, uint64_t w, bool ext_allowed);
+Operand usse_operand_src(const USSEState *st, uint64_t w, int slot, bool ext_allowed);
+uint32_t usse2_constant(uint32_t n);
 /* format select / format control: a 6 bit number and bit 6 as the format flag */
 Operand usse_format_f16(Operand op);
 Operand usse_format_c10(const USSEState *st, Operand op);
@@ -126,6 +131,11 @@ USSEStatus usse_exec_dot(USSEState *st, uint64_t w);
 USSEStatus usse_exec_ima32(USSEState *st, uint64_t w);
 USSEStatus usse_exec_ld(USSEState *st, uint64_t w);
 USSEStatus usse_exec_st(USSEState *st, uint64_t w);
+
+/* the alu and the condition of a test, shared with usse2 */
+bool usse_test_alu(USSEState *st, uint32_t alu, Operand a, Operand b, int32_t off_a, int32_t off_b,
+                   uint32_t *bits, float res[4], int *chans);
+bool usse_test_cond(uint64_t w, float r);
 
 /* scalar float functions shared by hw 1, test and fdual */
 float usse_scalar_op(uint32_t op, float x);

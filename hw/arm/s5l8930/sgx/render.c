@@ -188,7 +188,8 @@ static void run_pixel_stage(Renderer *r)
     fb->dirty_y0 = y0;
     fb->dirty_y1 = y1;
 #ifdef CONFIG_SGX_VULKAN
-    if (r->job->gpu) {
+    /* its shaders interpret usse only */
+    if (r->job->gpu && r->job->core == SGX_CORE_535) {
         sgx_vk_stage_run(r, y0, y1);
         return;
     }
@@ -297,7 +298,7 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
     r->ta.wclamp = 1e-5f;
     r->scale = job->scale > 1 ? (float)job->scale : 1.0f;
     r->env = (USSEEnv){ .opaque = r, .sample = tsp_sample, .mem = mem };
-    sgx_tex_cache_init(&r->tex, mem, job->texstore);
+    sgx_tex_cache_init(&r->tex, mem, job->core, job->texstore);
     r->vcache_slot = malloc(MAX_INDEX * sizeof(*r->vcache_slot));
     r->vcache_stamp = calloc(MAX_INDEX, sizeof(*r->vcache_stamp));
     r->mask = malloc(npix);

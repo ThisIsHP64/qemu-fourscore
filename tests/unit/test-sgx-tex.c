@@ -38,14 +38,14 @@ static void put16(uint32_t off, uint16_t v)
 }
 
 /* one sample of the texture the words describe, decoding it in a fresh cache */
-static uint32_t sample_req(const uint32_t words[4], const USSESampleRequest *req)
+static uint32_t sample_core(SGXCore core, const uint32_t words[4], const USSESampleRequest *req)
 {
     SGXTexCache c;
     char err[96] = "";
     const SGXTexture *t;
     uint32_t out[4] = { 0 }, count = 0;
 
-    sgx_tex_cache_init(&c, &mem, NULL);
+    sgx_tex_cache_init(&c, &mem, core, NULL);
     t = sgx_tex_get(&c, words, err, sizeof(err));
     if (!t) {
         g_test_message("decode failed: %s", err);
@@ -55,6 +55,11 @@ static uint32_t sample_req(const uint32_t words[4], const USSESampleRequest *req
     g_assert_cmpuint(count, ==, 1);
     sgx_tex_cache_free(&c);
     return out[0];
+}
+
+static uint32_t sample_req(const uint32_t words[4], const USSESampleRequest *req)
+{
+    return sample_core(SGX_CORE_535, words, req);
 }
 
 static uint32_t sample2d(const uint32_t words[4], float s, float t)
@@ -123,6 +128,122 @@ static void test_linear_stride(void)
     g_assert_cmphex(sample2d(w, 0.75f, 0.25f), ==, 0x22);
     g_assert_cmphex(sample2d(w, 0.25f, 0.75f), ==, 0x33);
     g_assert_cmphex(sample2d(w, 0.75f, 0.75f), ==, 0x44);
+}
+
+/* sgx543 words: layouts 0 twiddled, 3 linear, 4 tiled and 6 with a stride; w[3] b28-30 is the swizzle */
+#define T1_543(fmt, type, w, h) ((uint32_t)(fmt) << 24 | (uint32_t)(type) << 29 | ((w) - 1) << 12 | ((h) - 1))
+
+static uint32_t sample2d_543(const uint32_t words[4], float s, float t)
+{
+    USSESampleRequest req = { .dim = 2, .coord = { s, t } };
+
+    return sample_core(SGX_CORE_543, words, &req);
+}
+
+/* the sample has red in byte 0, whatever order the memory has */
+static void test_543_swizzles(void)
+{
+    uint32_t w[4] = { 0, T1_543(0x0c, 3, 1, 1), BASE, 0 };
+
+    memset(texmem, 0, SIZE);
+    put32(0, 0x40302010);
+    g_assert_cmphex(sample2d_543(w, 0.5f, 0.5f), ==, 0x40302010);  /* abgr */
+    w[3] = 1u << 28;
+    g_assert_cmphex(sample2d_543(w, 0.5f, 0.5f), ==, 0x40102030);  /* argb */
+    w[3] = 5u << 28;
+    g_assert_cmphex(sample2d_543(w, 0.5f, 0.5f), ==, 0xff102030);  /* 1rgb */
+
+    w[1] = T1_543(0x00, 3, 1, 1);
+    w[3] = 2u << 28;
+    g_assert_cmphex(sample2d_543(w, 0.5f, 0.5f), ==, 0xffffff10);  /* 111r */
+    w[3] = 6u << 28;
+    g_assert_cmphex(sample2d_543(w, 0.5f, 0.5f), ==, 0x10000000);  /* r000 */
+
+    w[1] = T1_543(0x05, 3, 1, 1);
+    w[3] = 5u << 28;
+    put16(0, 0xf800);
+    g_assert_cmphex(sample2d_543(w, 0.5f, 0.5f), ==, 0xff0000ff);
+}
+
+/* setup's progress bar: 378 pixels wide, rows 1536 bytes apart */
+static void test_543_stride(void)
+{
+    uint32_t w[4] = { 0x005e0e90, 0xcc179005, BASE, 0x10000000 };
+
+    w[1] = (w[1] & ~0xfffu) | 1;  /* two rows of the six, as much as the buffer holds */
+    memset(texmem, 0, SIZE);
+    put32(0, 0xff112233);
+    put32(1536, 0xff445566);
+    g_assert_cmphex(sample2d_543(w, 0.5f / 378, 0.25f), ==, 0xff332211);
+    g_assert_cmphex(sample2d_543(w, 0.5f / 378, 0.75f), ==, 0xff665544);
+}
+
+/* weather's sky is a row of half float colours, sampled to floats between its texels */
+static void test_543_half_float(void)
+{
+    static const uint16_t texels[2][4] = { { 0x3c00, 0x3800, 0x0000, 0x3c00 }, { 0x4000, 0x3800, 0x3c00, 0x0000 } };
+    uint32_t w[4] = { 0x03fe1490, 0x1b010000, BASE, 1u << 31 };
+    USSESampleRequest req = { .dim = 2, .coord = { 0.5f, 0.5f }, .channels = true };
+    const float want[4] = { 1.5f, 0.5f, 0.5f, 0.5f };
+    SGXTexCache c;
+    const SGXTexture *t;
+    char err[96] = "";
+    uint32_t out[4], count;
+
+    memset(texmem, 0, SIZE);
+    memcpy(texmem, texels, sizeof(texels));
+    sgx_tex_cache_init(&c, &mem, SGX_CORE_543, NULL);
+    t = sgx_tex_get(&c, w, err, sizeof(err));
+    g_assert_nonnull(t);
+    g_assert_true(sgx_tex_sample(t, &req, out, &count));
+    g_assert_cmpuint(count, ==, 4);
+    for (int i = 0; i < 4; i++) {
+        float v;
+
+        memcpy(&v, &out[i], sizeof(v));
+        g_assert_cmpfloat(v, ==, want[i]);
+    }
+    /* the packed result of such a texture is not known */
+    req.channels = false;
+    g_assert_false(sgx_tex_sample(t, &req, out, &count));
+    sgx_tex_cache_free(&c);
+}
+
+/* many large textures over the same few pages must not decode to more memory than the budget */
+static void test_543_budget(void)
+{
+    uint32_t w[4] = { 0x03fe1490, 0x1b000000 | 12u << 16 | 12u, BASE, 1u << 31 };
+    SGXTexCache c;
+    char err[96] = "";
+
+    sgx_tex_cache_init(&c, &mem, SGX_CORE_543, NULL);
+    /* 4096 x 4096 of 8 bytes is a quarter of it */
+    c.budget = ((size_t)128 << 20) - 1;
+    g_assert_null(sgx_tex_get(&c, w, err, sizeof(err)));
+    g_assert_nonnull(strstr(err, "more than"));
+    sgx_tex_cache_free(&c);
+}
+
+static void test_543_unmodelled(void)
+{
+    static const uint32_t bad[][4] = {
+        { 1u << 27, T1_543(0x0c, 3, 1, 1), BASE, 0 },         /* a gamma ramp */
+        { 0, T1_543(0x1f, 3, 1, 1), BASE, 0 },                /* an unknown format */
+        { 0, T1_543(0x0c, 5, 1, 1), BASE, 0 },                /* an unknown layout */
+        { 0x07fe0e06, T1_543(0x0c, 6, 1, 1), BASE, 0 },       /* the widest stride the words can say */
+        { 0, T1_543(0x0c, 6, 64, 1), BASE, 0 },               /* a stride shorter than a row */
+        { 0, T1_543(0x05, 3, 1, 1), BASE, 0 },                /* 565 with an alpha channel */
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
+        SGXTexCache c;
+        char err[96] = "";
+
+        sgx_tex_cache_init(&c, &mem, SGX_CORE_543, NULL);
+        g_assert_null(sgx_tex_get(&c, bad[i], err, sizeof(err)));
+        g_assert_cmpstr(err, !=, "");
+        sgx_tex_cache_free(&c);
+    }
 }
 
 static void test_wrap(void)
@@ -269,7 +390,7 @@ static void test_unmodelled(void)
     SGXTexCache c;
     char err[96] = "";
 
-    sgx_tex_cache_init(&c, &mem, NULL);
+    sgx_tex_cache_init(&c, &mem, SGX_CORE_535, NULL);
     g_assert_null(sgx_tex_get(&c, w, err, sizeof(err)));
     g_assert_nonnull(strstr(err, "pvrtc-ii"));
     /* a texture outside mapped memory fails cleanly */
@@ -289,7 +410,7 @@ static uint32_t stored_texel(SGXTexStore *store, const SGXTexture **out)
     const SGXTexture *t;
     uint32_t v;
 
-    sgx_tex_cache_init(&c, &mem, store);
+    sgx_tex_cache_init(&c, &mem, SGX_CORE_535, store);
     t = sgx_tex_get(&c, w, err, sizeof(err));
     g_assert_nonnull(t);
     v = t->data[0][0][0];
@@ -334,14 +455,14 @@ static void test_store_evicts_unheld(void)
 
     memset(texmem, 0, 64);
     put32(0, 0xff0000ff);
-    sgx_tex_cache_init(&c, &mem, store);
+    sgx_tex_cache_init(&c, &mem, SGX_CORE_535, store);
     t = sgx_tex_get(&c, w, err, sizeof(err));
     g_assert_nonnull(t);
     /* held: still readable although the store is over its zero byte limit */
     g_assert_cmphex(t->data[0][0][0], ==, 0xff0000ff);
     sgx_tex_cache_free(&c);
     /* released and evicted, so the same bytes decode again */
-    sgx_tex_cache_init(&c, &mem, store);
+    sgx_tex_cache_init(&c, &mem, SGX_CORE_535, store);
     g_assert_nonnull(sgx_tex_get(&c, w, err, sizeof(err)));
     sgx_tex_cache_free(&c);
     sgx_tex_store_counts(store, &hits, &misses);
@@ -355,6 +476,11 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/sgx/tex/formats", test_formats);
     g_test_add_func("/sgx/tex/linear-stride", test_linear_stride);
+    g_test_add_func("/sgx/tex/543-swizzles", test_543_swizzles);
+    g_test_add_func("/sgx/tex/543-stride", test_543_stride);
+    g_test_add_func("/sgx/tex/543-half-float", test_543_half_float);
+    g_test_add_func("/sgx/tex/543-budget", test_543_budget);
+    g_test_add_func("/sgx/tex/543-unmodelled", test_543_unmodelled);
     g_test_add_func("/sgx/tex/wrap", test_wrap);
     g_test_add_func("/sgx/tex/bilinear", test_bilinear);
     g_test_add_func("/sgx/tex/mip-levels", test_mip_levels);

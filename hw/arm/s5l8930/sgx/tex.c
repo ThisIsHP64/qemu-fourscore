@@ -7,6 +7,9 @@
 #include <string.h>
 #include "tex.h"
 
+/* 4096 texels of 4 bytes, the longest row a texture can have */
+#define TEX543_MAX_STRIDE 16384u
+
 /* the block order of pvrtc: morton over the smaller dimension's bits with y lowest, the larger dimension's
  * remaining bits on top */
 static uint32_t block_twiddle(uint32_t x, uint32_t y, uint32_t bw, uint32_t bh)
@@ -289,9 +292,17 @@ static uint32_t texel_bytes(uint32_t format)
     case TEXFMT_F16X2:
     case TEXFMT_F32:
         return 4;
+    case TEXFMT_F16X4:
+        return 8;
     default:
         return 0;
     }
+}
+
+/* words of a decoded texel */
+static uint32_t texel_words(const SGXTexture *t)
+{
+    return t->format == TEXFMT_F16X4 ? 2 : 1;
 }
 
 static bool block_format(uint32_t format)
@@ -335,6 +346,50 @@ static uint32_t convert_texel(uint32_t format, uint32_t v)
     default:
         return v;
     }
+}
+
+/* a texel's channels as bytes, from the lowest bits up */
+static void split_texel(uint32_t format, uint32_t v, uint32_t c[4])
+{
+    memset(c, 0, 4 * sizeof(c[0]));
+    switch (format) {
+    case TEXFMT_ARGB4444:
+        for (int i = 0; i < 4; i++) {
+            c[i] = expand(v >> (4 * i) & 0xf, 4);
+        }
+        break;
+    case TEXFMT_ARGB1555:
+        for (int i = 0; i < 3; i++) {
+            c[i] = expand(v >> (5 * i) & 0x1f, 5);
+        }
+        c[3] = v >> 15 & 1 ? 255 : 0;
+        break;
+    case TEXFMT_RGB565:
+        c[0] = expand(v & 0x1f, 5);
+        c[1] = expand(v >> 5 & 0x3f, 6);
+        c[2] = expand(v >> 11 & 0x1f, 5);
+        break;
+    default:
+        for (int i = 0; i < 4; i++) {
+            c[i] = v >> (8 * i) & 0xff;
+        }
+        break;
+    }
+}
+
+enum { LANE_0 = 4, LANE_1 = 5 };
+
+static uint32_t swizzle_texel(const SGXTexture *t, uint32_t v)
+{
+    uint32_t c[6], out = 0;
+
+    split_texel(t->format, v, c);
+    c[LANE_0] = 0;
+    c[LANE_1] = 255;
+    for (int i = 0; i < 4; i++) {
+        out |= c[t->lane[i]] << (8 * i);
+    }
+    return out;
 }
 
 static bool read_bytes(const SGXMem *mem, uint32_t addr, void *buf, size_t len)
@@ -396,7 +451,7 @@ static bool read_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, ui
 }
 
 /* decodes one face's level of size w x h from the bytes read_level returned */
-static void decode_level(const SGXTexture *t, const uint8_t *raw, uint32_t w, uint32_t h, uint32_t *out)
+static void decode_texels(const SGXTexture *t, const uint8_t *raw, uint32_t w, uint32_t h, uint32_t *out)
 {
     uint32_t bpp = texel_bytes(t->format);
 
@@ -457,7 +512,16 @@ static void decode_level(const SGXTexture *t, const uint8_t *raw, uint32_t w, ui
                     out[(size_t)y * w + x] = cb | luma << 8 | cr << 16 | 0xffu << 24;
                     continue;
                 }
+                if (t->format == TEXFMT_F16X4) {
+                    /* kept as stored, the sample picks its channels */
+                    memcpy(&out[((size_t)y * w + x) * 2], raw + idx * bpp, bpp);
+                    continue;
+                }
                 memcpy(&v, raw + idx * bpp, bpp);
+                if (t->rgba) {
+                    out[(size_t)y * w + x] = swizzle_texel(t, v);
+                    continue;
+                }
                 if (t->replicate) {
                     /* the driver's l8 program takes rgb from the texel and alpha from a constant */
                     v &= 0xff;
@@ -466,6 +530,177 @@ static void decode_level(const SGXTexture *t, const uint8_t *raw, uint32_t w, ui
                 }
                 out[(size_t)y * w + x] = convert_texel(t->format, v);
             }
+        }
+    }
+}
+
+/*
+ * the sgx543's texture words, which are the ps vita's (vita3k's SceGxmTexture) and match what ios 7's driver writes:
+ * T0 as the 535's, except in a strided texture, where the mip and lod fields hold the stride; T1 size, base format
+ * and layout; T3 b28-30 the swizzle. the names give the channel of a, b, g and r, high bits of a texel first
+ */
+static bool parse_words_543(SGXTexture *t, const uint32_t w[4], char *err, size_t errlen)
+{
+#define LANES(r, g, b, a) { r, g, b, a }
+#define Z LANE_0
+#define O LANE_1
+    /* r, g, b and a of each swizzle, by the format's channel count: abgr argb rgba bgra 1bgr 1rgb rgb1 bgr1 */
+    static const uint8_t four[8][4] = {
+        LANES(0, 1, 2, 3), LANES(2, 1, 0, 3), LANES(3, 2, 1, 0), LANES(1, 2, 3, 0),
+        LANES(0, 1, 2, O), LANES(2, 1, 0, O), LANES(3, 2, 1, O), LANES(1, 2, 3, O),
+    };
+    /* r 000r 111r rrrr 0rrr 1rrr r000 r111 */
+    static const uint8_t one[8][4] = {
+        LANES(0, Z, Z, Z), LANES(0, Z, Z, Z), LANES(0, O, O, O), LANES(0, 0, 0, 0),
+        LANES(0, 0, 0, Z), LANES(0, 0, 0, O), LANES(Z, Z, Z, 0), LANES(O, O, O, 0),
+    };
+    /* gr 00gr grrr rggg grgr 00rg */
+    static const uint8_t two[6][4] = {
+        LANES(0, 1, Z, Z), LANES(0, 1, Z, Z), LANES(0, 0, 0, 1), LANES(1, 1, 1, 0), LANES(0, 1, 0, 1),
+        LANES(1, 0, Z, Z),
+    };
+#undef O
+#undef Z
+#undef LANES
+    enum { TYPE_TWIDDLED = 0, TYPE_CUBE = 2, TYPE_LINEAR = 3, TYPE_TILED = 4, TYPE_STRIDED = 6 };
+    uint32_t t0 = w[0], t1 = w[1], type = t1 >> 29, swz = w[3] >> 28 & 7;
+    uint32_t base = (t1 >> 24 & 0x1f) | (t0 >> 31) << 5;
+    const uint8_t *lane = NULL;
+    bool block = false;
+
+    memcpy(t->words, w, sizeof(t->words));
+    t->rgba = true;
+    t->filterable = true;
+    t->address = w[2] & ~3u;
+    switch (base) {
+    case 0x00:
+        t->format = TEXFMT_8;
+        lane = one[swz];
+        break;
+    case 0x02:
+        t->format = TEXFMT_ARGB4444;
+        lane = four[swz];
+        break;
+    case 0x04:
+        t->format = TEXFMT_ARGB1555;
+        lane = four[swz];
+        break;
+    case 0x05:
+        /* no fourth channel, so only the swizzles that give 1 for alpha make sense: 1bgr and 1rgb */
+        t->format = TEXFMT_RGB565;
+        lane = swz == 4 || swz == 5 ? four[swz] : NULL;
+        break;
+    case 0x07:
+        t->format = TEXFMT_88;
+        lane = swz < 6 ? two[swz] : NULL;
+        break;
+    case 0x0c:
+        t->format = TEXFMT_BGRA8888;
+        lane = four[swz];
+        break;
+    case 0x1b:
+        t->format = TEXFMT_F16X4;
+        lane = four[swz];
+        break;
+    case 0x20:
+    case 0x21:
+    case 0x25:
+    case 0x26:
+    case 0x27: {
+        static const uint32_t formats[8] = { TEXFMT_PVRTC2, TEXFMT_PVRTC4, 0, 0, 0, TEXFMT_DXT1, TEXFMT_DXT3,
+                                             TEXFMT_DXT5 };
+
+        /* the driver gives its compressed rgba formats code 2 and rgb code 5. the decoders return b in byte 0 */
+        t->format = formats[base & 7];
+        lane = swz == 2 ? four[1] : (swz == 5 ? four[5] : NULL);
+        block = true;
+        break;
+    }
+    default:
+        break;
+    }
+    if (!lane) {
+        snprintf(err, errlen, "sgx543 texture format %#x swizzle %u is not modelled", base, swz);
+        return false;
+    }
+    memcpy(t->lane, lane, sizeof(t->lane));
+    if (t0 >> 27 & 3) {
+        snprintf(err, errlen, "sgx543 texture with a gamma ramp is not modelled");
+        return false;
+    }
+    t->mag_linear = t0 >> 12 & 1;
+    t->levels = t->faces = 1;
+    t->width = (t1 >> 12 & 0xfff) + 1;
+    t->height = (t1 & 0xfff) + 1;
+    t->wrap_s = t0 >> 6 & 7;
+    t->wrap_t = t0 >> 3 & 7;
+    t->wrap_r = 2;
+    if (type == TYPE_STRIDED) {
+        /* a stride in dwords less one: b9-11, b17-26, b1-2 from the lowest bit up */
+        uint32_t stride = ((t0 >> 9 & 7) | (t0 >> 17 & 0x3ff) << 3 | (t0 >> 1 & 3) << 13) + 1;
+
+        t->layout = TEXLAYOUT_LINEAR;
+        t->pitch = stride * 4 / (block ? 1 : texel_bytes(t->format));
+        t->min_linear = t->mag_linear;
+        if (stride * 4 > TEX543_MAX_STRIDE) {
+            snprintf(err, errlen, "sgx543 texture stride of %u bytes is too large", stride * 4);
+            return false;
+        }
+    } else {
+        t->min_linear = (t0 >> 10 & 3) == 1 || (t0 >> 10 & 3) == 2;
+        t->mip_linear = t0 >> 9 & 1;
+        t->lod_bias = ((float)(t0 >> 21 & 0x3f) - 31.0f) / 8.0f;
+        switch (type) {
+        case TYPE_CUBE:
+            t->faces = 6;
+            /* fall through */
+        case TYPE_TWIDDLED: {
+            uint32_t chain = 1;
+
+            t->layout = type == TYPE_CUBE ? TEXLAYOUT_CUBE : TEXLAYOUT_TWIDDLED;
+            t->width = 1u << (t1 >> 16 & 0xf);
+            t->height = 1u << (t1 & 0xf);
+            t->pitch = t->width;
+            t->mipmapped = (t0 >> 17 & 0xf) != 0xf;
+            for (uint32_t d = t->width > t->height ? t->width : t->height; d > 1 && chain < TEX_MAX_LEVELS; d /= 2) {
+                chain++;
+            }
+            if (t->mipmapped) {
+                t->levels = (t0 >> 17 & 0xf) + 1;
+                t->levels = t->levels > chain ? chain : t->levels;
+            }
+            break;
+        }
+        case TYPE_LINEAR:
+            t->layout = TEXLAYOUT_LINEAR;
+            t->pitch = (t->width + 7) & ~7u;
+            break;
+        case TYPE_TILED:
+            t->layout = TEXLAYOUT_SURFACE;
+            t->pitch = (t->width + 31) & ~31u;
+            break;
+        default:
+            snprintf(err, errlen, "sgx543 texture layout %u is not modelled", type);
+            return false;
+        }
+        if (!t->mipmapped) {
+            t->lod_bias = 0.0f;  /* the driver leaves the field 0, which would read as a bias of -4 */
+        }
+    }
+    if (t->wrap_s > 3 || t->wrap_t > 3 || t->width > 4096 || t->height > 4096 || t->pitch < t->width) {
+        snprintf(err, errlen, "sgx543 texture %ux%u pitch %u wrap %u %u is not modelled", t->width, t->height, t->pitch,
+                 t->wrap_s, t->wrap_t);
+        return false;
+    }
+    return true;
+}
+
+static void decode_level(const SGXTexture *t, const uint8_t *raw, uint32_t w, uint32_t h, uint32_t *out)
+{
+    decode_texels(t, raw, w, h, out);
+    if (t->rgba && block_format(t->format)) {
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            out[i] = swizzle_texel(t, out[i]);
         }
     }
 }
@@ -724,18 +959,20 @@ static bool store_release(SGXTexStore *s, const SGXTexture *t)
 /* serials of decoded textures; 0 is never handed out */
 static uint64_t next_serial;
 
-static SGXTexture *decode_texture(const SGXMem *mem, SGXTexStore *store, const uint32_t words[4], char *err,
-                                  size_t errlen)
+static SGXTexture *decode_texture(SGXTexCache *c, const uint32_t words[4], char *err, size_t errlen)
 {
+    const SGXMem *mem = c->mem;
+    SGXCore core = c->core;
+    SGXTexStore *store = c->store;
     SGXTexture *t = calloc(1, sizeof(*t)), *hit;
     uint8_t *raw[TEX_MAX_FACES][TEX_MAX_LEVELS] = { { NULL } };
     size_t len[TEX_MAX_FACES][TEX_MAX_LEVELS] = { { 0 } };
     uint32_t addr;
-    size_t chain = 0, decoded = 0;
+    size_t chain = 0, decoded = 0, image = 0;
     uint64_t hash;
     bool ok = true;
 
-    if (!t || !parse_words(t, words, err, errlen)) {
+    if (!t || !(core == SGX_CORE_543 ? parse_words_543 : parse_words)(t, words, err, errlen)) {
         free(t);
         return NULL;
     }
@@ -743,9 +980,20 @@ static SGXTexture *decode_texture(const SGXMem *mem, SGXTexStore *store, const u
         uint32_t lw = t->width >> l ? t->width >> l : 1, lh = t->height >> l ? t->height >> l : 1;
 
         chain += level_bytes(t->format, lw, lh);
+        image += (size_t)lw * lh * 4 * texel_words(t) * t->faces;
+    }
+    if (core == SGX_CORE_543) {
+        if (image > c->budget) {
+            snprintf(err, errlen, "textures of one render decode to more than %zu bytes", TEX543_BUDGET);
+            free(t);
+            return NULL;
+        }
+        c->budget -= image;
     }
     addr = t->address;
-    hash = hash_bytes(((uint64_t)words[1] << 32 | words[0]) ^ words[2], NULL, 0);
+    /* the swizzle changes the sgx543's decoded image, not only the sample */
+    hash = hash_bytes(((uint64_t)words[1] << 32 | words[0]) ^ words[2] ^
+                      (core == SGX_CORE_543 ? (uint64_t)(words[3] >> 28 & 7) << 40 : 0), NULL, 0);
     for (uint32_t f = 0; ok && f < t->faces; f++) {
         uint32_t level_addr = addr;
 
@@ -755,7 +1003,7 @@ static SGXTexture *decode_texture(const SGXMem *mem, SGXTexStore *store, const u
             ok = read_level(mem, t, level_addr, lw, lh, &raw[f][l], &len[f][l], err, errlen);
             if (ok) {
                 hash = hash_bytes(hash, raw[f][l], len[f][l]);
-                decoded += (size_t)lw * lh * 4;
+                decoded += (size_t)lw * lh * 4 * texel_words(t);
             }
             level_addr += (uint32_t)level_bytes(t->format, lw, lh);
         }
@@ -774,7 +1022,7 @@ static SGXTexture *decode_texture(const SGXMem *mem, SGXTexStore *store, const u
         for (uint32_t l = 0; ok && l < t->levels; l++) {
             uint32_t lw = t->width >> l ? t->width >> l : 1, lh = t->height >> l ? t->height >> l : 1;
 
-            t->data[f][l] = malloc((size_t)lw * lh * 4);
+            t->data[f][l] = malloc((size_t)lw * lh * 4 * texel_words(t));
             if (!t->data[f][l]) {
                 snprintf(err, errlen, "out of memory decoding a %u x %u texture", lw, lh);
                 ok = false;
@@ -800,12 +1048,14 @@ static SGXTexture *decode_texture(const SGXMem *mem, SGXTexStore *store, const u
     return t;
 }
 
-void sgx_tex_cache_init(SGXTexCache *c, const SGXMem *mem, SGXTexStore *store)
+void sgx_tex_cache_init(SGXTexCache *c, const SGXMem *mem, SGXCore core, SGXTexStore *store)
 {
     memset(c, 0, sizeof(*c));
     pthread_mutex_init(&c->lock, NULL);
     c->mem = mem;
+    c->core = core;
     c->store = store;
+    c->budget = TEX543_BUDGET;
 }
 
 void sgx_tex_cache_free(SGXTexCache *c)
@@ -820,16 +1070,17 @@ void sgx_tex_cache_free(SGXTexCache *c)
     c->count = 0;
 }
 
-/* the words that decide the decoded image: T3 is the sample's half */
-static bool same_image(const uint32_t a[4], const uint32_t b[4])
+/* the words that decide the decoded image: T3 is the sample's half, except the sgx543's swizzle */
+static bool same_image(SGXCore core, const uint32_t a[4], const uint32_t b[4])
 {
-    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] &&
+           (core == SGX_CORE_535 || !((a[3] ^ b[3]) & 0x70000000u));
 }
 
 static const SGXTexture *find(SGXTexCache *c, const uint32_t words[4], uint32_t from, uint32_t to)
 {
     for (uint32_t i = from; i < to; i++) {
-        if (same_image(c->tex[i]->words, words)) {
+        if (same_image(c->core, c->tex[i]->words, words)) {
             return c->tex[i];
         }
     }
@@ -857,7 +1108,7 @@ const SGXTexture *sgx_tex_get(SGXTexCache *c, const uint32_t words[4], char *err
         snprintf(err, errlen, "more than %u textures in one render", TEX_CACHE_MAX);
         return NULL;
     }
-    t = decode_texture(c->mem, c->store, words, err, errlen);
+    t = decode_texture(c, words, err, errlen);
     if (t) {
         c->tex[c->count] = t;
         __atomic_store_n(&c->count, c->count + 1, __ATOMIC_RELEASE);
@@ -888,13 +1139,29 @@ static int wrap_coord(int i, int size, uint32_t mode)
     }
 }
 
-static uint32_t fetch(const SGXTexture *t, uint32_t face, uint32_t level, int x, int y)
+static const uint32_t *fetch_texel(const SGXTexture *t, uint32_t face, uint32_t level, int x, int y)
 {
     uint32_t w = t->width >> level ? t->width >> level : 1, h = t->height >> level ? t->height >> level : 1;
 
     x = wrap_coord(x, (int)w, t->wrap_s);
     y = wrap_coord(y, (int)h, t->wrap_t);
-    return t->data[face][level][(size_t)y * w + (uint32_t)x];
+    return &t->data[face][level][((size_t)y * w + (uint32_t)x) * texel_words(t)];
+}
+
+static uint32_t fetch(const SGXTexture *t, uint32_t face, uint32_t level, int x, int y)
+{
+    return *fetch_texel(t, face, level, x, y);
+}
+
+/* r, g, b and a of a half float texel */
+static void fetch_f16x4(const SGXTexture *t, uint32_t face, uint32_t level, int x, int y, float out[4])
+{
+    uint16_t half[4];
+
+    memcpy(half, fetch_texel(t, face, level, x, y), sizeof(half));
+    for (int c = 0; c < 4; c++) {
+        out[c] = t->lane[c] < 4 ? usse_f16_to_f32(half[t->lane[c]]) : (t->lane[c] == LANE_1 ? 1.0f : 0.0f);
+    }
 }
 
 /* one level's sample: nearest, or bilinear per byte channel */
@@ -904,6 +1171,19 @@ static void sample_level(const SGXTexture *t, uint32_t face, uint32_t level, flo
     uint32_t w = t->width >> level ? t->width >> level : 1, h = t->height >> level ? t->height >> level : 1;
     float fx = s * (float)w, fy = tt * (float)h;
 
+    if (t->format == TEXFMT_F16X4) {
+        float v[4][4], bx = linear ? fx - 0.5f : fx, by = linear ? fy - 0.5f : fy;
+        float px = linear ? bx - floorf(bx) : 0.0f, py = linear ? by - floorf(by) : 0.0f;
+
+        for (int i = 0; i < 4; i++) {
+            fetch_f16x4(t, face, level, (int)floorf(bx) + (linear ? i & 1 : 0), (int)floorf(by) + (linear ? i >> 1 : 0),
+                        v[i]);
+        }
+        for (int c = 0; c < 4; c++) {
+            out[c] = (v[0][c] * (1 - px) + v[1][c] * px) * (1 - py) + (v[2][c] * (1 - px) + v[3][c] * px) * py;
+        }
+        return;
+    }
     if (!linear || !t->filterable) {
         uint32_t v = fetch(t, face, level, (int)floorf(fx), (int)floorf(fy));
 
@@ -1069,6 +1349,18 @@ bool sgx_tex_sample(const SGXTexture *t, const USSESampleRequest *req, uint32_t 
         for (int c = 0; c < 4; c++) {
             c0[c] = c0[c] * (1 - f) + c1[c] * f;
         }
+    }
+    if (req->channels) {
+        for (int c = 0; c < 4; c++) {
+            float v = t->format == TEXFMT_F16X4 ? c0[c] : c0[c] / 255.0f;
+
+            memcpy(&out[c], &v, sizeof(v));
+        }
+        *count = 4;
+        return true;
+    }
+    if (t->format == TEXFMT_F16X4) {
+        return false;  /* its native result was never captured */
     }
     if (!t->filterable) {
         out[0] = raw;

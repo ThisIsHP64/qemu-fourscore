@@ -39,6 +39,16 @@ const char *sgx_pbe_decode(const uint32_t words[4], SGXPbeTarget *t)
     if (!t->bpp) {
         return "pbe pixel format the driver never packs";
     }
+    if (words[2] & SGX_PBE_FRAME_RGBA) {
+        if (t->format == SGX_PBE_BGRA8888) {
+            /* a swap of the two four byte orders is the other one */
+            t->format = words[2] & SGX_PBE_MEMORY_BGRA ? SGX_PBE_RGBA8888 : SGX_PBE_BGRA8888;
+        } else if (!(words[2] & SGX_PBE_MEMORY_BGRA) || t->bpp != 2) {
+            return "pbe pixel format of the sgx543 that is not modelled";
+        } else {
+            t->swap = true;
+        }
+    }
     if (sgx_pbe_is_twiddled(words[2])) {
         t->layout = SGX_PBE_TWIDDLED;
         t->tw_width = 16u << (words[0] >> 28);
@@ -97,6 +107,22 @@ uint32_t sgx_pbe_pack(uint32_t format, uint32_t c)
     default:
         return c;
     }
+}
+
+static uint32_t swap_rb(uint32_t v)
+{
+    return (v & 0xff00ff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
+}
+
+static uint32_t unpack(const SGXPbeTarget *t, uint32_t v)
+{
+    v = sgx_pbe_unpack(t->format, v);
+    return t->swap ? swap_rb(v) : v;
+}
+
+static uint32_t pack(const SGXPbeTarget *t, uint32_t c)
+{
+    return sgx_pbe_pack(t->format, t->swap ? swap_rb(c) : c);
 }
 
 static uint32_t get_pixel(const uint8_t *p, uint32_t bpp)
@@ -166,7 +192,7 @@ static bool span_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t wid
                     }
                 } else {
                     for (uint32_t i = 0; i < n; i++) {
-                        put_pixel(buf + i * t->bpp, t->bpp, sgx_pbe_pack(t->format, row[i]));
+                        put_pixel(buf + i * t->bpp, t->bpp, pack(t, row[i]));
                     }
                     if (!sgx_mem_write(mem, addr, buf, (size_t)n * t->bpp)) {
                         return false;
@@ -177,7 +203,7 @@ static bool span_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t wid
                     return false;
                 }
                 for (uint32_t i = 0; i < n; i++) {
-                    row[i] = sgx_pbe_unpack(t->format, get_pixel(buf + i * t->bpp, t->bpp));
+                    row[i] = unpack(t, get_pixel(buf + i * t->bpp, t->bpp));
                 }
             }
             x += n;
@@ -233,9 +259,9 @@ static bool unit_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t wid
                 }
                 for (uint32_t x = px0; x < px1; x++) {
                     if (store) {
-                        put_pixel(line + (x - tx) * t->bpp, t->bpp, sgx_pbe_pack(t->format, row[x]));
+                        put_pixel(line + (x - tx) * t->bpp, t->bpp, pack(t, row[x]));
                     } else {
-                        row[x] = sgx_pbe_unpack(t->format, get_pixel(line + (x - tx) * t->bpp, t->bpp));
+                        row[x] = unpack(t, get_pixel(line + (x - tx) * t->bpp, t->bpp));
                     }
                 }
             }
@@ -277,9 +303,9 @@ static bool twiddled_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t
                     p = buf + (sgx_twiddle_index(x, y, t->tw_width, t->tw_height) -
                                sgx_twiddle_index(tx, ty, t->tw_width, t->tw_height)) * t->bpp;
                     if (store) {
-                        put_pixel(p, t->bpp, sgx_pbe_pack(t->format, pixels[(size_t)y * width + x]));
+                        put_pixel(p, t->bpp, pack(t, pixels[(size_t)y * width + x]));
                     } else {
-                        pixels[(size_t)y * width + x] = sgx_pbe_unpack(t->format, get_pixel(p, t->bpp));
+                        pixels[(size_t)y * width + x] = unpack(t, get_pixel(p, t->bpp));
                     }
                 }
             }

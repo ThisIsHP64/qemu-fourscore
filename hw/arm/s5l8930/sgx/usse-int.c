@@ -33,8 +33,18 @@ static bool fetch_color(USSEState *st, Operand op, int32_t offset, int32_t c[4])
         for (int i = 0; i < 3; i++) {
             c[i] = sign_extend_bits(v >> (10 * i) & 0x3ff, 10);
         }
-        /* a 32 bit register has no room for alpha and reads channel 0 there; an internal register keeps one */
-        c[3] = alpha ? *alpha : c[0];
+        if (alpha) {
+            c[3] = *alpha;
+        } else if (st->usse2) {
+            /* registers are 64 bits wide, so alpha has its place after the 32 bits of rgb: ca's crossfade reads
+             * all of an iterated c10 colour (pa0 and pa1) as one operand */
+            if (!usse_read(st, op, offset + 1, &v)) {
+                return false;
+            }
+            c[3] = sign_extend_bits(v & 0x3ff, 10);
+        } else {
+            c[3] = c[0];  /* a 32 bit register has no room for alpha and reads channel 0 there */
+        }
     } else {
         for (int i = 0; i < 4; i++) {
             c[i] = (int32_t)(v >> (8 * i) & 0xff);
@@ -62,6 +72,13 @@ static bool store_color(USSEState *st, Operand dst, int32_t offset, const int32_
         }
         if (alpha && mask >> 3 & 1) {
             *alpha = (int16_t)clampi(c[3], -512, 511);
+        } else if (st->usse2 && mask >> 3 & 1) {
+            uint32_t next;
+
+            if (!usse_read(st, dst, offset + 1, &next) ||
+                !usse_write(st, dst, offset + 1, (next & ~0x3ffu) | ((uint32_t)clampi(c[3], -512, 511) & 0x3ff))) {
+                return false;
+            }
         } else if (!alpha && (mask & 9) == 8) {
             /* a 32 bit register reads its alpha from channel 0, so an alpha only write lands there: lowp
              * `v.a * b.a - c.a` is `sopwm pa0, pa0, sa6 [mask=8]` then a sop3 taking alpha from pa0 */
@@ -133,9 +150,9 @@ static bool sop2_factor(uint32_t sel, bool comp, int32_t s1c, int32_t s2c, int32
 /* hw 10: sop2. rgb = (s1 * c1) cop (s2 * c2), alpha = (s1a * a1) aop (s2a * a2) */
 USSEStatus usse_exec_sop2(USSEState *st, uint64_t w)
 {
-    Operand dst = usse_format_c10(st, usse_decode_dst(w, true));
-    Operand src1 = usse_format_c10(st, usse_decode_src(w, 1, true));
-    Operand src2 = usse_format_c10(st, usse_decode_src(w, 2, true));
+    Operand dst = usse_format_c10(st, usse_operand_dst(st, w, true));
+    Operand src1 = usse_format_c10(st, usse_operand_src(st, w, 1, true));
+    Operand src2 = usse_format_c10(st, usse_operand_src(st, w, 2, true));
     uint32_t c1 = (uint32_t)(BITS(w, 38, 40) | BITS(w, 56, 56) << 3);
     uint32_t c2 = (uint32_t)(BITS(w, 35, 37) | BITS(w, 47, 47) << 3);
     uint32_t a1 = (uint32_t)(BITS(w, 52, 53) | BITS(w, 43, 43) << 2);
@@ -200,13 +217,14 @@ USSEStatus usse_exec_sopwm(USSEState *st, uint64_t w)
 {
     static const uint32_t map[8] = { 0, 5, 1, 3, 8, 8, 2, 4 };  /* to the sop2_factor numbering */
     /* h19 extends the dst bank as in every fixed point class: glprobe case 41's `sopwm i0, i1, i0` writes i0 */
-    Operand dst = usse_format_c10(st, usse_decode_dst(w, true));
-    Operand src1 = usse_format_c10(st, usse_decode_src(w, 1, true));
-    Operand src2 = usse_format_c10(st, usse_decode_src(w, 2, true));
+    Operand dst = usse_format_c10(st, usse_operand_dst(st, w, true));
+    Operand src1 = usse_format_c10(st, usse_operand_src(st, w, 1, true));
+    Operand src2 = usse_format_c10(st, usse_operand_src(st, w, 2, true));
     uint32_t c1 = (uint32_t)(BITS(w, 38, 40) | BITS(w, 56, 56) << 3);
     uint32_t c2 = (uint32_t)(BITS(w, 35, 37) | BITS(w, 47, 47) << 3);
     uint32_t cop = HI(w, 20, 21), aop = HI(w, 9, 10);
-    uint32_t mask = H1(w, 12) | H1(w, 13) << 1 | H1(w, 14) << 2 | H1(w, 11) << 3;
+    /* usse2 keeps the mask in channel order */
+    uint32_t mask = st->usse2 ? HI(w, 11, 14) : H1(w, 12) | H1(w, 13) << 1 | H1(w, 14) << 2 | H1(w, 11) << 3;
     int32_t s1[4], s2[4], out[4];
 
     if (!usse_pred2(st, HI(w, 25, 26))) {
@@ -276,10 +294,10 @@ static int32_t sop3_factor(uint32_t sel, bool comp, const int32_t s0[4], const i
  */
 USSEStatus usse_exec_sop3(USSEState *st, uint64_t w)
 {
-    Operand dst = usse_format_c10(st, usse_decode_dst(w, true));
+    Operand dst = usse_format_c10(st, usse_operand_dst(st, w, true));
     Operand src0 = usse_format_c10(st, usse_decode_src0(w, -1));
-    Operand src1 = usse_format_c10(st, usse_decode_src(w, 1, true));
-    Operand src2 = usse_format_c10(st, usse_decode_src(w, 2, true));
+    Operand src1 = usse_format_c10(st, usse_operand_src(st, w, 1, true));
+    Operand src2 = usse_format_c10(st, usse_operand_src(st, w, 2, true));
     uint32_t c1 = (uint32_t)(BITS(w, 38, 40) | BITS(w, 56, 56) << 3);
     uint32_t c2 = (uint32_t)(BITS(w, 35, 37) | BITS(w, 47, 47) << 3);
     uint32_t form = H1(w, 21) << 1 | H1(w, 10);
@@ -397,10 +415,10 @@ static void note_unverified_ima8(uint64_t w, Operand src1)
  */
 USSEStatus usse_exec_ima8(USSEState *st, uint64_t w)
 {
-    Operand dst = usse_format_c10(st, usse_decode_dst(w, true));
+    Operand dst = usse_format_c10(st, usse_operand_dst(st, w, true));
     Operand src0 = usse_format_c10(st, usse_decode_src0(w, -1));
-    Operand src1 = usse_format_c10(st, usse_decode_src(w, 1, true));
-    Operand src2 = usse_format_c10(st, usse_decode_src(w, 2, true));
+    Operand src1 = usse_format_c10(st, usse_operand_src(st, w, 1, true));
+    Operand src2 = usse_format_c10(st, usse_operand_src(st, w, 2, true));
     Repeat rep = { .count = HI(w, 12, 14) + 1, .mask = 0xffff, .moe = true };
 
     /*
@@ -488,11 +506,14 @@ static int32_t ima16_value(uint32_t v, uint32_t fmt, bool hi, bool sgn, bool imm
 /* hw 14: ima16, dst = src0 * src1 + src2 in 16 bits */
 USSEStatus usse_exec_ima16(USSEState *st, uint64_t w)
 {
-    Operand dst = usse_decode_dst(w, true), src0 = usse_decode_src0(w, -1);
-    Operand src1 = usse_decode_src(w, 1, true), src2 = usse_decode_src(w, 2, true);
+    Operand dst = usse_operand_dst(st, w, true), src0 = usse_decode_src0(w, -1);
+    Operand src1 = usse_operand_src(st, w, 1, true), src2 = usse_operand_src(st, w, 2, true);
     bool sgn = H1(w, 11), sat = H1(w, 10);
     Repeat rep = { .count = HI(w, 12, 14) + 1, .mask = 0xffff, .moe = true };
 
+    if (st->usse2 && (H1(w, 24) || HI(w, 3, 4))) {
+        return USSE_ERR_UNSUPPORTED;  /* usse2's absolute value and or shift forms */
+    }
     if (!usse_pred2(st, HI(w, 25, 26))) {
         return USSE_OK;
     }
@@ -528,8 +549,8 @@ USSEStatus usse_exec_ima16(USSEState *st, uint64_t w)
  * out through an internal register */
 USSEStatus usse_exec_imae(USSEState *st, uint64_t w)
 {
-    Operand dst = usse_decode_dst(w, true), src0 = usse_decode_src0(w, -1);
-    Operand src1 = usse_decode_src(w, 1, true), src2 = usse_decode_src(w, 2, true);
+    Operand dst = usse_operand_dst(st, w, true), src0 = usse_decode_src0(w, -1);
+    Operand src1 = usse_operand_src(st, w, 1, true), src2 = usse_operand_src(st, w, 2, true);
     bool sgn = H1(w, 11), sat = H1(w, 10);
     uint32_t t2 = HI(w, 6, 7), ci = INTERNAL_BASE + H1(w, 15);
     Repeat rep = { .count = HI(w, 12, 14) + 1, .mask = 0xffff, .moe = true };
@@ -584,9 +605,9 @@ USSEStatus usse_exec_imae(USSEState *st, uint64_t w)
  * x8), into every channel; the alpha term of the coissued forms is a1 * s1a + a2 * s2a */
 USSEStatus usse_exec_dot(USSEState *st, uint64_t w)
 {
-    Operand dst = usse_format_c10(st, usse_decode_dst(w, true));
-    Operand src1 = usse_format_c10(st, usse_decode_src(w, 1, true));
-    Operand src2 = usse_format_c10(st, usse_decode_src(w, 2, true));
+    Operand dst = usse_format_c10(st, usse_operand_dst(st, w, true));
+    Operand src1 = usse_format_c10(st, usse_operand_src(st, w, 1, true));
+    Operand src2 = usse_format_c10(st, usse_operand_src(st, w, 2, true));
     bool dot4 = H1(w, 24);
     uint32_t a1 = HI(w, 20, 21), a2 = HI(w, 9, 10);
     Repeat rep = { .count = HI(w, 12, 14) + 1, .mask = 0xffff, .moe = true };
@@ -631,16 +652,16 @@ USSEStatus usse_exec_dot(USSEState *st, uint64_t w)
 /* hw 1a ima32: dst = low 32 bits of src0 * src1 + src2; the high word optionally into i0-i2 */
 USSEStatus usse_exec_ima32(USSEState *st, uint64_t w)
 {
-    Operand dst = usse_decode_dst(w, true), src0 = usse_decode_src0(w, 15);
-    Operand src1 = usse_decode_src(w, 1, true), src2 = usse_decode_src(w, 2, true);
+    Operand dst = usse_operand_dst(st, w, true), src0 = usse_decode_src0(w, 15);
+    Operand src1 = usse_operand_src(st, w, 1, true), src2 = usse_operand_src(st, w, 2, true);
     bool sgn = H1(w, 9);
     uint32_t hi = HI(w, 4, 6), cin = HI(w, 10, 11);
     Repeat rep = { .count = HI(w, 12, 14) + 1, .mask = 0xffff, .moe = true };
 
-    if (H1(w, 20)) {
+    if (H1(w, 20) || (st->usse2 && H1(w, 21))) {
         return USSE_ERR_UNSUPPORTED;  /* op1adrc: not emitted for this family, operation unknown */
     }
-    if (!usse_pred2(st, HI(w, 25, 26))) {
+    if (!(st->usse2 ? usse_pred3(st, HI(w, 24, 26)) : usse_pred2(st, HI(w, 25, 26)))) {
         return USSE_OK;
     }
     if (dst.bank == BANK_BAD || src1.bank == BANK_BAD || src2.bank == BANK_BAD) {

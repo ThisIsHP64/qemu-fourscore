@@ -4,6 +4,7 @@
  */
 #include "qemu/osdep.h"
 #include "../../hw/arm/s5l8930/sgx/job.h"
+#include "../../hw/arm/s5l8930/sgx/pbe.h"
 
 #define PACKET 0x8480e080u
 #define CMD    0x84834000u
@@ -136,6 +137,97 @@ static void test_wrong_code_base(void)
     g_assert_false(sgx_job_from_packet(&mem, PACKET, regs, &job));
 }
 
+/* the same for the sgx543, from a render of ios 7's setup */
+#define PACKET_543  0x84810200u
+#define DETAILS_543 0x848dc000u
+#define PDS_543     0x98044000u
+#define CODE_543    0x94012000u
+
+static const uint32_t packet543_details[] = { DETAILS_543 };
+static const uint32_t packet543_vdm[] = { 0x90008000 };
+static const uint32_t details543_depth[] = { 0x3f800000 };
+static const uint32_t details543_event[] = { PDS_543, 5 };
+static const uint32_t pixel_event_543[84] = {
+    0x00003282, 0x00000000, 0x00003482, 0x00000000, 0x00003202, 0x00000000, 0x00000000, 0xffff0000,
+    0x000000ff, 0x0000ff00, 0x000000ff, 0x0000ff00, 0x00000100, 0x00020000, 0xfffeffff, 0x00000000,
+    0x00030000, 0x00000000, 0x00000000, 0x00000000, 0x9380000c, 0xcf800630, 0xcf800870, 0xf7700070,
+    0xcf086070, 0xc7606030, 0xcf800a70, 0xf7700070, 0xcf0a6070, 0xc7606030, 0x07600b05, 0xaf000000,
+    0x94800014, 0xcf0c8270, 0x8700c100, 0xcf800c70, 0xc70e6070, 0x100010e0, 0x07018185, 0xaf000000,
+    0x07041185, 0xaf000000,
+};
+static const uint32_t task543_a[] = { 0x00000000, 0xfa440700, 0x00000000, 0xf8348000 };
+static const uint32_t task543_b[] = {
+    0x00000000, 0xfa440700, 0x00000000, 0xfca00000, 0x00200000, 0xfca00000, 0x81200000, 0xfb260000,
+};
+static const uint32_t task543_eot[] = {
+    0x00000000, 0xfa440700, 0x00110000, 0xfca00000, 0x00200000, 0xfca38000, 0x004001ff, 0xfca00000,
+    0x00600000, 0xfca00000, 0x00800000, 0xfca00000, 0x00a6f27f, 0xfca00020, 0x01200082, 0xfb240000,
+};
+
+static const Region all_543[] = {
+    R(CODE_543 + 0x1a40, task543_eot), R(PACKET_543 + SGX543_PACKET_DETAILS_WORD, packet543_details),
+    R(PACKET_543 + SGX543_PACKET_VDM_WORD, packet543_vdm), R(DETAILS_543 + SGX543_DETAILS_BG_DEPTH, details543_depth),
+    R(DETAILS_543 + SGX543_DETAILS_PIXEL_EVENT, details543_event), R(PDS_543, pixel_event_543),
+    R(CODE_543 + 0x1900, task543_a), R(CODE_543 + 0x1940, task543_b),
+};
+
+static void test_543_capture_render(void)
+{
+    Fake f = { all_543, ARRAY_SIZE(all_543) };
+    SGXMem mem = { .opaque = &f, .read = fake_read };
+    uint32_t regs[SGX_CODE_BASES] = { 0 };
+    SGXRenderJob job;
+    const char *why;
+
+    regs[2] = CODE_543 >> 6;
+    g_assert_true(sgx543_job_from_packet(&mem, PACKET_543, regs, &job, &why));
+    g_assert_cmpint(job.core, ==, SGX_CORE_543);
+    g_assert_cmphex(job.vdm_start, ==, 0x90008000);
+    g_assert_cmphex(job.pbe[3], ==, 0xe0000000);
+    g_assert_cmpuint(sgx_job_width(&job), ==, 640);
+    g_assert_cmpuint(sgx_job_height(&job), ==, 1136);
+    g_assert_cmpuint(sgx_pbe_pitch(job.pbe[2]), ==, 1024);
+    g_assert_cmpfloat(job.zls.bg_depth, ==, 1.0f);
+
+    /* the end of tile task unmapped, then each other block */
+    for (uint32_t skip = 0; skip < 6; skip++) {
+        Region some[ARRAY_SIZE(all_543)];
+
+        memcpy(some, all_543, sizeof(some));
+        some[skip].count = 0;
+        f.regions = some;
+        why = NULL;
+        g_assert_false(sgx543_job_from_packet(&mem, PACKET_543, regs, &job, &why));
+        g_assert_nonnull(why);
+    }
+}
+
+static void test_543_end_of_tile_words(void)
+{
+    static const uint32_t swap_chain[SGX543_PBE_WORDS] = { 0x00110000, 0xe0000000, 0x1ff, 0, 0, 0x0046f27f };
+    static const uint32_t offscreen[SGX543_PBE_WORDS] = { 0x04010000, 0x98201000, 0x13f, 0, 0, 0x0003f27f };
+    uint32_t words[SGX543_PBE_WORDS], pbe[4];
+
+    g_assert_null(sgx543_convert_pbe(swap_chain, pbe));
+    g_assert_cmphex(pbe[2] & (SGX_PBE_FRAME_RGBA | SGX_PBE_MEMORY_BGRA), ==,
+                    SGX_PBE_FRAME_RGBA | SGX_PBE_MEMORY_BGRA);
+    g_assert_false(sgx_pbe_is_blocked(pbe[2]));
+    g_assert_null(sgx543_convert_pbe(offscreen, pbe));
+    g_assert_cmphex(pbe[2] & (SGX_PBE_FRAME_RGBA | SGX_PBE_MEMORY_BGRA), ==, SGX_PBE_FRAME_RGBA);
+    g_assert_true(sgx_pbe_is_blocked(pbe[2]));
+    g_assert_cmpuint(sgx_pbe_pitch(pbe[2]), ==, 640);
+
+    /* a format bit, a fourth word and a pitch never captured, and no target */
+    for (int i = 0; i < 4; i++) {
+        memcpy(words, swap_chain, sizeof(words));
+        words[0] |= i == 0 ? 1u << 17 : 0;
+        words[3] |= i == 1 ? 1 : 0;
+        words[2] |= i == 2 ? 0x400 : 0;
+        words[1] = i == 3 ? 0 : words[1];
+        g_assert_nonnull(sgx543_convert_pbe(words, pbe));
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -143,5 +235,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/job/missing-command-block", test_missing_command_block);
     g_test_add_func("/sgx/job/end-of-tile-not-mapped", test_end_of_tile_program_not_mapped);
     g_test_add_func("/sgx/job/wrong-code-base", test_wrong_code_base);
+    g_test_add_func("/sgx/job/543-capture-render", test_543_capture_render);
+    g_test_add_func("/sgx/job/543-end-of-tile-words", test_543_end_of_tile_words);
     return g_test_run();
 }

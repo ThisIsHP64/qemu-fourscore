@@ -39,6 +39,13 @@ enum {
     SGX_PBE_RAW32 = 0xb,      /* float and half float chunks: the fragment's dword is stored as it is */
 };
 
+/*
+ * word 2 bits no driver sets, for the converted words of an sgx543: its frame has red in byte 0, and memory has blue
+ * there when its b20 is set
+ */
+#define SGX_PBE_FRAME_RGBA 0x1u
+#define SGX_PBE_MEMORY_BGRA 0x2u
+
 /* tiled is the layout a linear target takes in a bif tiled range, for callers that see memory raw */
 enum { SGX_PBE_LINEAR = 0, SGX_PBE_BLOCKED = 1, SGX_PBE_TWIDDLED = 2, SGX_PBE_TILED = 3 };
 
@@ -50,6 +57,7 @@ typedef struct SGXPbeTarget {
     uint32_t pitch;           /* row length in pixels of linear, tiled and blocked targets */
     uint32_t tw_width, tw_height;  /* the power of two size of a twiddled target */
     uint32_t bpp;
+    bool swap;                /* red and blue swap places between the frame and format's own order */
     uint32_t rotation;        /* word 3 b0-1, quarter turns of the frame in memory */
 } SGXPbeTarget;
 

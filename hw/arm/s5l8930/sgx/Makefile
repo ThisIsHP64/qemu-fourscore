@@ -1,8 +1,9 @@
 # offline replay tool, built on its own with gcc (no qemu dependencies)
 # make VULKAN=1 adds the gpu pixel stage (needs vulkan and shaderc through pkg-config, and python3)
 CFLAGS ?= -std=gnu11 -Wall -Wextra -O2 -g
-SRCS = sgx-replay.c render.c zls.c job.c xfer.c bif.c vdm.c vertex.c tsp.c isp.c tex.c pbe.c pds-exec.c usse-decode.c usse-alu.c usse-int.c usse-flow.c
-HDRS = render.h job.h bif.h render-internal.h tex.h twiddle.h pbe.h sgx-mem.h pds-exec.h usse-exec.h usse-internal.h
+SRCS = sgx-replay.c render.c zls.c job.c xfer.c bif.c vdm.c vertex.c tsp.c isp.c tex.c pbe.c pds-exec.c usse-decode.c usse-alu.c usse-int.c usse-flow.c \
+       usse2-decode.c usse2-alu.c usse2-data.c
+HDRS = render.h job.h bif.h render-internal.h tex.h twiddle.h pbe.h sgx-mem.h pds-exec.h usse-exec.h usse-internal.h usse2-internal.h sgx-core.h
 LIBS = -lm -lpthread
 GLSL = vk/glsl/usse-core.glsl vk/glsl/usse-alu.glsl vk/glsl/usse-int.glsl vk/glsl/usse-flow.glsl \
        vk/glsl/raster-head.glsl vk/glsl/raster-tsp.glsl vk/glsl/raster-main.glsl

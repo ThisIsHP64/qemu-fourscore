@@ -36,13 +36,17 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qapi/error.h"
 #include "migration/vmstate.h"
 #include "hw/arm/s5l8930/sgx-mmu.h"
 #include "hw/arm/s5l8950/sgx543.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "../s5l8930/sgx/job.h"
+#include "../s5l8930/sgx/tex.h"
 
 #define BANK_BROADCAST          0
 #define BANK_MASTER             1
@@ -140,6 +144,14 @@ static const SGX543Layout sgx543_layouts[] = {
 #define RENDER_DETAILS          0x50
 /* the driver splits some renders into several packets and gives each the stamp of the whole */
 #define RENDER_FLAG_LAST        (1u << 1)
+
+/* the largest frame the renderer accepts (the panel is 640 x 1136) and how many failures are logged */
+#define SGX_RENDER_MAX_DIM      2048u
+#define SGX_RENDER_LOG_LIMIT    8
+/* a render this long (microseconds) is logged with where its time went */
+#define SGX_SLOW_RENDER_US      100000
+/* decoded texture bytes kept between renders: a few screens of full size layers */
+#define SGX_TEX_STORE_LIMIT     (256u << 20)
 
 typedef enum SGX543ItemType {
     ITEM_JOB,    /* a kick for one queue */
@@ -274,6 +286,83 @@ static void sgx_capture_packet(S5L8950SGXState *s, const SGX543Channel *ch, uint
     }
 }
 
+typedef struct SGX543MemContext {
+    uint32_t pd;
+    uint64_t tlb[SGX_TLB_ENTRIES];
+} SGX543MemContext;
+
+static bool sgx_mem_read_cb(void *opaque, uint32_t dva, void *buf, size_t len)
+{
+    SGX543MemContext *c = opaque;
+
+    return len <= UINT32_MAX && sgx_mmu_read(c->pd, c->tlb, dva, buf, len) == len;
+}
+
+static bool sgx_mem_write_cb(void *opaque, uint32_t dva, const void *buf, size_t len)
+{
+    SGX543MemContext *c = opaque;
+
+    return len <= UINT32_MAX && sgx_mmu_write(c->pd, c->tlb, dva, buf, len) == len;
+}
+
+static void sgx_render_failed(S5L8950SGXState *s, const char *why)
+{
+    /* a broken scene repeats every frame, so only the first few are worth a log line */
+    if (++s->render_errors <= SGX_RENDER_LOG_LIMIT) {
+        qemu_log_mask(LOG_GUEST_ERROR, "s5l8950-sgx543: render %u: %s\n", s->renders, why);
+    }
+}
+
+/*
+ * draws a render into its target surface. the job completes either way: a packet that cannot be drawn only costs
+ * the picture, never the guest's stamps
+ */
+static void sgx_render_packet(S5L8950SGXState *s, const SGX543Channel *ch, uint32_t packet)
+{
+    SGX543MemContext ctx = { .pd = ch->pd };
+    SGXMem mem = { .opaque = &ctx, .read = sgx_mem_read_cb, .write = sgx_mem_write_cb };
+    uint32_t bases[SGX_CODE_BASES];
+    SGXRenderJob job;
+    SGXRenderStats stats;
+    const char *why;
+    bool ended, ok;
+    int64_t us = g_get_monotonic_time();
+
+    /* the driver sets these while it starts the microkernel, before any job */
+    for (int i = 0; i < SGX_CODE_BASES; i++) {
+        bases[i] = qatomic_read(sgx_core0(s, SGX_USE_CODE_BASE0 + 4 * i));
+    }
+    if (!sgx543_job_from_packet(&mem, packet, bases, &job, &why)) {
+        sgx_render_failed(s, why);
+        return;
+    }
+    for (int i = 0; i < SGX_BIF_TILES; i++) {
+        job.bif[i] = qatomic_read(sgx_core0(s, SGX_BIF_TILE0_REG + 4 * i));
+    }
+    job.threads = s->render_threads;
+    job.texstore = s->texstore;
+    if (sgx_job_frame_width(&job) > SGX_RENDER_MAX_DIM || sgx_job_frame_height(&job) > SGX_RENDER_MAX_DIM) {
+        sgx_render_failed(s, "implausible frame size");
+        return;
+    }
+    ok = sgx_job_execute(&job, &mem, &stats, &ended, &why);
+    s->draws += stats.draws;
+    s->draws_skipped += stats.skipped_draws;
+    if (!ok) {
+        sgx_render_failed(s, why);
+    } else if (!ended || stats.errors) {
+        sgx_render_failed(s, stats.errors ? stats.last_error : "vdm stream not walked to its end");
+    }
+    us = g_get_monotonic_time() - us;
+    s->render_us += us;
+    if (us >= SGX_SLOW_RENDER_US && s->slow_renders++ < SGX_RENDER_LOG_LIMIT) {
+        info_report("s5l8950-sgx543: render %u took %" PRId64 " ms on a %ux%u target: front %" PRIu64 " pixel %" PRIu64
+                    " io %" PRIu64 " ms; %u draws, %u pixels", s->renders, us / 1000, sgx_job_frame_width(&job),
+                    sgx_job_frame_height(&job), stats.front_us / 1000, stats.pixel_us / 1000, stats.io_us / 1000,
+                    stats.draws, stats.pixels);
+    }
+}
+
 /* false when the packet has to wait */
 static bool sgx_run_packet(S5L8950SGXState *s, const SGX543Channel *ch, const SGX543Layout *layout, uint32_t packet,
                            uint32_t size)
@@ -295,6 +384,9 @@ static bool sgx_run_packet(S5L8950SGXState *s, const SGX543Channel *ch, const SG
     }
     s->renders++;
     sgx_capture_packet(s, ch, packet, size);
+    if (s->render) {
+        sgx_render_packet(s, ch, packet);
+    }
     if (sgx_mmu_load(ch->pd, packet + RENDER_FLAGS, &flags) && (flags & RENDER_FLAG_LAST) &&
         sgx_mmu_load(ch->pd, packet + layout->stamp_flag, &has_stamp) && (has_stamp & 1)) {
         sgx_write_stamp(s, ch->pd, packet + layout->stamp, "geometry");
@@ -703,6 +795,11 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->stamps = 0;
     s->bad_packets = 0;
     s->blocked = 0;
+    s->render_errors = 0;
+    s->slow_renders = 0;
+    s->draws = 0;
+    s->draws_skipped = 0;
+    s->render_us = 0;
 }
 
 static void sgx_reset_exit(Object *obj, ResetType type)
@@ -726,6 +823,10 @@ static void sgx_init(Object *obj)
     object_property_add_uint32_ptr(obj, "bad-packets", &s->bad_packets, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "blocked", &s->blocked, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "jobs-pending", &s->jobs_pending, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "render-errors", &s->render_errors, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "draws", &s->draws, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "draws-skipped", &s->draws_skipped, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "render-us", &s->render_us, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "dump-next", &s->dump_next, OBJ_PROP_FLAG_READWRITE);
 }
 
@@ -733,6 +834,13 @@ static void sgx_realize(DeviceState *dev, Error **errp)
 {
     S5L8950SGXState *s = S5L8950_SGX(dev);
 
+    if (s->render) {
+        s->texstore = sgx_tex_store_new(SGX_TEX_STORE_LIMIT);
+        if (!s->texstore) {
+            error_setg(errp, "s5l8950-sgx543: out of memory");
+            return;
+        }
+    }
     if (s->render_async) {
         sgx_worker_start(&s->worker, dev, sgx_run_item, sgx_items_finished, s);
     }
@@ -744,6 +852,8 @@ static void sgx_unrealize(DeviceState *dev)
 
     sgx_worker_stop(&s->worker);
     sgx_dump_close(&s->dump);
+    sgx_tex_store_free(s->texstore);
+    s->texstore = NULL;
 }
 
 /* a snapshot holds no queue, so every item has run before the state is taken */
@@ -802,6 +912,9 @@ static const VMStateDescription sgx_vmstate = {
 };
 
 static const Property sgx_properties[] = {
+    DEFINE_PROP_BOOL("render", S5L8950SGXState, render, true),
+    /* host threads for the pixel stage, 0 for one per cpu */
+    DEFINE_PROP_UINT32("render-threads", S5L8950SGXState, render_threads, 0),
     DEFINE_PROP_BOOL("render-async", S5L8950SGXState, render_async, true),
     DEFINE_PROP_STRING("dump", S5L8950SGXState, dump.path),
     DEFINE_PROP_UINT32("dump-depth", S5L8950SGXState, dump.depth, 2),

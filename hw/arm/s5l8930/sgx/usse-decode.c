@@ -276,7 +276,8 @@ static uint32_t special_register(const USSEState *st, uint32_t n)
 
 static int64_t register_index(const USSEState *st, Operand op, int32_t offset)
 {
-    return (int64_t)op.num + offset + (op.idx ? st->idx[op.idx - 1] : 0);
+    /* an usse2 index counts 64 bit registers */
+    return (int64_t)op.num + offset + (op.idx ? (int64_t)st->idx[op.idx - 1] << st->usse2 : 0);
 }
 
 int16_t *usse_c10_alpha(USSEState *st, Operand op, int32_t offset)
@@ -296,12 +297,19 @@ bool usse_read(USSEState *st, Operand op, int32_t offset, uint32_t *out)
 
     switch (op.bank) {
     case BANK_C:
+        if (st->usse2) {
+            *out = usse2_constant(op.num);  /* a constant stays put under a repeat */
+            return true;
+        }
         if (n < 0 || n >= 64) {
             return false;
         }
         *out = hw_constant((uint32_t)n);
         return true;
     case BANK_G:
+        if (st->usse2 && n != SPECIAL_FACING) {
+            return false;  /* what the other special registers of the sgx543 hold is not known */
+        }
         *out = special_register(st, (uint32_t)n);
         return true;
     case BANK_IMM:

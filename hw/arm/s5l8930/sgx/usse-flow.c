@@ -2,7 +2,7 @@
  * usse control flow, memory, texture sampling and the run loops, see usse-exec.h
  */
 #include <stdlib.h>
-#include "usse-internal.h"
+#include "usse2-internal.h"
 #if defined(__SSE__)
 #include <xmmintrin.h>
 #endif
@@ -52,6 +52,31 @@ bool usse_insn_is_end(uint64_t w)
     }
 }
 
+/* usse2 moved the vector classes, whose bit 50 is an operand field in most of them */
+bool usse2_insn_is_end(uint64_t w)
+{
+    switch (HI(w, 27, 31)) {
+    case 0x00:
+    case 0x01:
+    case 0x02:
+    case 0x04:
+    case 0x05:
+        return false;
+    case 0x03:
+    case 0x06:
+        return H1(w, 18);
+    case 0x07:
+        return H1(w, 18) && !HI(w, 14, 15);  /* a conditional move extends a bank with it */
+    default:
+        return usse_insn_is_end(w);
+    }
+}
+
+static bool insn_is_end(bool usse2, uint64_t w)
+{
+    return usse2 ? usse2_insn_is_end(w) : usse_insn_is_end(w);
+}
+
 /* the absolute instruction index a ba or phas.i names, counted from the task's code base */
 static uint32_t absolute_target(uint32_t code_base, uint64_t w)
 {
@@ -94,22 +119,23 @@ static bool visit_add(Visit *v, uint32_t addr, uint64_t word, bool *was_new)
  * point of a call), later phases (phas.i) and the straight line code up to each end. the program is the
  * window between the lowest and highest reachable instruction, unreachable slots hold zero
  */
-/* derivatives (hw 04) and smp (hw 1c) read the other lanes of the quad */
-static bool quad_aware(uint64_t w)
+/* derivatives (hw 04, usse2's hw 01 and 02) and smp (hw 1c) read the other lanes of the quad */
+static bool quad_aware(bool usse2, uint64_t w)
 {
     uint32_t op = HI(w, 27, 31);
 
-    return op == 0x04 || op == 0x1c;
+    return op == 0x1c || (usse2 ? usse2_is_deriv(w) : op == 0x04);
 }
 
-USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code_base, uint32_t entry_va,
-                             uint32_t phase_va)
+USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, bool usse2, uint32_t code_base,
+                             uint32_t entry_va, uint32_t phase_va)
 {
     Visit *v = calloc(1, sizeof(*v));
     uint32_t *work = malloc(USSE_MAX_INSNS * sizeof(uint32_t)), nwork = 0;
     uint32_t lo = entry_va, hi = entry_va;
     USSEStatus status = USSE_OK;
 
+    prog->usse2 = usse2;
     prog->count = 0;
     if (!v || !work) {
         free(v);
@@ -142,7 +168,7 @@ USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code
             hi = addr > hi ? addr : hi;
 
             uint32_t op = HI(w, 27, 31), group = HI(w, 20, 22);
-            bool fall = !usse_insn_is_end(w);
+            bool fall = !insn_is_end(usse2, w);
 
             if (op == 0x1f && group == 0) {
                 uint32_t flow = HI(w, 6, 8);
@@ -191,7 +217,7 @@ USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, uint32_t code
     for (uint32_t i = 0; i < VISIT_SLOTS; i++) {
         if (v->used[i]) {
             prog->insn[(v->addr[i] - lo) / 8] = v->word[i];
-            prog->quad_ops |= quad_aware(v->word[i]);
+            prog->quad_ops |= quad_aware(usse2, v->word[i]);
             prog->mem_stores |= (v->word[i] >> 59) == 0x1e;
         }
     }
@@ -252,6 +278,31 @@ static bool alpha_test(uint32_t func, uint32_t a, uint32_t ref)
     }
 }
 
+/* usse2's emit.t0 sends three 64 bit operands, so an end of tile program hands over six words at once */
+static USSEStatus log_emit2(USSEState *st, uint64_t w)
+{
+    VecOperand src[3] = {
+        usse2_src0(LO(w, 14, 20), H1(w, 2), H1(w, 19), true, 8, VF_F32),
+        usse2_src12(LO(w, 7, 13), LO(w, 30, 31), H1(w, 17), true, 8, VF_F32),
+        usse2_src12(LO(w, 0, 6), LO(w, 28, 29), H1(w, 16), true, 8, VF_F32),
+    };
+
+    if (st->emit_word_count + 6 > USSE_EMIT_LOG) {
+        return USSE_OK;
+    }
+    for (uint32_t i = 0; i < 6; i++) {
+        uint32_t *out = &st->emit_words[st->emit_word_count + i];
+
+        if (src[i / 2].bank == BANK_IMM) {
+            *out = i & 1 ? 0 : src[i / 2].num;
+        } else if (!usse2_read_bits(st, &src[i / 2], 0, i & 1, out)) {
+            return USSE_ERR_REGISTER;
+        }
+    }
+    st->emit_word_count += 6;
+    return USSE_OK;
+}
+
 /* hw 1f: the special class. next is the index of the instruction to run after this one */
 static USSEStatus exec_special(USSEState *st, const USSEProgram *prog, uint64_t w, uint32_t *next)
 {
@@ -262,6 +313,9 @@ static USSEStatus exec_special(USSEState *st, const USSEProgram *prog, uint64_t 
 
         if (flow == 5 || (flow == 0 && H1(w, 19))) {
             return USSE_OK;  /* nop, op0x98 */
+        }
+        if (st->usse2 && flow <= 1 && LO(w, 20, 21)) {
+            return USSE_ERR_UNSUPPORTED;  /* branches on any or all lanes of the quad */
         }
         if (!usse_pred3(st, op)) {
             return USSE_OK;
@@ -284,14 +338,14 @@ static USSEStatus exec_special(USSEState *st, const USSEProgram *prog, uint64_t 
         case 3: {
             uint32_t v;
 
-            if (!usse_read(st, usse_decode_src(w, 1, true), 0, &v)) {
+            if (!usse_read(st, usse_operand_src(st, w, 1, true), 0, &v)) {
                 return USSE_ERR_REGISTER;
             }
             st->link = v;
             return USSE_OK;
         }
         case 4:
-            return usse_write(st, usse_decode_dst(w, false), 0, st->link) ? USSE_OK : USSE_ERR_REGISTER;
+            return usse_write(st, usse_operand_dst(st, w, false), 0, st->link) ? USSE_OK : USSE_ERR_REGISTER;
         default:
             return USSE_ERR_UNSUPPORTED;
         }
@@ -348,11 +402,14 @@ static USSEStatus exec_special(USSEState *st, const USSEProgram *prog, uint64_t 
         case 3:  /* emit: the caller reads the outputs after the run */
             st->emits++;
             st->last_emit_target = HI(w, 14, 15);
+            if (st->usse2) {
+                return st->last_emit_target == 0 ? log_emit2(st, w) : USSE_OK;
+            }
             if (st->last_emit_target == 0 && st->emit_word_count + 2 <= USSE_EMIT_LOG) {
                 uint32_t v0, v1;
 
                 if (!usse_read(st, usse_decode_src0(w, 19), 0, &v0) ||
-                    !usse_read(st, usse_decode_src(w, 1, true), 0, &v1)) {
+                    !usse_read(st, usse_operand_src(st, w, 1, true), 0, &v1)) {
                     return USSE_ERR_REGISTER;
                 }
                 st->emit_words[st->emit_word_count++] = v0;
@@ -360,7 +417,7 @@ static USSEStatus exec_special(USSEState *st, const USSEProgram *prog, uint64_t 
             }
             return USSE_OK;
         case 4: {  /* limm */
-            Operand dst = usse_decode_dst(w, true);
+            Operand dst = usse_operand_dst(st, w, true);
             uint32_t imm = LO(w, 0, 20) | HI(w, 4, 8) << 21 | HI(w, 12, 17) << 26;
 
             if (!usse_pred3(st, HI(w, 9, 11))) {
@@ -375,6 +432,14 @@ static USSEStatus exec_special(USSEState *st, const USSEProgram *prog, uint64_t 
             return USSE_ERR_UNSUPPORTED;  /* ldr / str and op0xd6 */
         }
     }
+    if ((group & 3) == 3 && st->usse2) {
+        /* kill: the one form of usse's atst8 slot vita3k knows. depthf and the alpha test are not modelled */
+        if (op == 1 && !HI(w, 11, 19) && HI(w, 2, 8) == 0 && LO(w, 28, 31) == 0xf) {
+            st->killed = usse_pred2(st, HI(w, 9, 10));
+            return USSE_OK;
+        }
+        return USSE_ERR_UNSUPPORTED;
+    }
     if ((group & 3) == 3) {
         switch (op) {
         case 0:
@@ -383,11 +448,11 @@ static USSEStatus exec_special(USSEState *st, const USSEProgram *prog, uint64_t 
             /* atst8: the colour moves to dst; the pixel survives when the PRED2 predicate h9-10 holds and its
              * alpha passes the es1 alpha test packed in src2 (ref8 << 24 | func << 13); h6 writes the
              * result to the predicate in h7-8 */
-            Operand dst = usse_decode_dst(w, false), src = usse_decode_src0(w, 19);
+            Operand dst = usse_operand_dst(st, w, false), src = usse_decode_src0(w, 19);
             uint32_t colour, alpha_word;
             bool pass;
 
-            if (!usse_read(st, src, 0, &colour) || !usse_read(st, usse_decode_src(w, 2, true), 0, &alpha_word)) {
+            if (!usse_read(st, src, 0, &colour) || !usse_read(st, usse_operand_src(st, w, 2, true), 0, &alpha_word)) {
                 return USSE_ERR_REGISTER;
             }
             pass = usse_pred2(st, HI(w, 9, 10)) && alpha_test(alpha_word >> 13, colour >> 24, alpha_word >> 24);
@@ -496,7 +561,7 @@ static Operand ldst_base(uint64_t w)
 USSEStatus usse_exec_ld(USSEState *st, uint64_t w)
 {
     Operand dst = { .bank = H1(w, 7) ? BANK_PA : BANK_R, .num = LO(w, 21, 27) };
-    Operand off = usse_decode_src(w, 1, true);
+    Operand off = usse_operand_src(st, w, 1, true);
     uint32_t am = HI(w, 10, 11), unit = ldst_unit(HI(w, 4, 5)), count = HI(w, 12, 15) + 1, base, o;
 
     if (H1(w, 22)) {
@@ -530,7 +595,7 @@ USSEStatus usse_exec_ld(USSEState *st, uint64_t w)
 /* hw 1e st: base, offset, data (src2) */
 USSEStatus usse_exec_st(USSEState *st, uint64_t w)
 {
-    Operand off = usse_decode_src(w, 1, true), data = usse_decode_src(w, 2, true);
+    Operand off = usse_operand_src(st, w, 1, true), data = usse_operand_src(st, w, 2, true);
     uint32_t am = HI(w, 10, 11), unit = ldst_unit(HI(w, 4, 5)), count = HI(w, 12, 15) + 1, base, o;
 
     if (!usse_pred3(st, HI(w, 24, 26))) {
@@ -730,11 +795,177 @@ USSEStatus usse_exec_smp(USSEState **lanes, uint32_t nlanes, uint64_t w)
     return USSE_OK;
 }
 
+/*
+ * usse2's hw 1c: the same fields, with 64 bit register numbers for the coordinate, the texture words and the lod
+ * source, and gradients as two vectors. the result is the texel's own format, or one float per channel
+ */
+static USSEStatus usse2_exec_smp(USSEState **lanes, uint32_t nlanes, uint64_t w)
+{
+    static const VecFormat coord_format[4] = { VF_F32, VF_F16, VF_C10, VF_O8 };
+    uint32_t dim = HI(w, 10, 11) + 1, lod_mode = HI(w, 8, 9), conv = HI(w, 14, 15), cfmt = HI(w, 3, 4);
+    uint32_t ncomp = dim > 3 ? 3 : dim, cmask = (1u << ncomp) - 1;
+    VecOperand src = usse2_src0(LO(w, 14, 20), H1(w, 2), H1(w, 18), true, 8, coord_format[cfmt]);
+    VecOperand state = usse2_src12(LO(w, 7, 13), LO(w, 30, 31), H1(w, 17), true, 8, VF_F32);
+    VecOperand lod = usse2_src12(LO(w, 0, 6), LO(w, 28, 29), H1(w, 16), true, 8, coord_format[cfmt]);
+    VecOperand dst = usse2_dst(LO(w, 21, 27), H1(w, 7) ? 2 : 0, false, false, 7, conv == 2 ? VF_F16 : VF_F32);
+    float coord[USSE_QUAD][4] = { { 0 } };
+    bool have[USSE_QUAD] = { false };
+
+    /* gather and level queries (h5-6), and the conversion nothing is known to use */
+    if (dim > 3 || conv == 1 || cfmt == 3 || HI(w, 5, 6) || state.bank > BANK_SA || state.internal) {
+        return USSE_ERR_UNSUPPORTED;
+    }
+    for (uint32_t l = 0; l < nlanes; l++) {
+        if (!usse2_read(lanes[l], &src, 0, cmask, coord[lanes[l]->lane & 3])) {
+            return USSE_ERR_REGISTER;
+        }
+        have[lanes[l]->lane & 3] = true;
+    }
+    /* lanes of the quad outside this group (they took another branch) still give their coordinates */
+    for (uint32_t q = 0; q < USSE_QUAD && nlanes; q++) {
+        USSEState *other = lanes[0]->quad[q];
+
+        if (!have[q] && other && usse2_read(other, &src, 0, cmask, coord[q])) {
+            have[q] = true;
+        }
+    }
+    for (uint32_t l = 0; l < nlanes; l++) {
+        USSEState *st = lanes[l];
+        USSESampleRequest req = { .dim = dim, .lod_mode = (int)lod_mode, .channels = conv != 0 };
+        uint32_t out[4] = { 0 }, count = 0, lane = st->lane & 3;
+
+        if (!usse_pred3(st, HI(w, 24, 26))) {
+            continue;
+        }
+        for (uint32_t i = 0; i < 4; i++) {
+            if (!usse2_read_bits(st, &state, 0, i, &req.state[i])) {
+                return USSE_ERR_REGISTER;
+            }
+        }
+        memcpy(req.coord, coord[lane], sizeof(req.coord));
+        if (lod_mode == 1 || lod_mode == 2) {
+            float v[4];
+
+            if (!usse2_read(st, &lod, 0, 1, v)) {
+                return USSE_ERR_REGISTER;
+            }
+            req.lod = v[0];
+        } else if (lod_mode == 3) {
+            float g[4] = { 0 };
+
+            if (ncomp != 2) {
+                return USSE_ERR_UNSUPPORTED;
+            }
+            if (!usse2_read(st, &lod, 0, 0xf, g)) {
+                return USSE_ERR_REGISTER;
+            }
+            req.grad[0] = g[0];
+            req.grad[1] = g[1];
+            req.grad[3] = g[2];
+            req.grad[4] = g[3];
+            req.has_grad = true;
+        } else {
+            uint32_t x0 = lane & 2u, x1 = x0 | 1u, y0 = lane & 1u, y1 = y0 | 2u;
+
+            if (have[x0] && have[x1] && have[y0] && have[y1]) {
+                for (uint32_t c = 0; c < ncomp; c++) {
+                    req.grad[c] = coord[x1][c] - coord[x0][c];
+                    req.grad[3 + c] = coord[y1][c] - coord[y0][c];
+                }
+                req.has_grad = true;
+            }
+        }
+        if (!st->env || !st->env->sample || !st->env->sample(st->env->opaque, &req, out, &count) || count > 4) {
+            return USSE_ERR_SAMPLE;
+        }
+        if (conv) {
+            float v[4];
+
+            memcpy(v, out, sizeof(v));
+            if (!usse2_write(st, &dst, 0, (1u << count) - 1, v)) {
+                return USSE_ERR_REGISTER;
+            }
+            continue;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            if (!usse2_write_bits(st, &dst, 0, i, out[i])) {
+                return USSE_ERR_REGISTER;
+            }
+        }
+    }
+    return USSE_OK;
+}
+
+/* the quad aware classes */
+static USSEStatus exec_quad(USSEState **lanes, uint32_t nlanes, uint64_t w)
+{
+    if (HI(w, 27, 31) == 0x1c) {
+        return lanes[0]->usse2 ? usse2_exec_smp(lanes, nlanes, w) : usse_exec_smp(lanes, nlanes, w);
+    }
+    return lanes[0]->usse2 ? usse2_exec_deriv(lanes, nlanes, w) : usse_exec_deriv(lanes, nlanes, w);
+}
+
+/* the classes usse2 encodes its own way, and those it does not have */
+static USSEStatus exec_one2(USSEState *st, const USSEProgram *prog, uint64_t w, uint32_t *next)
+{
+    uint32_t op = HI(w, 27, 31);
+
+    switch (op) {
+    case 0x00:
+        return usse2_exec_vmad2(st, w);
+    case 0x01:
+    case 0x02:
+        return usse2_exec_vnmad(st, w);
+    case 0x03:
+        return usse2_exec_vmad(st, w);
+    case 0x04:
+    case 0x05:
+        return usse2_exec_vdual(st, w);
+    case 0x06:
+        return usse2_exec_vcomp(st, w);
+    case 0x07:
+        return usse2_exec_vmov(st, w);
+    case 0x08:
+        return usse2_exec_vpck(st, w);
+    case 0x09:
+        return usse2_exec_vtst(st, w, false);
+    case 0x0f:
+        return usse2_exec_vtst(st, w, true);
+    case 0x0a ... 0x0d:
+        return usse_exec_bitwise(st, w, op);
+    case 0x10:
+        return usse_exec_sop2(st, w);
+    case 0x11:
+        return usse_exec_sop3(st, w);
+    case 0x12:
+        return usse_exec_sopwm(st, w);
+    case 0x13:
+        return usse_exec_ima8(st, w);
+    case 0x14:
+        return usse_exec_ima16(st, w);
+    case 0x15:
+        return usse_exec_imae(st, w);
+    case 0x1a:
+        return usse_exec_ima32(st, w);
+    case 0x1d:
+        return usse_exec_ld(st, w);
+    case 0x1e:
+        return usse_exec_st(st, w);
+    case 0x1f:
+        return exec_special(st, prog, w, next);
+    default:
+        return USSE_ERR_UNSUPPORTED;
+    }
+}
+
 /* one instruction of one instance, except the quad aware classes */
 static USSEStatus exec_one(USSEState *st, const USSEProgram *prog, uint64_t w, uint32_t *next)
 {
     uint32_t op = HI(w, 27, 31);
 
+    if (prog->usse2) {
+        return exec_one2(st, prog, w, next);
+    }
     switch (op) {
     case 0x00:
     case 0x02:
@@ -797,7 +1028,7 @@ static void advance(USSEState *st, uint64_t w, uint32_t next)
         st->pc = next;
         return;
     }
-    if (usse_insn_is_end(w)) {
+    if (insn_is_end(st->usse2, w)) {
         if (st->has_next_phase) {
             st->pc = st->next_phase;
             st->has_next_phase = false;
@@ -819,6 +1050,7 @@ static USSEStatus fail(USSEState *st, USSEStatus status, uint64_t w)
 /* a task starts at its entry with the second phase its doutu named, if any, queued */
 static void start_task(USSEState *st, const USSEProgram *prog)
 {
+    st->usse2 = prog->usse2;
     st->steps = 0;
     st->pc = prog->entry;
     st->done = false;
@@ -903,10 +1135,10 @@ static USSEStatus run_lone(USSEState *st, const USSEProgram *prog)
         if (++st->steps > STEP_LIMIT) {
             return fail(st, USSE_ERR_LIMIT, w);
         }
-        if (quad_aware(w)) {
+        if (quad_aware(prog->usse2, w)) {
             USSEState *one = st;
 
-            status = HI(w, 27, 31) == 0x04 ? usse_exec_deriv(&one, 1, w) : usse_exec_smp(&one, 1, w);
+            status = exec_quad(&one, 1, w);
         } else {
             status = exec_one(st, prog, w, &next);
         }
@@ -954,8 +1186,8 @@ static USSEStatus run_quad(USSEState *lanes[USSE_QUAD], const USSEProgram *prog,
             *fault_lane = group[0]->lane;
             return fail(group[0], USSE_ERR_LIMIT, w);
         }
-        if (quad_aware(w)) {
-            USSEStatus status = HI(w, 27, 31) == 0x04 ? usse_exec_deriv(group, n, w) : usse_exec_smp(group, n, w);
+        if (quad_aware(prog->usse2, w)) {
+            USSEStatus status = exec_quad(group, n, w);
 
             if (status != USSE_OK) {
                 *fault_lane = group[0]->lane;

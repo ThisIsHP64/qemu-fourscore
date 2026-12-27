@@ -29,9 +29,10 @@ static inline uint32_t vdm_vertex_data_words(uint32_t info)
     return rows ? rows * 4 : VDM_DATA_WORDS;
 }
 
-static inline uint32_t vdm_state_data_words(uint32_t info)
+/* the sgx543's field is one bit higher */
+static inline uint32_t vdm_state_data_words(SGXCore core, uint32_t info)
 {
-    uint32_t rows = info >> 26;
+    uint32_t rows = info >> (core == SGX_CORE_543 ? 27 : 26);
 
     return rows ? rows * 4 : VDM_DATA_WORDS;
 }
@@ -44,6 +45,7 @@ static inline uint32_t vdm_state_data_words(uint32_t info)
 #define MAX_TSP_ENTRIES 16
 #define MAX_INDEX 65536                   /* the vertex cache covers 16 bit indices */
 #define TILE 16
+#define TILE_543 32
 
 enum { PASS_OPAQUE = 0, PASS_TRANSLUCENT = 1, PASS_DISCARD = 2, PASS_VIEWPORT = 3, PASS_PUNCH = 4,
        PASS_DEPTH_ONLY = 5 };
@@ -102,6 +104,8 @@ typedef struct TspEntry {
     uint32_t coord_set;      /* sample: the output set of the coordinate */
     bool projected;
     uint32_t tex_words[4];
+    uint32_t sample_format;  /* PDS_SAMPLE_x, always native on the sgx535 */
+    uint32_t regs;           /* sgx543: the registers its douti says it fills, 0 when it does more than sample */
     const SGXTexture *tex;
 } TspEntry;
 

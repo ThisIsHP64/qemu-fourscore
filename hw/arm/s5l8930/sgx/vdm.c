@@ -11,7 +11,7 @@
 
 uint32_t usse_task_address(const SGXRenderJob *job, uint32_t w0)
 {
-    return job->code_base[w0 & 0xf] + sgx_doutu_offset(w0);
+    return job->code_base[w0 & 0xf] + (job->core == SGX_CORE_543 ? sgx543_doutu_offset(w0) : sgx_doutu_offset(w0));
 }
 
 /* phase_va 0 for a task without a second phase */
@@ -38,7 +38,7 @@ static const USSEProgram *load_phases_locked(Renderer *r, uint32_t w0, uint32_t 
         c->cap = cap;
     }
     prog = malloc(sizeof(*prog));
-    if (!prog || usse_program_load(prog, r->mem, base, va, phase_va) != USSE_OK) {
+    if (!prog || usse_program_load(prog, r->mem, r->job->core == SGX_CORE_543, base, va, phase_va) != USSE_OK) {
         free(prog);
         return NULL;
     }
@@ -64,7 +64,7 @@ const USSEProgram *load_program(Renderer *r, uint32_t w0, uint32_t w1)
 {
     uint32_t phase_va = 0;
 
-    if (w1 & 1) {
+    if (r->job->core == SGX_CORE_535 && w1 & 1) {
         phase_va = r->job->code_base[w0 & 0xf] + sgx_doutu_phase_offset(w0, w1);
     }
     return load_phases(r, w0, phase_va);
@@ -187,7 +187,8 @@ static void handle_state_entry(Renderer *r, uint32_t word, uint32_t info)
     uint32_t task_w0 = 0, task_w1 = 0;
     bool have_dma = false, have_task = false;
 
-    if (!pds_run(r->mem, (word & 0x0fffffffu) << 4, vdm_state_data_words(info), 0, 0, &res)) {
+    if (!pds_run(r->mem, r->job->core, (word & 0x0fffffffu) << 4, vdm_state_data_words(r->job->core, info), 0, 0,
+                 &res)) {
         note_error(r, "state program at %#x did not run", (word & 0x0fffffffu) << 4);
         return;
     }
@@ -231,12 +232,12 @@ static void handle_state_entry(Renderer *r, uint32_t word, uint32_t info)
     }
 }
 
-/* the draw's pixel rectangle: the frame, cut down by the region clip's tiles (pixel sized tiles of 16, which
- * a 4x render scales with its frame) */
+/* the draw's pixel rectangle: the frame, cut down by the region clip's tiles (pixel sized tiles of 16, or 32 on
+ * the sgx543, which a 4x render scales with its frame) */
 static void clip_rect(const Renderer *r, int clip[4])
 {
     uint32_t r0 = r->ta.region[0], r1 = r->ta.region[1];
-    int tile = (int)(TILE * r->scale);
+    int tile = (int)((r->job->core == SGX_CORE_543 ? TILE_543 : TILE) * r->scale);
 
     clip[0] = 0;
     clip[1] = 0;
@@ -283,7 +284,13 @@ uint32_t draw_begin(Renderer *r)
     clip_rect(r, ds->clip);
     tsp_layout(&r->ta, &ds->layout);
     if (tsp_draw_shades(ds)) {
-        tsp_resolve(r, ds);
+        /* the sgx543's colour mask. the driver masks in the shader too, and every capture has all four channels */
+        if (r->job->core == SGX_CORE_543 && !(ds->isp[0][0] >> 21 & 1) && (ds->isp[0][1] >> 12 & 0xf) != 0xf) {
+            note_error(r, "colour mask %#x is not modelled", ds->isp[0][1] >> 12 & 0xf);
+            ds->pix.failed = true;
+        } else {
+            tsp_resolve(r, ds);
+        }
     }
     if (ds->pix.failed) {
         r->stats->skipped_draws++;

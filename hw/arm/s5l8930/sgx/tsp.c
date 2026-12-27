@@ -68,6 +68,15 @@ void tsp_layout(const TaState *ta, OutputLayout *o)
     }
 }
 
+/* a pixel program word of the ta state: a size in rows and an offset from the core's pixel pds base */
+static uint32_t pixel_pds(const Renderer *r, uint32_t word, uint32_t *data_words)
+{
+    bool is543 = r->job->core == SGX_CORE_543;
+
+    *data_words = (word >> 26) * (is543 ? 2 : 4);
+    return (is543 ? SGX543_PIXEL_PDS_BASE : SGX_PIXEL_PDS_BASE) + ((word & 0x03ffffffu) << 4);
+}
+
 static bool program_stores(const USSEProgram *prog)
 {
     for (uint32_t i = 0; i < prog->count; i++) {
@@ -82,8 +91,7 @@ static bool program_stores(const USSEProgram *prog)
  * sees in sa */
 static bool run_secondary(Renderer *r, PixelProgram *p)
 {
-    uint32_t word = r->ta.pds[0];
-    uint32_t addr = SGX_PIXEL_PDS_BASE + ((word & 0x03ffffffu) << 4), rows = word >> 26;
+    uint32_t word = r->ta.pds[0], data_words, addr = pixel_pds(r, word, &data_words);
     PDSResult res;
     USSEState st;
     uint32_t sa_loaded[USSE_REGS];
@@ -91,7 +99,7 @@ static bool run_secondary(Renderer *r, PixelProgram *p)
     if (!word) {
         return true;
     }
-    if (!pds_run(r->mem, addr, rows * 4, 0, 0, &res)) {
+    if (!pds_run(r->mem, r->job->core, addr, data_words, 0, 0, &res)) {
         note_error(r, "pixel secondary program %#x did not run", addr);
         return false;
     }
@@ -151,8 +159,9 @@ static bool add_entry(Renderer *r, PixelProgram *p, const TspEntry *e)
     return true;
 }
 
-static bool decode_douti(Renderer *r, const DrawState *ds, PixelProgram *p, uint32_t w)
+static bool decode_douti(Renderer *r, const DrawState *ds, PixelProgram *p, const PDSEvent *ev)
 {
+    uint32_t w = ev->w[0];
     uint32_t src = w >> 12 & 0xf, coord = w & 0xf;
 
     if (src != DOUTI_NONE) {
@@ -161,7 +170,7 @@ static bool decode_douti(Renderer *r, const DrawState *ds, PixelProgram *p, uint
         e.fmt = w >> 28 & 1 ? ITER_C10 : (w >> 29 & 1 ? ITER_F16 : ITER_F32);
         /* the colour block without a precision bit is the fixed function colour: one bgra8 dword, as the
          * driver's clear (douti 03c0a00f, pixel program mov o0, pa0) needs */
-        if (src == SRC_COLOUR0 && e.fmt == ITER_F32) {
+        if (src == SRC_COLOUR0 && e.fmt == ITER_F32 && r->job->core == SGX_CORE_535) {
             e.fmt = ITER_U8;
         }
         if (src == SRC_DEPTH_PLANE || src == SRC_POSITION) {
@@ -182,6 +191,13 @@ static bool decode_douti(Renderer *r, const DrawState *ds, PixelProgram *p, uint
     if (coord != DOUTI_NONE) {
         TspEntry e = { .sample = true, .coord_set = coord, .projected = w >> 9 & 1 };
 
+        if (r->job->core == SGX_CORE_543 && src == DOUTI_NONE && w >> 28 & 3) {
+            note_error(r, "douti %08x converts its sample, which is not modelled", w);
+            return false;
+        }
+        if (r->job->core == SGX_CORE_543 && src == DOUTI_NONE) {
+            e.regs = ev->format + 1;
+        }
         if (coord >= ds->layout.nsets) {
             note_error(r, "douti %08x samples with set %u the outputs do not hold", w, coord);
             return false;
@@ -211,16 +227,37 @@ bool tsp_draw_shades(const DrawState *ds)
     return !(ds->isp[0][0] >> 21 & 1) || (ds->two_sided && !(ds->isp[1][0] >> 21 & 1));
 }
 
+/* the native format is one packed register; half and float take the channels of a normalized texture (t3 b31) */
+static bool sample_format_ok(const TspEntry *e)
+{
+    uint32_t regs;
+
+    switch (e->sample_format) {
+    case PDS_SAMPLE_NATIVE:
+        regs = 1;
+        break;
+    case PDS_SAMPLE_F16:
+        regs = 2;
+        break;
+    case PDS_SAMPLE_F32:
+        regs = 4;
+        break;
+    default:
+        return false;
+    }
+    return (e->sample_format == PDS_SAMPLE_NATIVE || e->tex_words[3] >> 31) && (!e->regs || e->regs == regs);
+}
+
 void tsp_resolve(Renderer *r, DrawState *ds)
 {
     PDSResult res;
-    uint32_t word = r->ta.pds[2];
-    uint32_t addr = SGX_PIXEL_PDS_BASE + ((word & 0x03ffffffu) << 4), rows = word >> 26;
+    uint32_t word = r->ta.pds[2], data_words, addr = pixel_pds(r, word, &data_words);
     PixelProgram *p = &ds->pix;
-    uint32_t textures[PDS_MAX_EVENTS][4], ntex = 0, used = 0;
+    const PDSEvent *textures[PDS_MAX_EVENTS];
+    uint32_t ntex = 0, used = 0;
 
     memset(p, 0, sizeof(*p));
-    if (!word || !pds_run(r->mem, addr, rows * 4, 0, 0, &res)) {
+    if (!word || !pds_run(r->mem, r->job->core, addr, data_words, 0, 0, &res)) {
         note_error(r, "pixel program %#x did not run", addr);
         p->failed = true;
         return;
@@ -232,10 +269,10 @@ void tsp_resolve(Renderer *r, DrawState *ds)
             p->code = load_program(r, res.ev[i].w[0], res.ev[i].w[1]);
             break;
         case PDS_DOUTT:
-            memcpy(textures[ntex++], res.ev[i].w, sizeof(textures[0]));
+            textures[ntex++] = &res.ev[i];
             break;
         case PDS_DOUTI:
-            if (!decode_douti(r, ds, p, res.ev[i].w[0])) {
+            if (!decode_douti(r, ds, p, &res.ev[i])) {
                 p->failed = true;
                 return;
             }
@@ -261,7 +298,14 @@ void tsp_resolve(Renderer *r, DrawState *ds)
             p->failed = true;
             return;
         }
-        memcpy(e->tex_words, textures[used++], sizeof(e->tex_words));
+        memcpy(e->tex_words, textures[used]->w, sizeof(e->tex_words));
+        e->sample_format = textures[used++]->format;
+        if (r->job->core == SGX_CORE_543 && !sample_format_ok(e)) {
+            note_error(r, "sample format %u in %u registers of texture %08x is not modelled", e->sample_format, e->regs,
+                       e->tex_words[3]);
+            p->failed = true;
+            return;
+        }
         e->tex = sgx_tex_get(&r->tex, e->tex_words, err, sizeof(err));
         if (!e->tex) {
             note_error(r, "texture %08x %08x %08x: %s", e->tex_words[0], e->tex_words[1], e->tex_words[2], err);
@@ -391,7 +435,7 @@ static void position(const Vertex *const v[3], const Weights *w, float scale, fl
 }
 
 static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const v[3], const Vertex *flat,
-                    const PrimSetup *ps, const Weights *w, float scale, USSEState *st, uint32_t *reg)
+                    const PrimSetup *ps, const Weights *w, const Renderer *r, USSEState *st, uint32_t *reg)
 {
     float val[4] = { 0 };
 
@@ -399,7 +443,7 @@ static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const 
         if (e->src == SRC_DEPTH_PLANE) {
             depth_plane(v, val);
         } else {
-            position(v, w, scale, val);
+            position(v, w, r->scale, val);
         }
         for (uint32_t k = 0; k < e->comps; k++) {
             if (!put(st, reg, float_bits(val[k]))) {
@@ -419,7 +463,17 @@ static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const 
                             (e->comps > 3 ? u8(val[3]) : 255u) << 24);
     case ITER_C10:
         /* the c10 colour order is the u8 one: z y x in channels 0 1 2 (the driver uploads lowp uniforms the
-         * same way), so a vertex colour's red lands in channel 2 and the pbe stores it in byte 2 */
+         * same way), so a vertex colour's red lands in channel 2 and the pbe stores it in byte 2. the sgx543
+         * keeps x y z, and its pbe swaps */
+        if (r->job->core == SGX_CORE_543) {
+            float x = val[0];
+
+            val[0] = val[2];
+            val[2] = x;
+            if (e->comps < 3) {
+                return put(st, reg, c10(x) | (e->comps > 1 ? c10(val[1]) << 10 : 0));
+            }
+        }
         if (!put(st, reg, (e->comps > 2 ? c10(val[2]) : 0) | (e->comps > 1 ? c10(val[1]) << 10 : 0) |
                           c10(val[0]) << 20)) {
             return false;
@@ -475,7 +529,7 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const PrimSe
         }
         if (!e->sample) {
             for (uint32_t l = 0; l < USSE_QUAD; l++) {
-                if (lanes[l] && !iterate(ds, e, v, flat, ps, &w[l], r->scale, lanes[l], &reg[l])) {
+                if (lanes[l] && !iterate(ds, e, v, flat, ps, &w[l], r, lanes[l], &reg[l])) {
                     note_error(r, "pixel inputs overflow the primary attributes");
                     return false;
                 }
@@ -508,7 +562,8 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const PrimSe
             if (!lanes[l]) {
                 continue;  /* a helper lane nobody reads; its coordinate still fed the gradients */
             }
-            USSESampleRequest req = { .dim = e->tex->layout == TEXLAYOUT_CUBE ? 3 : 2, .has_grad = true };
+            USSESampleRequest req = { .dim = e->tex->layout == TEXLAYOUT_CUBE ? 3 : 2, .has_grad = true,
+                                      .channels = e->sample_format != PDS_SAMPLE_NATIVE };
             uint32_t x0 = l & 2u, x1 = x0 | 1u, y0 = l & 1u, y1 = y0 | 2u, out[4], count = 0;
 
             memcpy(req.state, e->tex_words, sizeof(req.state));
@@ -522,6 +577,14 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const PrimSe
             if (!sgx_tex_sample(e->tex, &req, out, &count)) {
                 note_error(r, "texture sample failed");
                 return false;
+            }
+            if (e->sample_format == PDS_SAMPLE_F16) {
+                float c[4];
+
+                memcpy(c, out, sizeof(c));
+                out[0] = usse_f32_to_f16(c[0], true) | (uint32_t)usse_f32_to_f16(c[1], true) << 16;
+                out[1] = usse_f32_to_f16(c[2], true) | (uint32_t)usse_f32_to_f16(c[3], true) << 16;
+                count = 2;
             }
             for (uint32_t k = 0; k < count; k++) {
                 if (!put(lanes[l], &reg[l], out[k])) {
@@ -543,6 +606,10 @@ bool tsp_sample(void *opaque, const USSESampleRequest *req, uint32_t out[4], uin
 
     if (!t) {
         note_error(r, "smp texture %08x %08x %08x: %s", req->state[0], req->state[1], req->state[2], err);
+        return false;
+    }
+    if (req->channels && r->job->core == SGX_CORE_543 && !(req->state[3] >> 31)) {
+        note_error(r, "smp converts texture %08x, which is not normalized", req->state[3]);
         return false;
     }
     if (req->has_grad && r->scale != 1.0f) {

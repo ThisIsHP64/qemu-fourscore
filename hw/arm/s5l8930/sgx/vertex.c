@@ -156,7 +156,7 @@ static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t
     USSEState st;
     uint32_t tasks[PDS_MAX_EVENTS][2], ntasks = 0;
 
-    if (!pds_run(r->mem, vpds, data_words, index, 0, &res)) {
+    if (!pds_run(r->mem, r->job->core, vpds, data_words, index, 0, &res)) {
         note_error(r, "vertex program %#x did not run", vpds);
         return false;
     }

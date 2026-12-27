@@ -751,8 +751,8 @@ USSEStatus usse_exec_pck(USSEState *st, uint64_t w)
 
 /* the alu of a test: per channel results of one of the groups of l14-19. chans is the number of channels the
  * result has (1 for the 32 bit groups) */
-static bool test_alu(USSEState *st, uint32_t alu, Operand a, Operand b, int32_t off_a, int32_t off_b,
-                     uint32_t *bits, float res[4], int *chans)
+bool usse_test_alu(USSEState *st, uint32_t alu, Operand a, Operand b, int32_t off_a, int32_t off_b,
+                   uint32_t *bits, float res[4], int *chans)
 {
     uint32_t group = alu >> 4 & 3, sub = alu & 0xf;
     uint32_t va, vb;
@@ -906,7 +906,7 @@ static bool test_alu(USSEState *st, uint32_t alu, Operand a, Operand b, int32_t 
 
 /* the condition of a test on one channel's result: sign h10-11 (1 set, 2 clear), zero h8-9 (1 zero,
  * 2 nonzero), h7 combines them with and (1) or or (0); a missing part passes under and */
-static bool test_cond(uint64_t w, float r)
+bool usse_test_cond(uint64_t w, float r)
 {
     uint32_t sign = HI(w, 10, 11), zero = HI(w, 8, 9);
     bool and_ = H1(w, 7);
@@ -929,17 +929,17 @@ static bool test_cond(uint64_t w, float r)
 static bool test_chan(uint64_t w, const float res[4], int chans, uint32_t chan)
 {
     if (chans == 1) {
-        return (chan == 0 || chan == 5 || chan == 7) && test_cond(w, res[0]);
+        return (chan == 0 || chan == 5 || chan == 7) && usse_test_cond(w, res[0]);
     }
     switch (chan) {
     case 0 ... 3:
-        return (int)chan < chans && test_cond(w, res[chan]);
+        return (int)chan < chans && usse_test_cond(w, res[chan]);
     case 5:
-        return test_cond(w, res[0]) || test_cond(w, res[1]) || test_cond(w, res[2]);
+        return usse_test_cond(w, res[0]) || usse_test_cond(w, res[1]) || usse_test_cond(w, res[2]);
     case 6:
-        return test_cond(w, res[0]) && test_cond(w, res[1]) && test_cond(w, res[2]);
+        return usse_test_cond(w, res[0]) && usse_test_cond(w, res[1]) && usse_test_cond(w, res[2]);
     case 7:
-        return test_cond(w, res[0]) || test_cond(w, res[2]);
+        return usse_test_cond(w, res[0]) || usse_test_cond(w, res[2]);
     default:
         return false;
     }
@@ -980,8 +980,8 @@ USSEStatus usse_exec_test(USSEState *st, uint64_t w, bool mask_form)
         if (!(mask >> n & 1)) {
             continue;
         }
-        if (!test_alu(st, alu, a, b, usse_repeat_offset(st, &rep, 2, n), usse_repeat_offset(st, &rep, 3, n),
-                      &bits, res, &chans)) {
+        if (!usse_test_alu(st, alu, a, b, usse_repeat_offset(st, &rep, 2, n), usse_repeat_offset(st, &rep, 3, n),
+                           &bits, res, &chans)) {
             return USSE_ERR_UNSUPPORTED;
         }
         if (mask_form) {
@@ -990,7 +990,7 @@ USSEStatus usse_exec_test(USSEState *st, uint64_t w, bool mask_form)
 
             if (chans > 1 && type == 0) {
                 for (int c = 0; c < chans; c++) {
-                    out |= test_cond(w, res[c]) ? 0xffu << (8 * c) : 0;
+                    out |= usse_test_cond(w, res[c]) ? 0xffu << (8 * c) : 0;
                 }
             } else {
                 out = test_chan(w, res, chans, 0) ? width[type] : 0;
@@ -1014,7 +1014,8 @@ USSEStatus usse_exec_test(USSEState *st, uint64_t w, bool mask_form)
 /* hw 0a-0e: and or xor shl rol shr asr rlp */
 USSEStatus usse_exec_bitwise(USSEState *st, uint64_t w, uint32_t op)
 {
-    Operand dst = usse_decode_dst(w, true), a = usse_decode_src(w, 1, true), b = usse_decode_src(w, 2, true);
+    Operand dst = usse_operand_dst(st, w, true), a = usse_operand_src(st, w, 1, true);
+    Operand b = usse_operand_src(st, w, 2, true);
     bool inv = H1(w, 11), imm = LO(w, 28, 29) == 2 && H1(w, 16);
     uint32_t rot = HI(w, 6, 10), sub = H1(w, 3);
     Repeat rep = usse_mask_repeat(w);
@@ -1025,7 +1026,13 @@ USSEStatus usse_exec_bitwise(USSEState *st, uint64_t w, uint32_t op)
     if (dst.bank == BANK_BAD || a.bank == BANK_BAD || (!imm && op != 0x0e && b.bank == BANK_BAD)) {
         return USSE_ERR_UNSUPPORTED;
     }
-    if (!H1(w, 21) && !rep.mask) {
+    if (st->usse2) {
+        if (H1(w, 2) || op == 0x0e) {
+            return USSE_ERR_UNSUPPORTED;  /* 16 bit operands */
+        }
+        /* a count whatever h21 says: ca copies x, y and z with 2 here and sets w on its own */
+        rep = (Repeat){ .moe = true, .count = HI(w, 12, 15) + 1, .mask = 0xffff };
+    } else if (!H1(w, 21) && !rep.mask) {
         rep.mask = 1;
     }
     for (uint32_t n = 0; n < rep.count; n++) {
