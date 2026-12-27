@@ -7,6 +7,7 @@
 #ifndef HW_ARM_S5L8930_SGX535_H
 #define HW_ARM_S5L8930_SGX535_H
 
+#include "hw/arm/s5l8930/sgx-dump.h"
 #include "hw/arm/s5l8930/sgx-worker.h"
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
@@ -75,39 +76,10 @@ struct S5L8930SGXState {
     bool power_pending;
     uint32_t power_pd, power_hostctl;
     uint32_t jobs_pending;
-    /* packet capture (sgx535-dump.c), off unless the dump property names a file */
-    char *dump_path;
-    uint32_t dump_depth;
-    uint32_t dump_chase;
+    /* packet capture (sgx-dump.c), off unless the dump property names a file */
+    SGXDump dump;
     uint32_t dump_full;
     uint32_t dump_full_min;
-    FILE *dump_file;
-    /* the last sgx mmu mapping written to the dump, to write it again only when it changes */
-    GArray *dump_map;
-    /* device page (| 1) -> crc32c of the usse code page content last written to the dump */
-    GHashTable *dump_pages;
-    /* USE_CODE_BASE values last written to the dump */
-    uint32_t dump_bases[16];
-    bool dump_failed;
 };
-
-#define S5L8930_SGX_KIND_RENDER     1
-#define S5L8930_SGX_KIND_TRANSFER   2
-
-/*
- * resolves a device address through the core's own mmu (directory list base 0, two levels of 4 kb
- * pages). returns false for an unmapped address.
- */
-bool s5l8930_sgx_translate(S5L8930SGXState *s, uint32_t dva, hwaddr *pa);
-
-/* copies len bytes at a device address; returns how many were read before an unmapped page */
-uint32_t s5l8930_sgx_read(S5L8930SGXState *s, uint32_t dva, void *buf, uint32_t len);
-
-/* copies len bytes to a device address; returns how many were written before an unmapped page */
-uint32_t s5l8930_sgx_write(S5L8930SGXState *s, uint32_t dva, const void *buf, uint32_t len);
-
-/* appends a drained packet and the memory it points at to the dump file, if one is set */
-void s5l8930_sgx_dump_packet(S5L8930SGXState *s, uint32_t kind, uint32_t packet, uint32_t size);
-void s5l8930_sgx_dump_close(S5L8930SGXState *s);
 
 #endif

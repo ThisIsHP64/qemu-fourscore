@@ -25,6 +25,9 @@
  *
  * a render has two stages. the packet's waits and stamp are those of the geometry stage. the pixel stage has its own
  * in the render details, a block the packet names (0x809ba24a), and the driver counts it as a job of another queue.
+ * here one step draws both, and it reads the vertices, which the guest may reuse once it sees the geometry stamp. so
+ * the step takes place when both stages' waits are over. apart from the packet's own geometry stamp they only name
+ * jobs submitted before, so this cannot lock up.
  *
  * the driver moves a ring's write index before it fills the packet in (0x809c0cda), so only the index as it was
  * at the kick says which packets are whole.
@@ -57,6 +60,7 @@
 #define SGX_EVENT_STATUS        0x12c
 #define SGX_EVENT_HOST_ENABLE   0x130
 #define SGX_EVENT_HOST_CLEAR    0x134
+#define SGX_USE_CODE_BASE0      0xa0c
 #define SGX_USE_IDLE            0xaa4
 #define SGX_USE_IDLE_SIGNATURE  0xaaaaaaaau
 #define SGX_EVENT_KICKER        0xac4
@@ -207,11 +211,17 @@ static bool sgx_find_root(S5L8950SGXState *s)
     return false;
 }
 
-/* true when every stamp of the wait list has arrived. a wait nobody can end must not hold the queue forever */
-static bool sgx_waits_over(uint32_t pd, uint32_t list, const char *what)
+/*
+ * true when every stamp of the wait list has arrived, or is the one that the caller is about to write (own, a stamp
+ * record or 0). a wait nobody can end must not hold the queue forever
+ */
+static bool sgx_waits_over(uint32_t pd, uint32_t list, uint32_t own, const char *what)
 {
-    uint32_t count, addr, value, now;
+    uint32_t count, addr, value, now, own_addr = 0, own_value = 0;
 
+    if (own && (!sgx_mmu_load(pd, own, &own_addr) || !sgx_mmu_load(pd, own + 4, &own_value))) {
+        own_addr = 0;
+    }
     if (!sgx_mmu_load(pd, list, &count)) {
         qemu_log_mask(LOG_GUEST_ERROR, "s5l8950-sgx543: %s wait list 0x%08x not mapped\n", what, list);
         return true;
@@ -228,6 +238,9 @@ static bool sgx_waits_over(uint32_t pd, uint32_t list, const char *what)
             qemu_log_mask(LOG_GUEST_ERROR, "s5l8950-sgx543: %s waits for an unmapped stamp\n", what);
             continue;
         }
+        if (addr == own_addr) {
+            now = own_value;
+        }
         if ((int32_t)(now - value) < 0) {
             return false;
         }
@@ -235,44 +248,58 @@ static bool sgx_waits_over(uint32_t pd, uint32_t list, const char *what)
     return true;
 }
 
-/* a packet held back between its stages comes here again, so a stamp that is there already is left alone */
 static void sgx_write_stamp(S5L8950SGXState *s, uint32_t pd, uint32_t record, const char *what)
 {
-    uint32_t addr, value, now;
+    uint32_t addr, value;
 
     if (!sgx_mmu_load(pd, record, &addr) || !sgx_mmu_load(pd, record + 4, &value) ||
-        !sgx_mmu_load(pd, addr, &now)) {
+        !sgx_mmu_store(pd, addr, value)) {
         qemu_log_mask(LOG_GUEST_ERROR, "s5l8950-sgx543: %s stamp 0x%08x not mapped\n", what, record);
         return;
     }
-    if (now != value && sgx_mmu_store(pd, addr, value)) {
-        s->stamps++;
+    s->stamps++;
+}
+
+static void sgx_capture_packet(S5L8950SGXState *s, const SGX543Channel *ch, uint32_t packet, uint32_t size)
+{
+    SGXDumpPacket p = {
+        .pd = ch->pd, .kind = ch->kind == SGX543_RENDER ? SGX_DUMP_KIND_RENDER : SGX_DUMP_KIND_TRANSFER,
+        .kick = s->kicks, .packet = packet, .size = size, .bases = sgx_core0(s, SGX_USE_CODE_BASE0), .full = true,
+        .regs = s->regs[BANK_CORE(0)], .nregs = S5L8950_SGX_BANK_REGS,
+    };
+
+    if (qatomic_read(&s->dump_next)) {
+        sgx_dump_packet(&s->dump, &p);
+        qatomic_dec(&s->dump_next);
     }
 }
 
-/* false when a stage of the packet has to wait */
-static bool sgx_run_packet(S5L8950SGXState *s, const SGX543Channel *ch, const SGX543Layout *layout, uint32_t packet)
+/* false when the packet has to wait */
+static bool sgx_run_packet(S5L8950SGXState *s, const SGX543Channel *ch, const SGX543Layout *layout, uint32_t packet,
+                           uint32_t size)
 {
-    uint32_t flags, has_stamp, details;
+    uint32_t flags, has_stamp, details = 0;
 
-    if (!sgx_waits_over(ch->pd, packet + layout->waits, layout->name)) {
+    if (!sgx_waits_over(ch->pd, packet + layout->waits, 0, layout->name)) {
         return false;
     }
     if (ch->kind == SGX543_TRANSFER) {
         s->transfers++;
+        sgx_capture_packet(s, ch, packet, size);
         sgx_write_stamp(s, ch->pd, packet + layout->stamp, layout->name);
         return true;
     }
-    if (sgx_mmu_load(ch->pd, packet + RENDER_FLAGS, &flags) && (flags & RENDER_FLAG_LAST) &&
-        sgx_mmu_load(ch->pd, packet + layout->stamp_flag, &has_stamp) && (has_stamp & 1) &&
-        sgx_mmu_load(ch->pd, packet + RENDER_DETAILS, &details)) {
-        sgx_write_stamp(s, ch->pd, packet + layout->stamp, "geometry");
-        if (!sgx_waits_over(ch->pd, details + DETAILS_WAITS, "pixel")) {
-            return false;
-        }
-        sgx_write_stamp(s, ch->pd, details + DETAILS_STAMP, "pixel");
+    sgx_mmu_load(ch->pd, packet + RENDER_DETAILS, &details);
+    if (!sgx_waits_over(ch->pd, details + DETAILS_WAITS, packet + layout->stamp, "pixel")) {
+        return false;
     }
     s->renders++;
+    sgx_capture_packet(s, ch, packet, size);
+    if (sgx_mmu_load(ch->pd, packet + RENDER_FLAGS, &flags) && (flags & RENDER_FLAG_LAST) &&
+        sgx_mmu_load(ch->pd, packet + layout->stamp_flag, &has_stamp) && (has_stamp & 1)) {
+        sgx_write_stamp(s, ch->pd, packet + layout->stamp, "geometry");
+        sgx_write_stamp(s, ch->pd, details + DETAILS_STAMP, "pixel");
+    }
     return true;
 }
 
@@ -303,7 +330,7 @@ static bool sgx_run_channel(S5L8950SGXState *s, SGX543Channel *ch, bool *waiting
             sgx_mmu_store(ch->pd, index + 4, read);
             break;
         }
-        if (!sgx_run_packet(s, ch, layout, packet)) {
+        if (!sgx_run_packet(s, ch, layout, packet, size)) {
             *waiting = true;
             break;
         }
@@ -317,12 +344,11 @@ static bool sgx_run_channel(S5L8950SGXState *s, SGX543Channel *ch, bool *waiting
 /* runs what can run in every queue, over again while a finished packet may have ended the wait of another */
 static void sgx_run_channels(S5L8950SGXState *s)
 {
-    uint32_t blocked, stamps;
+    uint32_t blocked;
     bool again;
 
     do {
         again = false;
-        stamps = s->stamps;
         blocked = 0;
         for (int i = 0; i < S5L8950_SGX_CHANNELS; i++) {
             SGX543Channel *ch = &s->channels[i];
@@ -338,8 +364,6 @@ static void sgx_run_channels(S5L8950SGXState *s)
                 ch->context = 0;
             }
         }
-        /* a packet held between its stages has written its first stamp, which may end the wait of an earlier queue */
-        again |= s->stamps != stamps;
     } while (again && blocked);
     qatomic_set(&s->blocked, blocked);
 }
@@ -702,6 +726,7 @@ static void sgx_init(Object *obj)
     object_property_add_uint32_ptr(obj, "bad-packets", &s->bad_packets, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "blocked", &s->blocked, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "jobs-pending", &s->jobs_pending, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "dump-next", &s->dump_next, OBJ_PROP_FLAG_READWRITE);
 }
 
 static void sgx_realize(DeviceState *dev, Error **errp)
@@ -715,7 +740,10 @@ static void sgx_realize(DeviceState *dev, Error **errp)
 
 static void sgx_unrealize(DeviceState *dev)
 {
-    sgx_worker_stop(&S5L8950_SGX(dev)->worker);
+    S5L8950SGXState *s = S5L8950_SGX(dev);
+
+    sgx_worker_stop(&s->worker);
+    sgx_dump_close(&s->dump);
 }
 
 /* a snapshot holds no queue, so every item has run before the state is taken */
@@ -775,6 +803,9 @@ static const VMStateDescription sgx_vmstate = {
 
 static const Property sgx_properties[] = {
     DEFINE_PROP_BOOL("render-async", S5L8950SGXState, render_async, true),
+    DEFINE_PROP_STRING("dump", S5L8950SGXState, dump.path),
+    DEFINE_PROP_UINT32("dump-depth", S5L8950SGXState, dump.depth, 2),
+    DEFINE_PROP_UINT32("dump-chase", S5L8950SGXState, dump.chase, 0x200),
 };
 
 static void sgx_class_init(ObjectClass *klass, const void *data)

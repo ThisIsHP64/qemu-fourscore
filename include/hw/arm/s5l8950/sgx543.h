@@ -7,6 +7,7 @@
 #ifndef HW_ARM_S5L8950_SGX543_H
 #define HW_ARM_S5L8950_SGX543_H
 
+#include "hw/arm/s5l8930/sgx-dump.h"
 #include "hw/arm/s5l8930/sgx-worker.h"
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
@@ -58,6 +59,13 @@ struct S5L8950SGXState {
     uint32_t blocked;
     /* items given to the worker whose completion has not been reported yet (bql) */
     uint32_t jobs_pending;
+
+    /*
+     * packet capture (sgx-dump.c), off unless the dump property names a file. dump-next is how many of the next
+     * packets to capture, each with every mapped page, and can be set while the phone runs
+     */
+    SGXDump dump;
+    uint32_t dump_next;
 
     /* the worker's own while it runs */
     SGX543Channel channels[S5L8950_SGX_CHANNELS];

@@ -130,10 +130,10 @@ typedef struct SGXRingLayout {
 } SGXRingLayout;
 
 static const SGXRingLayout sgx_render_ring = {
-    "render", S5L8930_SGX_KIND_RENDER, 0x00, 0x90
+    "render", SGX_DUMP_KIND_RENDER, 0x00, 0x90
 };
 static const SGXRingLayout sgx_transfer_ring = {
-    "transfer", S5L8930_SGX_KIND_TRANSFER, 0x68, 0x70
+    "transfer", SGX_DUMP_KIND_TRANSFER, 0x68, 0x70
 };
 
 /* a command as its kick found it, with the registers its job reads */
@@ -151,21 +151,6 @@ typedef struct SGXCommand {
 static uint32_t sgx_pd(S5L8930SGXState *s)
 {
     return s->regs[SGX_BIF_DIR_LIST_BASE0 / 4] & ~SGX_PAGE_MASK;
-}
-
-bool s5l8930_sgx_translate(S5L8930SGXState *s, uint32_t dva, hwaddr *pa)
-{
-    return sgx_mmu_translate(sgx_pd(s), dva, pa);
-}
-
-uint32_t s5l8930_sgx_read(S5L8930SGXState *s, uint32_t dva, void *buf, uint32_t len)
-{
-    return sgx_mmu_read(sgx_pd(s), NULL, dva, buf, len);
-}
-
-uint32_t s5l8930_sgx_write(S5L8930SGXState *s, uint32_t dva, const void *buf, uint32_t len)
-{
-    return sgx_mmu_write(sgx_pd(s), NULL, dva, buf, len);
 }
 
 static bool sgx_load(S5L8930SGXState *s, uint32_t dva, uint32_t *value)
@@ -279,10 +264,10 @@ static void sgx_render_packet(S5L8930SGXState *s, SGXCommand *c, uint32_t packet
     if (!s->render) {
         return;
     }
-    ok = kind == S5L8930_SGX_KIND_RENDER ? sgx_job_from_packet(&mem, packet, c->bases, &job)
+    ok = kind == SGX_DUMP_KIND_RENDER ? sgx_job_from_packet(&mem, packet, c->bases, &job)
                                          : sgx_job_from_transfer(&mem, packet, c->bases, &job);
     if (!ok) {
-        sgx_render_failed(s, kind == S5L8930_SGX_KIND_RENDER ? "no vdm stream or end of tile state"
+        sgx_render_failed(s, kind == SGX_DUMP_KIND_RENDER ? "no vdm stream or end of tile state"
                                                              : "transfer without objects or end of tile state");
         return;
     }
@@ -352,6 +337,20 @@ static void sgx_release_slots(S5L8930SGXState *s, const SGXCommand *c, uint32_t 
     }
 }
 
+static void sgx_capture_packet(S5L8930SGXState *s, const SGXCommand *c, uint32_t kind, uint32_t packet,
+                               uint32_t size)
+{
+    SGXDumpPacket p = {
+        .pd = c->pd, .kind = kind, .kick = s->kicks, .packet = packet, .size = size, .bases = c->bases, .code = true,
+        /* transfers are rare and read memory no packet word points at (the background block), so every one gets
+         * a snapshot when renders do */
+        .full = s->dump_full && (kind == SGX_DUMP_KIND_TRANSFER || s->renders < s->dump_full_min ||
+                                 s->renders % s->dump_full == 0),
+    };
+
+    sgx_dump_packet(&s->dump, &p);
+}
+
 /* consumes every packet the host has queued on a job ring, completing each one */
 static void sgx_drain_job_ring(S5L8930SGXState *s, SGXCommand *c, const SGXRingLayout *layout)
 {
@@ -376,14 +375,14 @@ static void sgx_drain_job_ring(S5L8930SGXState *s, SGXCommand *c, const SGXRingL
             read = write;
             break;
         }
-        if (layout->kind == S5L8930_SGX_KIND_RENDER) {
+        if (layout->kind == SGX_DUMP_KIND_RENDER) {
             s->renders++;
         } else {
             s->transfers++;
         }
         /* captured before completion, while slots and records still hold the host's values (the dump turns
          * the worker off, so this runs on the kick with the registers it snapshots) */
-        s5l8930_sgx_dump_packet(s, layout->kind, packet, size);
+        sgx_capture_packet(s, c, layout->kind, packet, size);
         sgx_render_packet(s, c, packet, layout->kind);
         sgx_release_slots(s, c, packet, size);
         sgx_apply_records(s, c, packet, layout);
@@ -736,7 +735,7 @@ static void sgx_realize(DeviceState *dev, Error **errp)
     }
     s->texstore = sgx_tex_store_new(SGX_TEX_STORE_LIMIT);
     /* the packet capture reads the registers at the moment of each packet, so it keeps jobs on the kick */
-    if (!s->render_async || s->dump_path) {
+    if (!s->render_async || s->dump.path) {
         return;
     }
     sgx_worker_start(&s->worker, dev, sgx_worker_run, sgx_jobs_finished, s);
@@ -780,7 +779,7 @@ static void sgx_unrealize(DeviceState *dev)
     S5L8930SGXState *s = S5L8930_SGX(dev);
 
     sgx_worker_stop(&s->worker);
-    s5l8930_sgx_dump_close(s);
+    sgx_dump_close(&s->dump);
     sgx_tex_store_free(s->texstore);
     s->texstore = NULL;
 #ifdef CONFIG_SGX_VULKAN
@@ -790,10 +789,10 @@ static void sgx_unrealize(DeviceState *dev)
 }
 
 static const Property sgx_properties[] = {
-    DEFINE_PROP_STRING("dump", S5L8930SGXState, dump_path),
+    DEFINE_PROP_STRING("dump", S5L8930SGXState, dump.path),
     /* pointer levels followed from each packet, and bytes captured per pointer target */
-    DEFINE_PROP_UINT32("dump-depth", S5L8930SGXState, dump_depth, 2),
-    DEFINE_PROP_UINT32("dump-chase", S5L8930SGXState, dump_chase, 0x200),
+    DEFINE_PROP_UINT32("dump-depth", S5L8930SGXState, dump.depth, 2),
+    DEFINE_PROP_UINT32("dump-chase", S5L8930SGXState, dump.chase, 0x200),
     /* every n'th render (counted from 1) also gets a snapshot of all mapped pages; 0 = never */
     DEFINE_PROP_UINT32("dump-full", S5L8930SGXState, dump_full, 0),
     DEFINE_PROP_UINT32("dump-full-min", S5L8930SGXState, dump_full_min, 0),

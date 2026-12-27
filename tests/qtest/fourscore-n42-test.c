@@ -1990,7 +1990,7 @@ static void test_sgx_waits(void)
     qtest_quit(qts);
 }
 
-/* the pixel stage has its own stamp and waits. the geometry stamp must not wait for it, as the driver counts both */
+/* the pixel stage has its own stamp and waits. neither stamp may come before the packet can be drawn whole */
 static void test_sgx_stages(void)
 {
     QTestState *qts = sgx_start();
@@ -2001,12 +2001,15 @@ static void test_sgx_stages(void)
     g_assert_cmpuint(sgx_get(qts, SGX_STAMP(3)), ==, 0);
 
     sgx_render(qts, RENDER_SIZE, RENDER_MORE | RENDER_LAST, 4, 0, 0);
-    sgx_set(qts, SGX_DETAILS + 0x160, 1);
+    sgx_set(qts, SGX_DETAILS + 0x160, 2);
     sgx_set(qts, SGX_DETAILS + 0x164, SGX_STAMP(1));
     sgx_set(qts, SGX_DETAILS + 0x168, 6);
+    /* the driver has the pixel stage wait for the geometry stamp of its own packet */
+    sgx_set(qts, SGX_DETAILS + 0x16c, SGX_STAMP(0));
+    sgx_set(qts, SGX_DETAILS + 0x170, 4);
     sgx_queue(qts, SGX_RENDER, SGX_RENDER_CTX);
     sgx_kick(qts);
-    g_assert_cmpuint(sgx_get(qts, SGX_STAMP(0)), ==, 4);
+    g_assert_cmpuint(sgx_get(qts, SGX_STAMP(0)), ==, 0);
     g_assert_cmpuint(sgx_get(qts, SGX_STAMP(3)), ==, 0);
     g_assert_cmphex(sgx_get(qts, SGX_RENDER_INDEX + 4), ==, RENDER_SIZE);
     g_assert_cmpuint(sgx_counter(qts, "blocked"), ==, 1);
@@ -2014,10 +2017,11 @@ static void test_sgx_stages(void)
     sgx_transfer(qts, 0, 6);
     sgx_queue(qts, SGX_TRANSFER, SGX_XFER_CTX);
     sgx_kick(qts);
+    g_assert_cmpuint(sgx_get(qts, SGX_STAMP(0)), ==, 4);
     g_assert_cmpuint(sgx_get(qts, SGX_STAMP(3)), ==, 4);
     g_assert_cmphex(sgx_get(qts, SGX_RENDER_INDEX + 4), ==, 2 * RENDER_SIZE);
     g_assert_cmpuint(sgx_counter(qts, "blocked"), ==, 0);
-    /* one for each stage and one for the transfer, however often the held packet was looked at */
+    /* one for each stage of the last packet and one for the transfer */
     g_assert_cmpuint(sgx_counter(qts, "stamps"), ==, 3);
     qtest_quit(qts);
 }

@@ -31,7 +31,7 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
   'sgx-mmu.c',
   'sgx-worker.c',
   'sgx535.c',
-  'sgx535-dump.c',
+  'sgx-dump.c',
   'm2scaler.c',
   'vxd375.c',
   'vxd375-dump.c',
