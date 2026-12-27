@@ -1232,6 +1232,82 @@ static void test_usse2_specialised(gconstpointer data)
     run_specialised(true, part & 1, 20, 0x71c9d5b3a4e8f60bull * (2 * seed + 1));
 }
 
+static const char division_suffix[] =
+    "void main()\n"
+    "{\n"
+    "    uint b = gl_GlobalInvocationID.x * 3u;\n"
+    "    st[b + 2u] = floatBitsToUint(usse_div(uintBitsToFloat(st[b]), uintBitsToFloat(st[b + 1u])));\n"
+    "}\n";
+
+/* usse_div is the host's division bit for bit wherever the operands and the quotient are normal numbers. a pixel
+ * weight goes through it, so a last bit off can move a texture coordinate to the next texel */
+static void test_usse2_division(void)
+{
+    enum { N = LANES * STRIDE / 3 / 64 * 64 };
+    static const uint32_t mantissa[] = { 0, 1, 2, 0x3fffff, 0x400000, 0x400001, 0x7ffffe, 0x7fffff };
+    g_autofree uint32_t *v = g_new0(uint32_t, N * 3);
+    SGXUsseVariant variant = { .file = 128, .scratch = 0, .usse2 = true };
+    g_autofree char *prefix = NULL, *src = NULL;
+    SGXVkPipeline pipe;
+    uint32_t *spv, checked = 0, wrong = 0;
+    size_t nwords;
+    char err[1024];
+    Harness h;
+
+    if (!harness_init(&h, true, INTERPRETER_NONE, 128, 0)) {
+        return;
+    }
+    src = sgx_usse_shader_source(&variant, prefix_for(true, &prefix), division_suffix);
+    g_assert_nonnull(src);
+    if (!sgx_vk_compile(h.vk, "usse-division", src, &spv, &nwords, err, sizeof(err))) {
+        g_error("%s", err);
+    }
+    g_assert_true(sgx_vk_pipeline_init(h.vk, &pipe, spv, nwords, 2, 0, err, sizeof(err)));
+    g_free(spv);
+    rng_state = 0x5eed;
+    for (uint32_t i = 0; i < N; i++) {
+        /* one in four has the mantissas where rounding goes wrong first, and half have exponents near 1.0 */
+        for (uint32_t k = 0; k < 2; k++) {
+            uint32_t m = i % 4 ? rnd() & 0x7fffff : mantissa[rnd() % ARRAY_SIZE(mantissa)];
+            uint32_t e = i % 2 ? 1 + rnd() % 254 : 120 + rnd() % 16;
+
+            v[3 * i + k] = (rnd() & 0x80000000u) | e << 23 | m;
+        }
+        if (i % 8 == 1) {
+            v[3 * i] = 0x3f800000u;
+        }
+    }
+
+    SGXVkBuffer *bufs[2] = { &h.state, &h.prog };
+
+    g_assert_true(sgx_vk_upload(h.vk, &h.state, 0, v, (size_t)N * 12, err, sizeof(err)));
+    g_assert_true(sgx_vk_dispatch(h.vk, &pipe, bufs, NULL, N / 64, 1, 1, err, sizeof(err)));
+    g_assert_true(sgx_vk_download(h.vk, &h.state, 0, v, (size_t)N * 12, err, sizeof(err)));
+    g_assert_true(sgx_vk_flush(h.vk, err, sizeof(err)));
+    for (uint32_t i = 0; i < N; i++) {
+        float a, b, q;
+        uint32_t want;
+
+        memcpy(&a, &v[3 * i], 4);
+        memcpy(&b, &v[3 * i + 1], 4);
+        q = a / b;
+        memcpy(&want, &q, 4);
+
+        if (!isnormal(q)) {
+            continue;
+        }
+        checked++;
+        if (want != v[3 * i + 2] && wrong++ < 5) {
+            g_test_message("%08x / %08x: host %08x, shader %08x", v[3 * i], v[3 * i + 1], want, v[3 * i + 2]);
+        }
+    }
+    g_test_message("division: %u of %u checked, %u wrong", checked, (uint32_t)N, wrong);
+    g_assert_cmpuint(checked, >, N / 2);
+    g_assert_cmpuint(wrong, ==, 0);
+    sgx_vk_pipeline_destroy(h.vk, &pipe);
+    harness_free(&h);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1242,6 +1318,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse-glsl/specialised-lone", test_specialised_lone);
     g_test_add_func("/sgx/usse-glsl/specialised-quad", test_specialised_quad);
     g_test_add_func("/sgx/usse-glsl/moved-program-source", test_moved_program_source);
+    g_test_add_func("/sgx/usse-glsl/usse2-division", test_usse2_division);
     g_test_add_func("/sgx/usse-glsl/usse2-lone-exact", test_usse2_lone_exact);
     g_test_add_func("/sgx/usse-glsl/usse2-quad-exact", test_usse2_quad_exact);
     g_test_add_func("/sgx/usse-glsl/usse2-lone-tolerant", test_usse2_lone_tolerant);

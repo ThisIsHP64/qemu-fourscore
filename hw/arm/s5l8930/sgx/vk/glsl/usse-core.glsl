@@ -146,6 +146,7 @@ uint as_bits(float f)
     return floatBitsToUint(f);
 }
 
+//@535
 /*
  * a / b rounded correctly, as the host's division is: gpu division may be off by a few ulp (vulkan allows
  * 2.5). one fused correction step on the reciprocal's quotient gives the correctly rounded result whenever
@@ -164,6 +165,43 @@ float usse_div(float a, float b)
     }
     return q1;
 }
+//@543
+/*
+ * a / b rounded correctly, as the host's division is: gpu division may be off by a few ulp (vulkan allows 2.5),
+ * and a driver may split fma() into two rounded steps, so the remainder is taken in integers. it stays within a
+ * few divisors of zero, so 32 wrapping bits hold it. a tie cannot happen: a quotient of two 24 bit
+ * numbers never ends exactly at its 25th bit. operands and results that are not normal numbers keep the plain division
+ */
+float usse_div(float a, float b)
+{
+    uint ua = floatBitsToUint(a), ub = floatBitsToUint(b);
+    int ea = int(ua >> 23 & 255u), eb = int(ub >> 23 & 255u);
+    uint ma = (ua & 0x7fffffu) | 0x800000u, mb = (ub & 0x7fffffu) | 0x800000u;
+    int shift = ma >= mb ? 23 : 24, e = ea - eb + 150 - shift;
+    precise float plain = a / b;
+
+    if (ea == 0 || ea == 255 || eb == 0 || eb == 255 || e < 1 || e > 254) {
+        return plain;
+    }
+    precise float guess = float(ma) / float(mb) * float(1 << shift);
+    uint q = uint(guess);
+    int d = int(mb), rem = int((ma << uint(shift)) - q * mb);
+    precise float off = floor(float(rem) / float(d));
+
+    q += uint(int(off));
+    rem -= int(off) * d;
+    if (rem < 0) {
+        q--;
+        rem += d;
+    } else if (rem >= d) {
+        q++;
+        rem -= d;
+    }
+    q += 2 * rem > d ? 1u : 0u;
+    /* a quotient that rounds up to the next power of two carries into the exponent */
+    return uintBitsToFloat(((ua ^ ub) & 0x80000000u) | ((uint(e - 1) << 23) + q));
+}
+//@end
 
 /* a c10 channel value (-512 to 511) over 255, rounded as the host rounds it: the includer's table */
 float usse_c10_unit(int c)
