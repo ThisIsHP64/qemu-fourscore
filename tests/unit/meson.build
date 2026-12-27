@@ -235,7 +235,7 @@ slow_tests = {
   'test-crypto-tlscredsx509': 90,
   'test-crypto-tlssession': 90,
   'test-replication': 60,
-  # the gpu usse interpreter's differential fuzz: about 90 s on the software vulkan device
+  # the gpu usse interpreter's differential fuzz: about 130 s on the software vulkan device
   'test-sgx-usse-glsl': 300,
   # every synthetic render on both pixel stages, the gpu's pipelines compiled on the software device
   'test-sgx-render-vk': 300,

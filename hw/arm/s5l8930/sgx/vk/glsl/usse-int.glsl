@@ -29,7 +29,19 @@ bool fetch_color(Operand op, int offset, out int c[4])
         for (int i = 0; i < 3; i++) {
             c[i] = sign_extend_bits(v >> (10 * i) & 0x3ffu, 10);
         }
+//@535
         c[3] = slot >= 0 ? usse_c10_alpha[slot] : c[0];
+//@543
+        if (slot >= 0) {
+            c[3] = usse_c10_alpha[slot];
+        } else {
+            /* registers are 64 bits wide: alpha follows the 32 bits of rgb */
+            if (!usse_read(op, offset + 1, v)) {
+                return false;
+            }
+            c[3] = sign_extend_bits(v & 0x3ffu, 10);
+        }
+//@end
     } else {
         for (int i = 0; i < 4; i++) {
             c[i] = int(v >> (8 * i) & 0xffu);
@@ -55,9 +67,20 @@ bool store_color(Operand dst, int offset, int c[4], uint mask)
         }
         if (slot >= 0 && (mask >> 3 & 1u) != 0u) {
             usse_c10_alpha[slot] = clampi(c[3], -512, 511);
+//@535
         } else if (slot < 0 && (mask & 9u) == 8u) {
             res = (res & ~0x3ffu) | (uint(clampi(c[3], -512, 511)) & 0x3ffu);
         }
+//@543
+        } else if ((mask >> 3 & 1u) != 0u) {
+            uint next;
+
+            if (!usse_read(dst, offset + 1, next) ||
+                !usse_write(dst, offset + 1, (next & ~0x3ffu) | (uint(clampi(c[3], -512, 511)) & 0x3ffu))) {
+                return false;
+            }
+        }
+//@end
     } else {
         for (int i = 0; i < 4; i++) {
             uint ch = uint(clampi(c[i], 0, 255));
@@ -185,7 +208,11 @@ void usse_exec_sopwm(uvec2 w)
     Operand src2 = usse_format_c10(usse_decode_src(w, 2, true));
     uint c1 = sop_c1(w), c2 = sop_c2(w);
     uint cop = hi_bits(w, 20, 21), aop = hi_bits(w, 9, 10);
+//@535
     uint mask = hi_bits(w, 12, 12) | hi_bits(w, 13, 13) << 1 | hi_bits(w, 14, 14) << 2 | hi_bits(w, 11, 11) << 3;
+//@543
+    uint mask = hi_bits(w, 11, 14);
+//@end
     int s1[4], s2[4], res[4];
 
     if (!usse_pred2(hi_bits(w, 25, 26))) {
@@ -408,6 +435,12 @@ void usse_exec_ima16(uvec2 w)
     bool sgn = h1(w, 11), sat = h1(w, 10);
     Repeat rep = Repeat(hi_bits(w, 12, 14) + 1u, 0xffffu, true, int[4](0, 0, 0, 0));
 
+//@543
+    if (h1(w, 24) || hi_bits(w, 3, 4) != 0u) {
+        usse_fail(USSE_ERR_UNSUPPORTED);  /* absolute value and or shift forms */
+        return;
+    }
+//@end
     if (!usse_pred2(hi_bits(w, 25, 26))) {
         return;
     }
@@ -511,6 +544,7 @@ void usse_exec_imae(uvec2 w)
     }
 }
 
+//@535
 /* hw 18: dot3 / dot4, the lowp dot product scaled by cs into every channel */
 void usse_exec_dot(uvec2 w)
 {
@@ -565,6 +599,7 @@ void usse_exec_dot(uvec2 w)
     }
 }
 
+//@end
 /* hw 1a ima32: dst = low 32 bits of src0 * src1 + src2; the high word optionally into i0-i2 */
 void usse_exec_ima32(uvec2 w)
 {
@@ -574,6 +609,7 @@ void usse_exec_ima32(uvec2 w)
     uint hi = hi_bits(w, 4, 6), cin = hi_bits(w, 10, 11);
     Repeat rep = Repeat(hi_bits(w, 12, 14) + 1u, 0xffffu, true, int[4](0, 0, 0, 0));
 
+//@535
     if (h1(w, 20)) {
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
@@ -581,6 +617,15 @@ void usse_exec_ima32(uvec2 w)
     if (!usse_pred2(hi_bits(w, 25, 26))) {
         return;
     }
+//@543
+    if (h1(w, 20) || h1(w, 21)) {
+        usse_fail(USSE_ERR_UNSUPPORTED);
+        return;
+    }
+    if (!usse_pred3(hi_bits(w, 24, 26))) {
+        return;
+    }
+//@end
     if (dst.bank == BANK_BAD || src1.bank == BANK_BAD || src2.bank == BANK_BAD) {
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
@@ -624,6 +669,7 @@ void usse_exec_ima32(uvec2 w)
     }
 }
 
+//@535
 /* an efo source modifier: 1 negates, 2 and 3 abs and -abs (see usse-int.c) */
 float efo_modify(float v, uint mod)
 {
@@ -714,3 +760,4 @@ void usse_exec_efo(uvec2 w)
         }
     }
 }
+//@end

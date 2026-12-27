@@ -97,6 +97,7 @@ float usse_scalar_op(uint op, float x)
     return r;
 }
 
+//@535
 /* hw 0 (fmad fadm fmsa fsubflr), hw 2 (fdp fdpc fddp fddpc) and hw 3 (fmaxmin fminmax) */
 void usse_exec_float(uvec2 w, uint op)
 {
@@ -809,6 +810,7 @@ void usse_exec_pck(uvec2 w)
     }
 }
 
+//@end
 /* the alu of a test: per channel results of one of the groups of l14-19; chans is the number of channels */
 bool test_alu(uint alu, Operand a, Operand b, int off_a, int off_b, out uint bits, out float res[4],
               out int chans)
@@ -926,6 +928,7 @@ bool test_cond(uvec2 w, float r)
     return and_ ? s && z : s || z;
 }
 
+//@535
 bool test_chan(uvec2 w, float res[4], int chans, uint chan)
 {
     if (chans == 1) {
@@ -1012,6 +1015,7 @@ void usse_exec_test(uvec2 w, bool mask_form)
     }
 }
 
+//@end
 /* hw 0a-0e: and or xor shl rol shr asr rlp */
 void usse_exec_bitwise(uvec2 w, uint op)
 {
@@ -1027,9 +1031,17 @@ void usse_exec_bitwise(uvec2 w, uint op)
         usse_fail(USSE_ERR_UNSUPPORTED);
         return;
     }
+//@535
     if (!h1(w, 21) && rep.mask == 0u) {
         rep.mask = 1u;
     }
+//@543
+    if (h1(w, 2) || op == 0x0eu) {
+        usse_fail(USSE_ERR_UNSUPPORTED);  /* 16 bit operands */
+        return;
+    }
+    rep = Repeat(hi_bits(w, 12, 15) + 1u, 0xffffu, true, int[4](0, 0, 0, 0));
+//@end
     bool go = true;
 
     for (uint n = 0u; n < rep.count; n++) {

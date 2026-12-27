@@ -3,6 +3,10 @@
 
 each file becomes `static const char sgx_glsl_<stem>[]`, with dashes in the stem turned into underscores,
 so the gpu back end compiles its shaders from the binary rather than from the source tree at runtime.
+
+the same text for the sgx543 is `sgx_glsl2_<stem>[]`. lines between `//@535` or `//@543` and the next marker
+belong to that core only, and `//@end` goes back to both. they are picked here and not with an #ifdef, since a
+driver's shader cache is keyed by the text: one core's shaders must not change with the other's.
 """
 import sys
 from pathlib import Path
@@ -17,6 +21,22 @@ def c_literal(text: str) -> str:
     return "\n".join(out) if out else '    ""'
 
 
+def for_core(text: str, core: str) -> str:
+    """the text as one core sees it, without the markers."""
+    out = []
+    section = ""
+    for number, line in enumerate(text.splitlines(keepends=True), 1):
+        if line.startswith("//@"):
+            section = line[3:].strip()
+            if section not in ("535", "543", "end"):
+                raise ValueError(f"line {number}: unknown marker {line.strip()}")
+        elif section in ("", "end", core):
+            out.append(line)
+    if section not in ("", "end"):
+        raise ValueError(f"the last {section} section has no end")
+    return "".join(out)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 3:
         print("usage: glsl-embed.py OUT.h FILE.glsl...", file=sys.stderr)
@@ -27,11 +47,14 @@ def main(argv: list[str]) -> int:
         path = Path(name)
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError as exc:
-            print(f"glsl-embed.py: {exc}", file=sys.stderr)
+            variants = [("sgx_glsl", for_core(text, "535")), ("sgx_glsl2", for_core(text, "543"))]
+        except (OSError, ValueError) as exc:
+            print(f"glsl-embed.py: {name}: {exc}", file=sys.stderr)
             return 1
         stem = path.stem.replace("-", "_")
-        parts.append(f"static const char sgx_glsl_{stem}[] =\n{c_literal(text)};\n")
+        for prefix, variant in variants:
+            if variant.strip():
+                parts.append(f"static const char {prefix}_{stem}[] =\n{c_literal(variant)};\n")
     parts.append("#endif")
     out.write_text("\n".join(parts) + "\n", encoding="utf-8")
     return 0

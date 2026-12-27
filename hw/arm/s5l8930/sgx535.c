@@ -36,13 +36,11 @@
  */
 
 #include "qemu/osdep.h"
-#include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/thread.h"
 #include "qapi/error.h"
-#include "qapi/visitor.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "hw/core/irq.h"
@@ -51,10 +49,6 @@
 #include "hw/arm/s5l8930/sgx535.h"
 #include "sgx/job.h"
 #include "sgx/pbe.h"
-#include "sgx/tex.h"
-#ifdef CONFIG_SGX_VULKAN
-#include "sgx/vk/vk-pixel.h"
-#endif
 
 #define SGX_CLKGATESTATUS       0x004
 #define SGX_SOFT_RESET          0x080
@@ -115,10 +109,6 @@
 /* the largest frame the renderer accepts (the iphone 4 panel is 640 x 960) and how many failures are logged */
 #define SGX_RENDER_MAX_DIM      2048u
 #define SGX_RENDER_LOG_LIMIT    8
-/* a render this long (microseconds) is logged with its time split, since longer ones make the kext call the core hung */
-#define SGX_SLOW_RENDER_US      100000
-/* decoded texture bytes kept between renders: a few screens of full size layers */
-#define SGX_TEX_STORE_LIMIT     (256u << 20)
 
 typedef struct SGXRingLayout {
     const char *name;
@@ -229,26 +219,6 @@ static void sgx_render_failed(S5L8930SGXState *s, const char *why)
 }
 
 /*
- * a render that holds the worker long enough for the kext to call the core hung, with where its time went,
- * so a stall can be traced to the stage (and the device) that caused it
- */
-static void sgx_note_slow_render(S5L8930SGXState *s, const SGXRenderJob *job, const SGXRenderStats *st,
-                                 int64_t us)
-{
-    if (us < SGX_SLOW_RENDER_US || s->slow_renders++ >= SGX_RENDER_LOG_LIMIT) {
-        return;
-    }
-    info_report("s5l8930-sgx535: render %u took %" PRId64 " ms on a %ux%u target: front %" PRIu64
-                " pixel %" PRIu64 " (gpu %" PRIu64 ": plan %" PRIu64 " save %" PRIu64 " copy %" PRIu64
-                " wait %" PRIu64 ") io %" PRIu64 " ms; %u draws, %u on the gpu, %u fallback, %u reruns, "
-                "%u pixels",
-                s->renders, us / 1000, sgx_job_frame_width(job), sgx_job_frame_height(job),
-                st->front_us / 1000, st->pixel_us / 1000, st->gpu_us / 1000, st->plan_us / 1000,
-                st->save_us / 1000, st->copy_us / 1000, st->wait_us / 1000, st->io_us / 1000, st->draws,
-                st->gpu_draws, st->cpu_fallback_draws, st->gpu_reruns, st->pixels);
-}
-
-/*
  * draws a render or transfer packet into its target surface with the software renderer. the job completes
  * either way: a packet that cannot be drawn only costs the picture, never the guest's stamps.
  */
@@ -259,7 +229,7 @@ static void sgx_render_packet(S5L8930SGXState *s, SGXCommand *c, uint32_t packet
     SGXRenderStats stats;
     const char *why;
     bool ended, ok;
-    int64_t start = g_get_monotonic_time();
+    int64_t start = g_get_monotonic_time(), us;
 
     if (!s->render) {
         return;
@@ -272,8 +242,7 @@ static void sgx_render_packet(S5L8930SGXState *s, SGXCommand *c, uint32_t packet
         return;
     }
     job.threads = s->render_threads;
-    job.gpu = s->gpu;
-    job.texstore = s->texstore;
+    sgx_host_attach(&s->host, &job);
     memcpy(job.bif, c->bif, sizeof(job.bif));
     if (sgx_job_frame_width(&job) > SGX_RENDER_MAX_DIM || sgx_job_frame_height(&job) > SGX_RENDER_MAX_DIM) {
         sgx_render_failed(s, "implausible frame size");
@@ -287,15 +256,10 @@ static void sgx_render_packet(S5L8930SGXState *s, SGXCommand *c, uint32_t packet
     } else if (!ended || stats.errors) {
         sgx_render_failed(s, stats.errors ? stats.last_error : "vdm stream not walked to its end");
     }
-    sgx_note_slow_render(s, &job, &stats, g_get_monotonic_time() - start);
-    s->render_us += g_get_monotonic_time() - start;
-    s->gpu_us += stats.gpu_us;
-    s->front_us += stats.front_us;
-    s->io_us += stats.io_us;
-    s->gpu_draws += stats.gpu_draws;
-    s->cpu_fallback_draws += stats.cpu_fallback_draws;
-    s->cpu_unsupported_draws += stats.cpu_unsupported_draws;
-    s->gpu_reruns += stats.gpu_reruns;
+    us = g_get_monotonic_time() - start;
+    sgx_host_note_slow(TYPE_S5L8930_SGX, s->renders, &job, &stats, us, &s->slow_renders);
+    s->render_us += us;
+    sgx_host_count(&s->host, &stats);
 }
 
 static void sgx_apply_records(S5L8930SGXState *s, const SGXCommand *c, uint32_t packet,
@@ -623,52 +587,12 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->render_errors = 0;
     s->slow_renders = 0;
     s->render_us = 0;
-    s->gpu_us = 0;
-    s->front_us = 0;
-    s->io_us = 0;
-    s->gpu_draws = 0;
-    s->cpu_fallback_draws = 0;
-    s->cpu_unsupported_draws = 0;
-    s->gpu_reruns = 0;
+    sgx_host_reset_counters(&s->host);
 }
 
 static void sgx_reset_exit(Object *obj, ResetType type)
 {
     sgx_update_irq(S5L8930_SGX(obj));
-}
-
-/* the gpu's fragment program pipelines as ready/failed/pending, empty without a gpu pixel stage */
-static void sgx_get_gpu_programs(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
-{
-    S5L8930SGXState *s = S5L8930_SGX(obj);
-    g_autofree char *text = NULL;
-
-#ifdef CONFIG_SGX_VULKAN
-    if (s->gpu) {
-        uint32_t ready, failed, pending;
-
-        sgx_vk_pixel_compile_counts(s->gpu, &ready, &failed, &pending);
-        text = g_strdup_printf("%u/%u/%u", ready, failed, pending);
-    }
-#endif
-    if (!text) {
-        text = g_strdup("");
-    }
-    visit_type_str(v, name, &text, errp);
-}
-
-/* texture decodes the store saved and decodes it made, as hits/misses */
-static void sgx_get_texture_decodes(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
-{
-    S5L8930SGXState *s = S5L8930_SGX(obj);
-    uint64_t hits = 0, misses = 0;
-    g_autofree char *text = NULL;
-
-    if (s->texstore) {
-        sgx_tex_store_counts(s->texstore, &hits, &misses);
-    }
-    text = g_strdup_printf("%" PRIu64 "/%" PRIu64, hits, misses);
-    visit_type_str(v, name, &text, errp);
 }
 
 static void sgx_init(Object *obj)
@@ -689,51 +613,17 @@ static void sgx_init(Object *obj)
     object_property_add_uint32_ptr(obj, "draws-skipped", &s->draws_skipped, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "render-errors", &s->render_errors, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "render-us", &s->render_us, OBJ_PROP_FLAG_READ);
-    object_property_add_uint64_ptr(obj, "gpu-us", &s->gpu_us, OBJ_PROP_FLAG_READ);
-    object_property_add_uint64_ptr(obj, "front-us", &s->front_us, OBJ_PROP_FLAG_READ);
-    object_property_add_uint64_ptr(obj, "io-us", &s->io_us, OBJ_PROP_FLAG_READ);
-    object_property_add_uint32_ptr(obj, "gpu-draws", &s->gpu_draws, OBJ_PROP_FLAG_READ);
-    object_property_add_uint32_ptr(obj, "cpu-fallback-draws", &s->cpu_fallback_draws, OBJ_PROP_FLAG_READ);
-    object_property_add_uint32_ptr(obj, "cpu-unsupported-draws", &s->cpu_unsupported_draws, OBJ_PROP_FLAG_READ);
-    object_property_add_uint32_ptr(obj, "gpu-reruns", &s->gpu_reruns, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "jobs-pending", &s->jobs_pending, OBJ_PROP_FLAG_READ);
-    object_property_add(obj, "gpu-programs", "string", sgx_get_gpu_programs, NULL, NULL, NULL);
-    object_property_add(obj, "texture-decodes", "string", sgx_get_texture_decodes, NULL, NULL, NULL);
-}
-
-/* opens the gpu pixel stage when asked for; without a usable device the renders stay on the cpu */
-static bool sgx_open_renderer(S5L8930SGXState *s, Error **errp)
-{
-    if (!s->renderer || strcmp(s->renderer, "cpu") == 0) {
-        return true;
-    }
-    if (strcmp(s->renderer, "vulkan") != 0) {
-        error_setg(errp, "s5l8930-sgx535: renderer must be cpu or vulkan, not \"%s\"", s->renderer);
-        return false;
-    }
-#ifdef CONFIG_SGX_VULKAN
-    char err[256];
-
-    s->gpu = sgx_vk_pixel_new(s->render_device, s->render_cache, err, sizeof(err));
-    if (s->gpu) {
-        info_report("s5l8930-sgx535: gpu pixel stage on %s", sgx_vk_pixel_device(s->gpu));
-    } else {
-        warn_report("s5l8930-sgx535: no gpu pixel stage (%s), rendering on the cpu", err);
-    }
-#else
-    warn_report("s5l8930-sgx535: built without vulkan and shaderc, rendering on the cpu");
-#endif
-    return true;
+    sgx_host_add_counters(&s->host, obj);
 }
 
 static void sgx_realize(DeviceState *dev, Error **errp)
 {
     S5L8930SGXState *s = S5L8930_SGX(dev);
 
-    if (!sgx_open_renderer(s, errp)) {
+    if (!sgx_host_open(&s->host, TYPE_S5L8930_SGX, errp)) {
         return;
     }
-    s->texstore = sgx_tex_store_new(SGX_TEX_STORE_LIMIT);
     /* the packet capture reads the registers at the moment of each packet, so it keeps jobs on the kick */
     if (!s->render_async || s->dump.path) {
         return;
@@ -780,12 +670,7 @@ static void sgx_unrealize(DeviceState *dev)
 
     sgx_worker_stop(&s->worker);
     sgx_dump_close(&s->dump);
-    sgx_tex_store_free(s->texstore);
-    s->texstore = NULL;
-#ifdef CONFIG_SGX_VULKAN
-    sgx_vk_pixel_free(s->gpu);
-#endif
-    s->gpu = NULL;
+    sgx_host_close(&s->host);
 }
 
 static const Property sgx_properties[] = {
@@ -802,11 +687,7 @@ static const Property sgx_properties[] = {
     DEFINE_PROP_UINT32("render-threads", S5L8930SGXState, render_threads, 0),
     /* runs kicked jobs on a worker thread that completes them later, instead of inside the guest's kick */
     DEFINE_PROP_BOOL("render-async", S5L8930SGXState, render_async, true),
-    /* cpu or vulkan: the gpu pixel stage, with draws whose pipeline is still compiling left to the cpu. the cpu
-     * stays the default until the gpu stage has been checked live */
-    DEFINE_PROP_STRING("renderer", S5L8930SGXState, renderer),
-    DEFINE_PROP_STRING("render-device", S5L8930SGXState, render_device),
-    DEFINE_PROP_STRING("render-cache", S5L8930SGXState, render_cache),
+    DEFINE_SGX_HOST_PROPERTIES(S5L8930SGXState, host),
 };
 
 static void sgx_class_init(ObjectClass *klass, const void *data)

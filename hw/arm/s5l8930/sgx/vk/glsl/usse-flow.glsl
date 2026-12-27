@@ -64,6 +64,13 @@ bool usse_insn_is_end(uvec2 w)
 {
     uint op = hi_bits(w, 27, 31);
 
+//@543
+    /* the vector classes, most of which use bit h18 for an operand */
+    if (op <= 0x07u) {
+        /* a conditional move extends a bank with it */
+        return (op == 0x03u || op == 0x06u || (op == 0x07u && hi_bits(w, 14, 15) == 0u)) && h1(w, 18);
+    }
+//@end
     switch (op) {
     case 0x07u: case 0x09u: case 0x0fu: case 0x1bu: case 0x1cu: case 0x1du: case 0x1eu:
         return false;
@@ -131,6 +138,12 @@ void usse_exec_special(uvec2 w, inout uint next)
         if (flow == 5u || (flow == 0u && h1(w, 19))) {
             return;
         }
+//@543
+        if (flow <= 1u && lo_bits(w, 20, 21) != 0u) {
+            usse_fail(USSE_ERR_UNSUPPORTED);  /* branches on any or all lanes of the quad */
+            return;
+        }
+//@end
         if (!usse_pred3(op)) {
             return;
         }
@@ -218,6 +231,7 @@ void usse_exec_special(uvec2 w, inout uint next)
         case 3u:
             usse_emits++;
             usse_last_emit_target = hi_bits(w, 14, 15);
+//@535
             if (usse_last_emit_target == 0u && usse_emit_word_count + 2u <= 16u) {
                 uint v0, v1;
 
@@ -227,6 +241,12 @@ void usse_exec_special(uvec2 w, inout uint next)
                 }
                 usse_emit_word_count += 2u;
             }
+//@543
+            if (usse_last_emit_target == 0u && usse_emit_word_count + 6u <= 16u) {
+                usse2_emit(w);
+                usse_emit_word_count += 6u;
+            }
+//@end
             return;
         case 4u: {
             Operand dst = usse_decode_dst(w, true);
@@ -249,6 +269,7 @@ void usse_exec_special(uvec2 w, inout uint next)
             return;
         }
     }
+//@535
     if ((group & 3u) == 3u) {
         switch (op) {
         case 0u:
@@ -285,6 +306,17 @@ void usse_exec_special(uvec2 w, inout uint next)
             return;
         }
     }
+//@543
+    if ((group & 3u) == 3u) {
+        /* kill, the one form of the slot that is modelled */
+        if (op == 1u && hi_bits(w, 11, 19) == 0u && hi_bits(w, 2, 8) == 0u && lo_bits(w, 28, 31) == 0xfu) {
+            usse_killed = usse_pred2(hi_bits(w, 9, 10));
+            return;
+        }
+        usse_fail(USSE_ERR_UNSUPPORTED);
+        return;
+    }
+//@end
     if (group == 4u && op == 2u) {
         if (h1(w, 18) && lo_bits(w, 0, 17) != 0u) {
             usse_next_phase = target_index(absolute_target(w));
@@ -437,6 +469,7 @@ void usse_exec_st(uvec2 w)
     }
 }
 
+//@535
 /*
  * hw 4: fdsx / fdsy. the derivative is the right (lower) lane's value minus the left (upper) one's; every
  * lane of the quad reads its own register and the shuffles hand the pair over, whether or not the lane
@@ -636,11 +669,158 @@ void usse_exec_smp(uvec2 w, bool runs_here)
     }
 }
 
+//@543
+/*
+ * the derivative forms of hw 01 and 02: the right (lower) lane's value minus the left (upper) one's. every lane of
+ * the quad reads its own register and the shuffles hand the pair over, whether or not the lane itself runs this
+ * instruction (runs_here), as the c version reads the other lanes' states
+ */
+void usse_exec_deriv(uvec2 w, bool runs_here)
+{
+    uint mask = hi_bits(w, 7, 10);
+    VecOp dst, s1, s2;
+    float v[4], res[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    bool run;
+
+    usse2_decode_nmad(w, dst, s1, s2);
+    if (!usse2_pred_vec(hi_bits(w, 24, 26), run)) {
+        if (runs_here) {
+            usse_fail(USSE_ERR_UNSUPPORTED);
+        }
+        return;
+    }
+    run = run && runs_here;
+#ifdef USSE_QUAD_MODE
+    {
+        bool dy = lo_bits(w, 12, 14) == 4u, ok = usse2_read(s1, 0, mask, v);
+        uint okn = dy ? quad_v(ok ? 1u : 0u) : quad_h(ok ? 1u : 0u);
+        bool first = (usse_lane() & (dy ? 2u : 1u)) == 0u;
+
+        for (int i = 0; i < 4; i++) {
+            float other = dy ? quad_vf(v[i]) : quad_hf(v[i]);
+            float va = first ? v[i] : other, vb = first ? other : v[i];
+            precise float d = vb - va;
+
+            res[i] = d;
+        }
+        if (run && (!ok || okn == 0u)) {
+            usse_fail(USSE_ERR_REGISTER);
+            return;
+        }
+    }
+#endif
+    if (run && !usse2_write(dst, 0, mask, res)) {
+        usse_fail(USSE_ERR_REGISTER);
+    }
+}
+
+/* hw 1c: smp. the result is the texel's own format, or one float per channel. with no lod source the level comes
+ * from the quad's coordinates */
+void usse_exec_smp(uvec2 w, bool runs_here)
+{
+    const uint formats[4] = uint[4](VF_F32, VF_F16, VF_C10, VF_O8);
+    uint dim = hi_bits(w, 10, 11) + 1u, lod_mode = hi_bits(w, 8, 9), conv = hi_bits(w, 14, 15);
+    uint cfmt = hi_bits(w, 3, 4), ncomp = min(dim, 3u), cmask = (1u << ncomp) - 1u;
+    VecOp src = usse2_src0(lo_bits(w, 14, 20), hi_bits(w, 2, 2), h1(w, 18), true, 8u, formats[cfmt]);
+    VecOp state = usse2_src12(lo_bits(w, 7, 13), lo_bits(w, 30, 31), h1(w, 17), true, 8u, VF_F32);
+    VecOp lod = usse2_src12(lo_bits(w, 0, 6), lo_bits(w, 28, 29), h1(w, 16), true, 8u, formats[cfmt]);
+    VecOp dst = usse2_dst(lo_bits(w, 21, 27), h1(w, 7) ? 2u : 0u, false, false, 7u, conv == 2u ? VF_F16 : VF_F32);
+    float coord[4], grad[6] = float[6](0.0, 0.0, 0.0, 0.0, 0.0, 0.0), lodv = 0.0;
+    bool have, has_grad = false, go = true;
+    uint words[4], res[4], count;
+
+    /* gather and level queries (h5-6), and the conversion nothing is known to use */
+    if (dim > 3u || conv == 1u || cfmt == 3u || hi_bits(w, 5, 6) != 0u || state.bank > BANK_SA || state.gpi) {
+        if (runs_here) {
+            usse_fail(USSE_ERR_UNSUPPORTED);
+        }
+        return;
+    }
+    /* lanes outside the running group still give their coordinates, a failed read only from the group errs */
+    have = usse2_read(src, 0, cmask, coord);
+#ifdef USSE_QUAD_MODE
+    if (lod_mode == 0u) {
+        uint lane = usse_lane();
+        uint hv = quad_h(have ? 1u : 0u), vv = quad_v(have ? 1u : 0u);
+        bool left = (lane & 1u) == 0u, top = (lane & 2u) == 0u;
+
+        has_grad = have && hv != 0u && vv != 0u;
+        /* one subtraction of the right (lower) value minus the left (upper) one, so equal ones give +0 */
+        for (uint c = 0u; c < 3u; c++) {
+            float ch = quad_hf(coord[c]), cv = quad_vf(coord[c]);
+            float x0 = left ? coord[c] : ch, x1 = left ? ch : coord[c];
+            float y0 = top ? coord[c] : cv, y1 = top ? cv : coord[c];
+            precise float gx = x1 - x0;
+            precise float gy = y1 - y0;
+
+            grad[c] = has_grad ? gx : 0.0;
+            grad[3u + c] = has_grad ? gy : 0.0;
+        }
+    }
+#endif
+    if (runs_here && !have) {
+        usse_fail(USSE_ERR_REGISTER);
+        return;
+    }
+    if (!runs_here || !usse_pred3(hi_bits(w, 24, 26))) {
+        return;
+    }
+    for (uint i = 0u; i < 4u; i++) {
+        words[i] = 0u;
+        if (go && !usse2_read_bits(state, 0, i, words[i])) {
+            go = false;
+        }
+    }
+    if (!go) {
+        usse_fail(USSE_ERR_REGISTER);
+        return;
+    }
+    if (lod_mode == 1u || lod_mode == 2u) {
+        float v[4];
+
+        if (!usse2_read(lod, 0, 1u, v)) {
+            usse_fail(USSE_ERR_REGISTER);
+            return;
+        }
+        lodv = v[0];
+    } else if (lod_mode == 3u) {
+        float g[4];
+
+        if (ncomp != 2u) {
+            usse_fail(USSE_ERR_UNSUPPORTED);
+            return;
+        }
+        if (!usse2_read(lod, 0, 0xfu, g)) {
+            usse_fail(USSE_ERR_REGISTER);
+            return;
+        }
+        grad = float[6](g[0], g[1], 0.0, g[2], g[3], 0.0);
+        has_grad = true;
+    }
+    if (!usse_texture_sample(words, dim, vec3(coord[0], coord[1], coord[2]), int(lod_mode), lodv, grad, has_grad,
+                             conv != 0u, res, count)) {
+        usse_fail(USSE_ERR_SAMPLE);
+        return;
+    }
+    /* a constant bound: count is only known at run time, see the note on loops in usse-core.glsl */
+    for (uint i = 0u; i < 4u; i++) {
+        if (go && i < count) {
+            go = conv != 0u ? usse2_write_chan(dst, 0, i, uintBitsToFloat(res[i]))
+                            : usse2_write_bits(dst, 0, i, res[i]);
+            if (!go) {
+                usse_fail(USSE_ERR_REGISTER);
+            }
+        }
+    }
+}
+
+//@end
 /* one instruction of one instance, except the quad aware classes */
 void usse_exec_one(uvec2 w, inout uint next)
 {
     uint op = hi_bits(w, 27, 31);
 
+//@535
     switch (op) {
     case 0x00u: case 0x02u: case 0x03u: usse_exec_float(w, op); break;
     case 0x01u: usse_exec_scalar(w); break;
@@ -663,6 +843,29 @@ void usse_exec_one(uvec2 w, inout uint next)
     case 0x1du: usse_exec_ld(w); break;
     case 0x1eu: usse_exec_st(w); break;
     case 0x1fu: usse_exec_special(w, next); break;
+//@543
+    switch (op) {
+    case 0x00u: usse2_exec_vmad2(w); break;
+    case 0x01u: case 0x02u: usse2_exec_vnmad(w); break;
+    case 0x03u: usse2_exec_vmad(w); break;
+    case 0x04u: case 0x05u: usse2_exec_vdual(w); break;
+    case 0x06u: usse2_exec_vcomp(w); break;
+    case 0x07u: usse2_exec_vmov(w); break;
+    case 0x08u: usse2_exec_vpck(w); break;
+    case 0x09u: usse2_exec_vtst(w, false); break;
+    case 0x0fu: usse2_exec_vtst(w, true); break;
+    case 0x0au: case 0x0bu: case 0x0cu: case 0x0du: usse_exec_bitwise(w, op); break;
+    case 0x10u: usse_exec_sop2(w); break;
+    case 0x11u: usse_exec_sop3(w); break;
+    case 0x12u: usse_exec_sopwm(w); break;
+    case 0x13u: usse_exec_ima8(w); break;
+    case 0x14u: usse_exec_ima16(w); break;
+    case 0x15u: usse_exec_imae(w); break;
+    case 0x1au: usse_exec_ima32(w); break;
+    case 0x1du: usse_exec_ld(w); break;
+    case 0x1eu: usse_exec_st(w); break;
+    case 0x1fu: usse_exec_special(w, next); break;
+//@end
     default: usse_fail(USSE_ERR_UNSUPPORTED); break;
     }
 }
@@ -754,8 +957,13 @@ void usse_run()
         }
         w = usse_fetch(qpc);
         op = hi_bits(w, 27, 31);
+//@535
         if (op == 0x04u || op == 0x1cu) {
             if (op == 0x04u) {
+//@543
+        if (usse2_is_deriv(w) || op == 0x1cu) {
+            if (op != 0x1cu) {
+//@end
                 usse_exec_deriv(w, runs_here);
             } else {
                 usse_exec_smp(w, runs_here);

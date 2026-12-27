@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "usse-shader.h"
-#include "../usse-internal.h"
+#include "../usse2-internal.h"
 #include "hw/arm/s5l8930/sgx-glsl.h"
 
 #define HI_BITS(w, a, b) ((uint32_t)((w) >> (32 + (a))) & ((1u << ((b) - (a) + 1)) - 1))
@@ -72,6 +72,152 @@ static Operand formatted(uint32_t op, uint64_t w, Operand o)
     }
 }
 
+/* cover for usse2: only the temporaries have the internal registers on top, r124 of any other bank is a plain one */
+static void cover_scalar2(Operand op, uint32_t span, uint32_t *top, bool *dynamic)
+{
+    if (op.bank > BANK_SA || op.bank == BANK_R || op.idx || op.num < INTERNAL_BASE) {
+        cover(op, span, top, dynamic);
+    } else {
+        *top = USSE_REGS;
+    }
+}
+
+/* the same for an operand of a vector class */
+static void cover2(VecOperand op, uint32_t span, uint32_t *top, bool *dynamic)
+{
+    if (!op.internal) {
+        cover_scalar2((Operand){ .bank = op.bank, .num = op.num, .idx = op.idx }, span, top, dynamic);
+    }
+}
+
+/* the operand fields of vdual. a number counts whole vectors or single registers by the operation it goes with */
+static void cover_vdual(uint64_t w, uint32_t *top, bool *dynamic)
+{
+    uint32_t sel1 = HI_BITS(w, 12, 14) | (uint32_t)(!H1(w, 27) && H1(w, 22)) << 3;
+    uint32_t sel2 = LO_BITS(w, 18, 20) | HI_BITS(w, 11, 11) << 3, unified = H1(w, 10) ? sel1 : sel2;
+    bool vec_in = sel1 < 6 || sel2 < 6, vec_out = unified == 0 || (unified >= 3 && unified <= 5);
+
+    cover2(usse2_dst(LO_BITS(w, 21, 27), HI_BITS(w, 0, 1), false, vec_out, vec_out ? 8 : 7, VF_F32), 4, top, dynamic);
+    cover2(usse2_src12(LO_BITS(w, 0, 6), LO_BITS(w, 30, 31), false, vec_in, vec_in ? 8 : 7, VF_F32), 4, top, dynamic);
+}
+
+/* covers one usse2 instruction, whose vector classes each have their own fields. a vector reaches four registers,
+ * and a repeat moves it by two (or a whole one in vmad) unless moe setup says otherwise */
+static void cover_insn2(uint64_t w, uint32_t *top, bool *dynamic, bool *memory)
+{
+    static const USSEState usse2 = { .usse2 = true };
+    uint32_t op = HI_BITS(w, 27, 31), rep4 = HI_BITS(w, 12, 13), rep16 = HI_BITS(w, 12, 15);
+    bool dext = H1(w, 19), ext1 = H1(w, 17), ext2 = H1(w, 16);
+    uint32_t dbank = HI_BITS(w, 0, 1), bank1 = LO_BITS(w, 30, 31), bank2 = LO_BITS(w, 28, 29);
+    Operand dst = usse_operand_dst(&usse2, w, true), src1 = usse_operand_src(&usse2, w, 1, true);
+    Operand src2 = usse_operand_src(&usse2, w, 2, true);
+
+    switch (op) {
+    case 0x00:
+        cover2(usse2_dst(LO_BITS(w, 22, 27), dbank, false, true, 7, VF_F32), 4, top, dynamic);
+        cover2(usse2_src0(LO_BITS(w, 12, 17), H1(w, 2), false, true, 7, VF_F32), 4, top, dynamic);
+        cover2(usse2_src12(LO_BITS(w, 6, 11), bank1, ext1, true, 7, VF_F32), 4, top, dynamic);
+        cover2(usse2_src12(LO_BITS(w, 0, 5), bank2, ext2, true, 7, VF_F32), 4, top, dynamic);
+        return;
+    case 0x01:
+    case 0x02:
+        cover2(usse2_dst(LO_BITS(w, 22, 27), dbank, dext, true, 7, VF_F32), 4, top, dynamic);
+        cover2(usse2_src12(LO_BITS(w, 6, 11), bank1, ext1, true, 7, VF_F32), 4, top, dynamic);
+        cover2(usse2_src12(LO_BITS(w, 0, 5), bank2, ext2, true, 7, VF_F32), 4, top, dynamic);
+        return;
+    case 0x03:
+        cover2(usse2_dst(LO_BITS(w, 22, 27), dbank, dext, true, 7, VF_F32), 4 + 4 * rep4, top, dynamic);
+        cover2(usse2_src12(LO_BITS(w, 0, 5), bank1, ext1, true, 7, VF_F32), 4 + 4 * rep4, top, dynamic);
+        return;
+    case 0x04:
+    case 0x05:
+        cover_vdual(w, top, dynamic);
+        return;
+    case 0x06:
+        cover2(usse2_dst(LO_BITS(w, 21, 27), dbank, dext, true, 8, VF_F32), 4 + 2 * rep16, top, dynamic);
+        cover2(usse2_src12(LO_BITS(w, 7, 13), bank1, ext1, true, 8, VF_F32), 4 + 2 * rep16, top, dynamic);
+        return;
+    case 0x07: {
+        bool vector = HI_BITS(w, 8, 10) >= 3;
+        uint32_t bits = vector ? 7 : 6, span = 4 + 2 * rep4;
+
+        cover2(usse2_dst(LO_BITS(w, 18, 23), dbank, dext, vector, bits, VF_F32), span, top, dynamic);
+        cover2(usse2_src12(LO_BITS(w, 6, 11), bank1, ext1, vector, bits, VF_F32), span, top, dynamic);
+        if (HI_BITS(w, 14, 15)) {
+            cover2(usse2_src0(LO_BITS(w, 12, 17), H1(w, 2), H1(w, 18), vector, bits, VF_F32), span, top, dynamic);
+            cover2(usse2_src12(LO_BITS(w, 0, 5), bank2, ext2, vector, bits, VF_F32), span, top, dynamic);
+        }
+        return;
+    }
+    case 0x08: {
+        bool real = HI_BITS(w, 9, 11) >= VF_F16;
+
+        cover_scalar2(dst, 4 + rep16, top, dynamic);
+        cover2(usse2_src12(real ? LO_BITS(w, 8, 13) : LO_BITS(w, 7, 13), bank1, ext1, real, 7, VF_F32), 4 + 2 * rep16,
+               top, dynamic);
+        if (HI_BITS(w, 9, 11) == VF_F32) {
+            cover2(usse2_src12(LO_BITS(w, 1, 6), bank2, ext2, true, 7, VF_F32), 4 + 2 * rep16, top, dynamic);
+        }
+        return;
+    }
+    case 0x09:
+    case 0x0f:
+        if (!LO_BITS(w, 18, 19)) {
+            if (op == 0x0f) {
+                cover2(usse2_dst(LO_BITS(w, 21, 27), dbank, dext, true, 8, VF_F32), 4, top, dynamic);
+            }
+            cover2(usse2_src12(LO_BITS(w, 7, 13), bank1, ext1, true, 8, VF_F32), 4, top, dynamic);
+            cover2(usse2_src12(LO_BITS(w, 0, 6), bank2, ext2, true, 8, VF_F32), 4, top, dynamic);
+            return;
+        }
+        break;
+    case 0x1c:
+        cover2(usse2_dst(LO_BITS(w, 21, 27), H1(w, 7) ? 2 : 0, false, false, 7, VF_F32), 4, top, dynamic);
+        cover2(usse2_src0(LO_BITS(w, 14, 20), H1(w, 2), H1(w, 18), true, 8, VF_F32), 4, top, dynamic);
+        cover2(usse2_src12(LO_BITS(w, 7, 13), bank1, ext1, true, 8, VF_F32), 4, top, dynamic);
+        if (HI_BITS(w, 8, 9)) {
+            cover2(usse2_src12(LO_BITS(w, 0, 6), bank2, ext2, true, 8, VF_F32), 4, top, dynamic);
+        }
+        return;
+    case 0x1d:
+    case 0x1e:
+        cover_scalar2((Operand){ .bank = BANK_R, .num = LO_BITS(w, 21, 27) }, rep16 + 1, top, dynamic);
+        cover_scalar2((Operand){ .bank = BANK_SA, .num = LO_BITS(w, 14, 20) }, 1, top, dynamic);
+        cover_scalar2(src1, 1, top, dynamic);
+        cover_scalar2(src2, rep16 + 1, top, dynamic);
+        *memory = true;
+        return;
+    case 0x1f: {
+        uint32_t group = HI_BITS(w, 20, 22), sub = HI_BITS(w, 24, 26);
+
+        /* moe setup (smlsi, smbo, imo) makes register numbers run time values */
+        *dynamic |= group == 1;
+        if (group == 0 || ((group & 3) == 2 && sub == 4)) {
+            cover_scalar2(dst, 1, top, dynamic);  /* the link register moves, limm */
+            cover_scalar2(src1, 1, top, dynamic);
+        } else if ((group & 3) == 2 && sub == 3) {
+            cover2(usse2_src0(LO_BITS(w, 14, 20), H1(w, 2), dext, true, 8, VF_F32), 2, top, dynamic);
+            cover2(usse2_src12(LO_BITS(w, 7, 13), bank1, ext1, true, 8, VF_F32), 2, top, dynamic);
+            cover2(usse2_src12(LO_BITS(w, 0, 6), bank2, ext2, true, 8, VF_F32), 2, top, dynamic);
+        }
+        return;
+    }
+    default:
+        break;
+    }
+    /* the classes that kept their usse layout. a c10 operand keeps its alpha in the register after it */
+    {
+        uint32_t span = 2 + (rep16 < 3 ? 3 : rep16);
+
+        cover_scalar2(formatted(op, w, dst), span, top, dynamic);
+        cover_scalar2(formatted(op, w, src1), span, top, dynamic);
+        cover_scalar2(formatted(op, w, src2), span, top, dynamic);
+        if (op >= 0x10) {
+            cover_scalar2(formatted(op, w, usse_decode_src0(w, -1)), span, top, dynamic);
+        }
+    }
+}
+
 void sgx_usse_program_variant(const USSEProgram *prog, bool quad, SGXUsseVariant *v)
 {
     uint32_t top = 0;
@@ -86,6 +232,10 @@ void sgx_usse_program_variant(const USSEProgram *prog, bool quad, SGXUsseVariant
         uint64_t w = prog->insn[i];
         uint32_t op = HI_BITS(w, 27, 31), span = H1(w, 21) ? HI_BITS(w, 12, 15) + 1 : 4;
 
+        if (prog->usse2) {
+            cover_insn2(w, &top, &dynamic, &memory);
+            continue;
+        }
         if (op == 0x1f) {
             uint32_t group = HI_BITS(w, 20, 22);
 
@@ -126,11 +276,51 @@ void sgx_usse_program_variant(const USSEProgram *prog, bool quad, SGXUsseVariant
     v->scratch = memory ? USSE_SCRATCH : 0;
     v->quad = quad;
     v->interpreter = false;
+    v->usse2 = prog->usse2;
+}
+
+bool sgx_usse_sample_state(bool usse2, uint64_t w, uint32_t *reg)
+{
+    if (usse2) {
+        VecOperand op = usse2_src12(LO(w, 7, 13), LO(w, 30, 31), H1(w, 17), true, 8, VF_F32);
+
+        *reg = op.num;
+        return op.bank == BANK_SA && !op.idx && op.num + 4 <= USSE_REGS;
+    }
+    /* source 1 (usse_decode_src): bank bits 30-31 with the extension bit 49, a plain sa register is bank 3
+     * without it */
+    *reg = LO(w, 7, 13);
+    return LO(w, 30, 31) == 3 && !H1(w, 17) && *reg + 4 <= USSE_REGS;
+}
+
+/* derivatives and samples, which every lane of the quad runs together */
+static bool is_quad_op(bool usse2, uint64_t w)
+{
+    uint32_t op = HI_BITS(w, 27, 31);
+
+    return op == 0x1c || (usse2 ? usse2_is_deriv(w) : op == 0x04);
 }
 
 /* the executor call of one instruction word; w is its glsl constant, next the variable a branch sets */
-static const char *class_call(uint32_t op, char *buf, size_t len, const char *w)
+static const char *class_call(bool usse2, uint32_t op, char *buf, size_t len, const char *w)
 {
+    /* the classes the two instruction sets encode differently, and those only the first one has */
+    static const char *const vector[] = { "vmad2", "vnmad", "vnmad", "vmad", "vdual", "vdual", "vcomp", "vmov", "vpck" };
+
+    if (usse2) {
+        if (op <= 0x08) {
+            snprintf(buf, len, "usse2_exec_%s(%s);", vector[op], w);
+            return buf;
+        }
+        if (op == 0x09 || op == 0x0f) {
+            snprintf(buf, len, "usse2_exec_vtst(%s, %s);", w, op == 0x0f ? "true" : "false");
+            return buf;
+        }
+        if (op == 0x0e || op == 0x18 || op == 0x19 || op == 0x1b) {
+            snprintf(buf, len, "usse_fail(USSE_ERR_UNSUPPORTED);");
+            return buf;
+        }
+    }
     switch (op) {
     case 0x00:
     case 0x02:
@@ -274,7 +464,7 @@ static char *straight_source(const USSEProgram *prog)
         word = prog->insn[pc];
         op = HI_BITS(word, 27, 31);
         snprintf(w, sizeof(w), "uvec2(0x%08xu, 0x%08xu)", (uint32_t)word, (uint32_t)(word >> 32));
-        if (op == 0x04 || op == 0x1c) {
+        if (is_quad_op(prog->usse2, word)) {
             ok = append(&src, &cap, &at,
                         "    {\n"
                         "        bool act = !usse_done && usse_status == USSE_OK;\n"
@@ -284,7 +474,7 @@ static char *straight_source(const USSEProgram *prog)
                         "            usse_advance(%s, USSE_NONE);\n"
                         "        }\n"
                         "    }\n",
-                        op == 0x04 ? "deriv" : "smp", w, w);
+                        op == 0x1c ? "smp" : "deriv", w, w);
         } else {
             ok = append(&src, &cap, &at,
                         "    if (!usse_done && usse_status == USSE_OK) {\n"
@@ -295,9 +485,9 @@ static char *straight_source(const USSEProgram *prog)
                         "            usse_advance(%s, next);\n"
                         "        }\n"
                         "    }\n",
-                        class_call(op, call, sizeof(call), w), w);
+                        class_call(prog->usse2, op, call, sizeof(call), w), w);
         }
-        if (!usse_insn_is_end(word)) {
+        if (!(prog->usse2 ? usse2_insn_is_end(word) : usse_insn_is_end(word))) {
             pc++;
         } else if (phase_pending) {
             pc = prog->phase1;
@@ -358,7 +548,7 @@ char *sgx_usse_program_source(const USSEProgram *prog)
         uint32_t op = HI_BITS(word, 27, 31);
 
         snprintf(w, sizeof(w), "uvec2(0x%08xu, 0x%08xu)", (uint32_t)word, (uint32_t)(word >> 32));
-        if (op == 0x04 || op == 0x1c) {
+        if (is_quad_op(prog->usse2, word)) {
             /* derivatives and samples run on every lane of the quad, which hand their registers over */
             at += (size_t)snprintf(src + at, cap - at,
                                    "        case %uu:\n"
@@ -367,7 +557,7 @@ char *sgx_usse_program_source(const USSEProgram *prog)
                                    "                usse_advance(%s, USSE_NONE);\n"
                                    "            }\n"
                                    "            break;\n",
-                                   i, op == 0x04 ? "deriv" : "smp", w, w);
+                                   i, op == 0x1c ? "smp" : "deriv", w, w);
         } else {
             at += (size_t)snprintf(src + at, cap - at,
                                    "        case %uu:\n"
@@ -380,7 +570,7 @@ char *sgx_usse_program_source(const USSEProgram *prog)
                                    "                }\n"
                                    "            }\n"
                                    "            break;\n",
-                                   i, class_call(op, call, sizeof(call), w), w);
+                                   i, class_call(prog->usse2, op, call, sizeof(call), w), w);
         }
         if (cap - at < 512) {
             char *more = realloc(src, cap * 2);
@@ -434,9 +624,9 @@ static char *c10_table(void)
  * compiler does not unroll a loop of more than a few dozen iterations, and an array a loop indexes lives in
  * scratch memory instead of registers
  */
-static char *zero_regs(uint32_t file)
+static char *zero_regs(uint32_t file, bool usse2)
 {
-    uint32_t count = 4 * file + 4;
+    uint32_t count = 4 * file + (usse2 ? 16 : 4);  /* the internal registers, see usse-core.glsl */
     size_t cap = 64 + (size_t)count * 4, at;
     char *z = malloc(cap);
 
@@ -453,11 +643,16 @@ static char *zero_regs(uint32_t file)
 
 char *sgx_usse_shader_source(const SGXUsseVariant *v, const char *prefix, const char *suffix)
 {
-    const char *parts[] = { sgx_glsl_usse_core, sgx_glsl_usse_alu, sgx_glsl_usse_int, sgx_glsl_usse_flow };
+    static const char *const parts_of[2][5] = {
+        { sgx_glsl_usse_core, sgx_glsl_usse_alu, sgx_glsl_usse_int, sgx_glsl_usse_flow },
+        { sgx_glsl2_usse_core, sgx_glsl2_usse_alu, sgx_glsl2_usse_int, sgx_glsl2_usse2, sgx_glsl2_usse_flow },
+    };
+    const char *const *parts = parts_of[v->usse2];
+    size_t nparts = v->usse2 ? 5 : 4;
     uint32_t file = v->file < 1 ? 1 : (v->file > 128 ? 128 : v->file);
     char head[512];
     size_t len, at;
-    char *src, *table = c10_table(), *zero = zero_regs(file);
+    char *src, *table = c10_table(), *zero = zero_regs(file, v->usse2);
     int n;
 
     if (!table || !zero) {
@@ -483,7 +678,7 @@ char *sgx_usse_shader_source(const SGXUsseVariant *v, const char *prefix, const 
         return NULL;
     }
     len = (size_t)n + strlen(zero) + strlen(table) + strlen(prefix) + strlen(suffix) + 3;
-    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+    for (size_t i = 0; i < nparts; i++) {
         len += strlen(parts[i]) + 1;
     }
     src = malloc(len);
@@ -498,7 +693,7 @@ char *sgx_usse_shader_source(const SGXUsseVariant *v, const char *prefix, const 
     at += (size_t)sprintf(src + at, "%s", zero);
     at += (size_t)sprintf(src + at, "%s", table);
     at += (size_t)sprintf(src + at, "%s\n", prefix);
-    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+    for (size_t i = 0; i < nparts; i++) {
         at += (size_t)sprintf(src + at, "%s\n", parts[i]);
     }
     sprintf(src + at, "%s\n", suffix);

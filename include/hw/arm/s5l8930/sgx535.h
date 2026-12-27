@@ -8,6 +8,7 @@
 #define HW_ARM_S5L8930_SGX535_H
 
 #include "hw/arm/s5l8930/sgx-dump.h"
+#include "hw/arm/s5l8930/sgx-host.h"
 #include "hw/arm/s5l8930/sgx-worker.h"
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
@@ -49,23 +50,7 @@ struct S5L8930SGXState {
     uint64_t render_us;
     bool render;
     uint32_t render_threads;
-    /*
-     * pixel stage back end: "cpu" or "vulkan" (sgx/vk/), the vulkan device ("auto", "cpu" or part of a name)
-     * and the file that keeps compiled pipelines between runs. a device that does not open leaves the cpu
-     */
-    char *renderer;
-    char *render_device;
-    char *render_cache;
-    struct SGXVkPixel *gpu;
-    /* decoded textures kept between renders (sgx/tex.c), so an unchanged texture is not decoded every frame */
-    struct SGXTexStore *texstore;
-    uint64_t gpu_us;
-    /* microseconds of the renders' front end (stream walk, vertex programs, texture lookup) and target, depth
-     * and stencil loads and stores */
-    uint64_t front_us, io_us;
-    /* draws the gpu pixel stage drew, left to the cpu (and of those, ones it cannot take at all), and stages it
-     * drew again on the cpu after an error */
-    uint32_t gpu_draws, cpu_fallback_draws, cpu_unsupported_draws, gpu_reruns;
+    SGXHost host;
     /*
      * render-async: one worker thread runs the kicked commands in order. its lock guards the power down
      * hand-off; the job counters above have the worker as their only writer while it runs. jobs_pending (bql)

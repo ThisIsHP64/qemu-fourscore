@@ -8,6 +8,7 @@
 #define HW_ARM_S5L8950_SGX543_H
 
 #include "hw/arm/s5l8930/sgx-dump.h"
+#include "hw/arm/s5l8930/sgx-host.h"
 #include "hw/arm/s5l8930/sgx-worker.h"
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
@@ -70,7 +71,7 @@ struct S5L8950SGXState {
     /* the software renderer (hw/arm/s5l8930/sgx). off, jobs still complete but draw nothing */
     bool render;
     uint32_t render_threads;
-    struct SGXTexStore *texstore;
+    SGXHost host;
     /* its counters, written by the worker */
     uint32_t render_errors, slow_renders;
     uint32_t draws, draws_skipped;

@@ -32,6 +32,7 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
   'sgx-worker.c',
   'sgx535.c',
   'sgx-dump.c',
+  'sgx-host.c',
   'm2scaler.c',
   'vxd375.c',
   'vxd375-dump.c',
@@ -67,7 +68,7 @@ if vxd_avcodec_libs[0].found() and vxd_avcodec_libs[1].found()
 endif
 arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files('vxd/decode.c'), vxd_avcodec])
 
-# gpu pixel stage of the sgx535 renderer: built when vulkan and shaderc are both found, else the renderer
+# gpu pixel stage of the sgx535 and sgx543 renderer: built when vulkan and shaderc are both found, else the renderer
 # stays on the cpu. tests/unit uses sgx_vulkan too
 sgx_vulkan = declare_dependency()
 sgx_vulkan_found = false
@@ -78,8 +79,8 @@ if sgx_vulkan_libs[0].found() and sgx_vulkan_libs[1].found()
   # the gpu usse interpreter's glsl, embedded as c strings (hw/arm/s5l8930/sgx-glsl.h)
   sgx_glsl_h = custom_target('sgx-glsl.h',
     input: files('sgx/vk/glsl/usse-core.glsl', 'sgx/vk/glsl/usse-alu.glsl', 'sgx/vk/glsl/usse-int.glsl',
-                 'sgx/vk/glsl/usse-flow.glsl', 'sgx/vk/glsl/raster-head.glsl', 'sgx/vk/glsl/raster-tsp.glsl',
-                 'sgx/vk/glsl/raster-main.glsl'),
+                 'sgx/vk/glsl/usse2.glsl', 'sgx/vk/glsl/usse-flow.glsl', 'sgx/vk/glsl/raster-head.glsl',
+                 'sgx/vk/glsl/raster-tsp.glsl', 'sgx/vk/glsl/raster-main.glsl'),
     output: 'sgx-glsl.h',
     command: [python, files('sgx/vk/glsl-embed.py'), '@OUTPUT@', '@INPUT@'])
   arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(

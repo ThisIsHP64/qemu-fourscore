@@ -14,6 +14,7 @@ typedef struct SGXUsseVariant {
     bool quad;          /* pixels as lanes of 2x2 quads with derivatives and implicit lod */
     bool interpreter;   /* usse_run() reads the words through usse_fetch(); false for a specialised
                          * program, whose usse_run_program() comes with the suffix */
+    bool usse2;         /* the sgx543's instruction set: a shader only holds one core's */
 } SGXUsseVariant;
 
 /*
@@ -32,6 +33,9 @@ struct USSEProgram;
  * variant reports USSE_ERR_VARIANT, and the caller compiles it again with 128 registers
  */
 void sgx_usse_program_variant(const struct USSEProgram *prog, bool quad, SGXUsseVariant *v);
+
+/* the sa register the four texture words of an smp start at, false when its state operand is anything else */
+bool sgx_usse_sample_state(bool usse2, uint64_t w, uint32_t *reg);
 
 /* the code base the shader and pipeline key see: relative to instruction 0, or 0 when no target uses it */
 uint32_t sgx_usse_relative_code_base(const struct USSEProgram *prog);

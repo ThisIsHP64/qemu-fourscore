@@ -36,17 +36,14 @@
  */
 
 #include "qemu/osdep.h"
-#include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
-#include "qapi/error.h"
 #include "migration/vmstate.h"
 #include "hw/arm/s5l8930/sgx-mmu.h"
 #include "hw/arm/s5l8950/sgx543.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "../s5l8930/sgx/job.h"
-#include "../s5l8930/sgx/tex.h"
 
 #define BANK_BROADCAST          0
 #define BANK_MASTER             1
@@ -148,10 +145,6 @@ static const SGX543Layout sgx543_layouts[] = {
 /* the largest frame the renderer accepts (the panel is 640 x 1136) and how many failures are logged */
 #define SGX_RENDER_MAX_DIM      2048u
 #define SGX_RENDER_LOG_LIMIT    8
-/* a render this long (microseconds) is logged with where its time went */
-#define SGX_SLOW_RENDER_US      100000
-/* decoded texture bytes kept between renders: a few screens of full size layers */
-#define SGX_TEX_STORE_LIMIT     (256u << 20)
 
 typedef enum SGX543ItemType {
     ITEM_JOB,    /* a kick for one queue */
@@ -340,7 +333,7 @@ static void sgx_render_packet(S5L8950SGXState *s, const SGX543Channel *ch, uint3
         job.bif[i] = qatomic_read(sgx_core0(s, SGX_BIF_TILE0_REG + 4 * i));
     }
     job.threads = s->render_threads;
-    job.texstore = s->texstore;
+    sgx_host_attach(&s->host, &job);
     if (sgx_job_frame_width(&job) > SGX_RENDER_MAX_DIM || sgx_job_frame_height(&job) > SGX_RENDER_MAX_DIM) {
         sgx_render_failed(s, "implausible frame size");
         return;
@@ -355,12 +348,8 @@ static void sgx_render_packet(S5L8950SGXState *s, const SGX543Channel *ch, uint3
     }
     us = g_get_monotonic_time() - us;
     s->render_us += us;
-    if (us >= SGX_SLOW_RENDER_US && s->slow_renders++ < SGX_RENDER_LOG_LIMIT) {
-        info_report("s5l8950-sgx543: render %u took %" PRId64 " ms on a %ux%u target: front %" PRIu64 " pixel %" PRIu64
-                    " io %" PRIu64 " ms; %u draws, %u pixels", s->renders, us / 1000, sgx_job_frame_width(&job),
-                    sgx_job_frame_height(&job), stats.front_us / 1000, stats.pixel_us / 1000, stats.io_us / 1000,
-                    stats.draws, stats.pixels);
-    }
+    sgx_host_note_slow(TYPE_S5L8950_SGX, s->renders, &job, &stats, us, &s->slow_renders);
+    sgx_host_count(&s->host, &stats);
 }
 
 /* false when the packet has to wait */
@@ -800,6 +789,7 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->draws = 0;
     s->draws_skipped = 0;
     s->render_us = 0;
+    sgx_host_reset_counters(&s->host);
 }
 
 static void sgx_reset_exit(Object *obj, ResetType type)
@@ -827,6 +817,7 @@ static void sgx_init(Object *obj)
     object_property_add_uint32_ptr(obj, "draws", &s->draws, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "draws-skipped", &s->draws_skipped, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "render-us", &s->render_us, OBJ_PROP_FLAG_READ);
+    sgx_host_add_counters(&s->host, obj);
     object_property_add_uint32_ptr(obj, "dump-next", &s->dump_next, OBJ_PROP_FLAG_READWRITE);
 }
 
@@ -834,12 +825,8 @@ static void sgx_realize(DeviceState *dev, Error **errp)
 {
     S5L8950SGXState *s = S5L8950_SGX(dev);
 
-    if (s->render) {
-        s->texstore = sgx_tex_store_new(SGX_TEX_STORE_LIMIT);
-        if (!s->texstore) {
-            error_setg(errp, "s5l8950-sgx543: out of memory");
-            return;
-        }
+    if (!sgx_host_open(&s->host, TYPE_S5L8950_SGX, errp)) {
+        return;
     }
     if (s->render_async) {
         sgx_worker_start(&s->worker, dev, sgx_run_item, sgx_items_finished, s);
@@ -852,8 +839,7 @@ static void sgx_unrealize(DeviceState *dev)
 
     sgx_worker_stop(&s->worker);
     sgx_dump_close(&s->dump);
-    sgx_tex_store_free(s->texstore);
-    s->texstore = NULL;
+    sgx_host_close(&s->host);
 }
 
 /* a snapshot holds no queue, so every item has run before the state is taken */
@@ -916,6 +902,7 @@ static const Property sgx_properties[] = {
     /* host threads for the pixel stage, 0 for one per cpu */
     DEFINE_PROP_UINT32("render-threads", S5L8950SGXState, render_threads, 0),
     DEFINE_PROP_BOOL("render-async", S5L8950SGXState, render_async, true),
+    DEFINE_SGX_HOST_PROPERTIES(S5L8950SGXState, host),
     DEFINE_PROP_STRING("dump", S5L8950SGXState, dump.path),
     DEFINE_PROP_UINT32("dump-depth", S5L8950SGXState, dump.depth, 2),
     DEFINE_PROP_UINT32("dump-chase", S5L8950SGXState, dump.chase, 0x200),

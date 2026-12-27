@@ -5,7 +5,7 @@ SRCS = sgx-replay.c render.c zls.c job.c xfer.c bif.c vdm.c vertex.c tsp.c isp.c
        usse2-decode.c usse2-alu.c usse2-data.c
 HDRS = render.h job.h bif.h render-internal.h tex.h twiddle.h pbe.h sgx-mem.h pds-exec.h usse-exec.h usse-internal.h usse2-internal.h sgx-core.h
 LIBS = -lm -lpthread
-GLSL = vk/glsl/usse-core.glsl vk/glsl/usse-alu.glsl vk/glsl/usse-int.glsl vk/glsl/usse-flow.glsl \
+GLSL = vk/glsl/usse-core.glsl vk/glsl/usse-alu.glsl vk/glsl/usse-int.glsl vk/glsl/usse2.glsl vk/glsl/usse-flow.glsl \
        vk/glsl/raster-head.glsl vk/glsl/raster-tsp.glsl vk/glsl/raster-main.glsl
 # the embedded glsl lands where qemu's build puts it, so the include path is the same
 GLSL_H = gen/hw/arm/s5l8930/sgx-glsl.h

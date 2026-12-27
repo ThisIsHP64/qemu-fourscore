@@ -4,7 +4,8 @@
  * clip and status word must come out the same. lone instances and 2x2 quads (derivatives, samples with
  * implicit lod) are both covered; texture samples go to the same deterministic stub on both sides. the
  * transcendental ops (frcp, frsq, flog2, fexp2, fsqrt, fsin, fcos) are compared with a tolerance, since the
- * gpu's versions are not libm's. the tests run on the software device and skip without one
+ * gpu's versions are not libm's. all of it runs for the instruction sets of both cores, usse and usse2. the tests
+ * run on the software device and skip without one
  */
 #include "qemu/osdep.h"
 #include <math.h>
@@ -12,7 +13,7 @@
 #include "../../hw/arm/s5l8930/sgx/vk/vk-context.h"
 #include "../../hw/arm/s5l8930/sgx/vk/usse-shader.h"
 
-#define STRIDE 560u
+#define STRIDE 576u
 #define OFF_P 512u
 #define OFF_IDX 516u
 #define OFF_ALPHA 518u
@@ -26,6 +27,7 @@
 #define OFF_KILLED 549u
 #define OFF_STATUS 550u
 #define OFF_EMITS 551u
+#define OFF_INTERNAL 552u  /* usse2: y, z and w of the internal registers */
 #define PROG_HEADER 8u
 #define MAX_PROG 48u
 #define LANES 256u
@@ -58,7 +60,7 @@ static const char harness_prefix[] =
 static const char harness_suffix[] =
     "void main()\n"
     "{\n"
-    "    uint b = gl_GlobalInvocationID.x * 560u;\n"
+    "    uint b = gl_GlobalInvocationID.x * 576u;\n"
     "    usse_state_init();\n"
     "    for (uint i = 0u; i < USSE_FILE; i++) {\n"
     "        for (uint f = 0u; f < 4u; f++) {\n"
@@ -69,6 +71,13 @@ static const char harness_suffix[] =
     "        usse_regs[USSE_I + i] = st[b + 124u + i];\n"
     "        usse_p[i] = st[b + 512u + i] != 0u;\n"
     "    }\n"
+    "#ifdef HARNESS_USSE2\n"
+    "    for (uint i = 0u; i < 12u; i++) {\n"
+    "        usse_regs[USSE_I + 4u + i] = st[b + 552u + i];\n"
+    "    }\n"
+    "    usse_idx[0] = st[b + 516u];\n"
+    "    usse_idx[1] = st[b + 517u];\n"
+    "#endif\n"
     "    usse_facing = st[b + 548u];\n"
     "    usse_prog_count = prog[0];\n"
     "    usse_prog_entry = prog[1];\n"
@@ -100,6 +109,11 @@ static const char harness_suffix[] =
     "    st[b + 549u] = usse_killed ? 1u : 0u;\n"
     "    st[b + 550u] = usse_status;\n"
     "    st[b + 551u] = usse_emits;\n"
+    "#ifdef HARNESS_USSE2\n"
+    "    for (uint i = 0u; i < 12u; i++) {\n"
+    "        st[b + 552u + i] = usse_regs[USSE_I + 4u + i];\n"
+    "    }\n"
+    "#endif\n"
     "}\n";
 
 static bool sample_stub(void *opaque, const USSESampleRequest *req, uint32_t out[4], uint32_t *count)
@@ -116,7 +130,7 @@ static bool sample_stub(void *opaque, const USSESampleRequest *req, uint32_t out
     out[0] = u[0];
     out[1] = u[1];
     out[2] = req->state[0] ^ (req->dim | (uint32_t)req->lod_mode << 4 | (req->has_grad ? 256u : 0u) |
-                              (req->raw ? 512u : 0u));
+                              (req->raw || req->channels ? 512u : 0u));
     out[3] = u[2];
     *count = (req->state[1] & 3) + 1;
     return (req->state[2] & 0xff) != 0xff;
@@ -214,18 +228,322 @@ static uint32_t gen_class(bool quad)
     return ops[rnd() % (sizeof(ops) / sizeof(ops[0]))];
 }
 
+/* the operation of a vdual has a transcendental kind (dual_ops of usse2-alu.c) */
+static bool dual_transcendental(uint32_t sel)
+{
+    return sel == 6 || sel == 7 || sel == 12 || sel == 13;
+}
+
+static uint32_t dual_sel1(uint32_t hi)
+{
+    return (hi >> 12 & 7) | (!(hi >> 27 & 1) && (hi >> 22 & 1) ? 8 : 0);
+}
+
+static uint32_t dual_sel2(uint32_t lo, uint32_t hi)
+{
+    return (lo >> 18 & 7) | (hi >> 11 & 1) << 3;
+}
+
+static bool is_transcendental2(uint64_t w)
+{
+    uint32_t hi = (uint32_t)(w >> 32), lo = (uint32_t)w;
+
+    switch (hi >> 27) {
+    case 0x04:
+    case 0x05:
+        return dual_transcendental(dual_sel1(hi)) || dual_transcendental(dual_sel2(lo, hi));
+    case 0x06:
+        return true;
+    case 0x09:
+    case 0x0f:
+        return (lo >> 18 & 3) == 0 && (lo >> 14 & 0xf) >= 4 && (lo >> 14 & 0xf) <= 7;
+    default:
+        return false;
+    }
+}
+
+/* a register field of a vector class: mostly low numbers, some internal registers (the top four) */
+static uint32_t vec_reg(int bits)
+{
+    return rnd() % 4 ? rnd() % 10 : (1u << bits) - 4 + rnd() % 4;
+}
+
+/* the bank and extension bits of source 1 or 2: the plain banks, a constant, or an indexed register */
+static void src_bank(uint32_t *lo, uint32_t *hi, int slot)
+{
+    uint32_t bank = rnd() % 4, ext = rnd() % 5 == 0;
+
+    if (ext && rnd() % 4) {
+        bank = rnd() % 2 ? 1 : (rnd() % 2 ? 0 : 3);
+    }
+    *lo = slot == 1 ? set_bits(*lo, 30, 31, bank) : set_bits(*lo, 28, 29, bank);
+    *hi = slot == 1 ? set_bits(*hi, 17, 17, ext) : set_bits(*hi, 16, 16, ext);
+}
+
+static uint32_t pick(const uint8_t *from, uint32_t n)
+{
+    return from[rnd() % n];
+}
+
+/* the fields of a usse2 word that decide whether it is valid, for one class. the rest stays random */
+static void shape_word2(uint32_t op, uint32_t *lo, uint32_t *hi)
+{
+    static const uint8_t dual_sources[16] = { 3, 2, 1, 2, 2, 1, 1, 1, 3, 2, 2, 2, 1, 1, 0, 0 };
+    static const uint8_t float_ops[] = { 2, 3, 8, 9, 10, 13, 14, 4, 5, 6, 7 }, byte_ops[] = { 0, 1, 2, 3, 7, 8 };
+    static const uint8_t bit_ops[] = { 0, 1, 2, 3, 4, 5, 7 }, formats[] = { 0, 1, 3, 4, 5, 6, 7 };
+    static const uint8_t kinds[] = { 1, 2, 3, 4, 6, 7, 2, 5 };
+
+    switch (op) {
+    case 0x00:
+        *lo = set_bits(*lo, 12, 17, vec_reg(6));
+        /* fall through */
+    case 0x01:
+    case 0x02:
+        *lo = set_bits(*lo, 22, 27, vec_reg(6));
+        *lo = set_bits(*lo, 6, 11, vec_reg(6));
+        *lo = set_bits(*lo, 0, 5, vec_reg(6));
+        break;
+    case 0x03:
+        *lo = set_bits(*lo, 22, 27, vec_reg(6));
+        *lo = set_bits(*lo, 0, 5, vec_reg(6));
+        *hi = set_bits(*hi, 12, 13, rnd() % 3 ? 0 : rnd() % 4);
+        src_bank(lo, hi, 1);
+        *lo = set_bits(*lo, 28, 29, rnd() % 4);
+        if (!(*hi >> 21 & 1) || !(*hi >> 20 & 1)) {
+            *hi = set_bits(*hi, 22, 22, 0);  /* the clip form of vdp, an extended swizzle of vmad */
+        }
+        if (!(*hi >> 20 & 1)) {
+            *lo = set_bits(*lo, 10, 10, *lo >> 10 & 1 && (*lo >> 6 & 15) < 11);
+            *hi = set_bits(*hi, 2, 2, *hi >> 2 & 1 && (*lo >> 18 & 15) < 11);
+        }
+        break;
+    case 0x04:
+    case 0x05:
+        do {
+            *hi = set_bits(*hi, 12, 14, rnd());
+            *hi = set_bits(*hi, 22, 22, rnd());
+            *hi = set_bits(*hi, 11, 11, rnd());
+            *lo = set_bits(*lo, 16, 20, rnd());
+        } while (!dual_sources[dual_sel1(*hi)] || !dual_sources[dual_sel2(*lo, *hi)] || !dual_sel2(*lo, *hi) ||
+                 dual_sources[dual_sel1(*hi)] + dual_sources[dual_sel2(*lo, *hi)] > 4 ||
+                 (dual_sources[dual_sel1(*hi)] == 2 && (*lo >> 16 & 3) == 3));
+        if (!(*hi >> 27 & 1)) {
+            *lo = set_bits(*lo, 15, 15, *lo >> 15 & 1 && (*hi >> 16 & 15) < 11);
+            *hi = set_bits(*hi, 20, 20, *hi >> 20 & 1 && (*hi >> 2 & 15) < 11);
+        }
+        *lo = set_bits(*lo, 21, 27, vec_reg(7));
+        *lo = set_bits(*lo, 0, 6, vec_reg(7));
+        break;
+    case 0x06:
+        *lo = set_bits(*lo, 21, 27, vec_reg(7));
+        *lo = set_bits(*lo, 7, 13, vec_reg(7));
+        *hi = set_bits(*hi, 21, 22, rnd() % 3);
+        *hi = set_bits(*hi, 7, 8, rnd() % 3);
+        *hi = set_bits(*hi, 12, 15, rnd() % 2 ? 0 : rnd() % 3);
+        break;
+    case 0x07:
+        *lo = set_bits(*lo, 18, 23, vec_reg(6));
+        *lo = set_bits(*lo, 12, 17, vec_reg(6));
+        *lo = set_bits(*lo, 6, 11, vec_reg(6));
+        *lo = set_bits(*lo, 0, 5, vec_reg(6));
+        *hi = set_bits(*hi, 8, 10, rnd() % 6);
+        *hi = set_bits(*hi, 14, 15, rnd() % 3);
+        *hi = set_bits(*hi, 12, 13, rnd() % 3 ? 0 : rnd() % 4);
+        break;
+    case 0x08: {
+        uint32_t s, d;
+
+        do {
+            s = pick(formats, sizeof(formats));
+            d = pick(formats, sizeof(formats));
+        } while ((d == 7 && s < 5) || (s == 7 && d < 5));
+        *hi = set_bits(*hi, 9, 11, s);
+        *hi = set_bits(*hi, 6, 8, d);
+        *lo = set_bits(*lo, 21, 27, vec_reg(7));
+        if (s >= 5) {
+            *lo = set_bits(*lo, 8, 13, vec_reg(6));
+        } else {
+            *lo = set_bits(*lo, 7, 13, vec_reg(7));
+        }
+        *lo = set_bits(*lo, 1, 6, rnd() % 2 ? *lo >> 8 & 63 : vec_reg(6));
+        *hi = set_bits(*hi, 12, 15, rnd() % 2 ? 0 : rnd() % 4);
+        break;
+    }
+    case 0x09:
+    case 0x0f: {
+        uint32_t group = op == 0x0f ? (rnd() % 2) * 3 : rnd() % 4;
+        uint32_t alu = group == 0 ? pick(float_ops, sizeof(float_ops)) : (group == 1 ? 6 + rnd() % 10 :
+                       (group == 2 ? pick(byte_ops, sizeof(byte_ops)) : pick(bit_ops, sizeof(bit_ops))));
+
+        *lo = set_bits(*lo, 18, 19, group);
+        *lo = set_bits(*lo, 14, 17, alu);
+        *lo = set_bits(*lo, 20, 20, op == 0x0f);
+        *hi = set_bits(*hi, 12, 13, 0);
+        *hi = set_bits(*hi, 4, 6, op == 0x0f ? rnd() % 3 : (group == 0 || group == 2 ? rnd() % 4 : 0));
+        *hi = group ? set_bits(*hi, 18, 18, 0) : *hi;
+        if (group == 0 && (alu == 5 || alu == 6)) {
+            /* no test of the sign: a nan from a negative input has a different one on x86 and on gpus */
+            *hi = set_bits(*hi, 10, 11, 0);
+        }
+        *lo = set_bits(*lo, 21, 27, vec_reg(7));
+        *lo = set_bits(*lo, 7, 13, vec_reg(7));
+        *lo = set_bits(*lo, 0, 6, vec_reg(7));
+        break;
+    }
+    case 0x0a:
+    case 0x0b:
+    case 0x0c:
+    case 0x0d:
+        *hi = set_bits(*hi, 2, 2, 0);
+        break;
+    case 0x10:
+    case 0x11:
+    case 0x12:
+    case 0x13:
+        /* the c10 flag of each operand, whose alpha is in the register after it */
+        *lo = set_bits(*lo, 27, 27, rnd());
+        *lo = set_bits(*lo, 20, 20, rnd());
+        *lo = set_bits(*lo, 13, 13, rnd());
+        *lo = set_bits(*lo, 6, 6, rnd());
+        break;
+    case 0x14:
+        *hi = set_bits(*hi, 24, 24, 0);
+        *hi = set_bits(*hi, 3, 4, 0);
+        break;
+    case 0x1a:
+        *hi = set_bits(*hi, 20, 21, 0);
+        break;
+    case 0x1c: {
+        uint32_t conv = rnd() % 3, lod_mode;
+
+        *hi = set_bits(*hi, 14, 15, conv ? conv + 1 : 0);
+        *hi = set_bits(*hi, 3, 4, rnd() % 3);
+        *hi = set_bits(*hi, 5, 6, 0);
+        *hi = set_bits(*hi, 10, 11, rnd() % 3);
+        lod_mode = (*hi >> 10 & 3) == 1 ? rnd() % 4 : rnd() % 3;
+        *hi = set_bits(*hi, 8, 9, lod_mode);
+        *hi = set_bits(*hi, 18, 18, rnd());
+        *lo = set_bits(*lo, 21, 27, vec_reg(7));
+        *lo = set_bits(*lo, 14, 20, vec_reg(7));
+        *lo = set_bits(*lo, 0, 6, vec_reg(7));
+        *lo = set_bits(*lo, 7, 13, rnd() % 20);
+        *hi = set_bits(*hi, 17, 17, 0);
+        break;
+    }
+    case 0x1d:
+        *hi = set_bits(*hi, 22, 22, 0);
+        /* fall through */
+    case 0x1e:
+        *hi = set_bits(*hi, 10, 11, 1);  /* local memory: global memory is the cpu's */
+        break;
+    case 0x1f: {
+        /* no branches, whose targets would mostly leave the program */
+        uint32_t group = pick(kinds, sizeof(kinds));
+
+        *hi = set_bits(*hi, 20, 22, group);
+        if ((group & 3) == 3) {
+            /* kill */
+            *hi = set_bits(*hi, 24, 26, 1);
+            *hi = set_bits(*hi, 11, 19, 0);
+            *hi = set_bits(*hi, 2, 8, 0);
+            *lo = set_bits(*lo, 28, 31, 0xf);
+        } else if (group == 1) {
+            *hi = set_bits(*hi, 19, 19, 0);
+            *hi = set_bits(*hi, 24, 26, 2 + rnd() % 4);
+            if ((*hi >> 24 & 7) == 2 && rnd() % 4) {
+                *lo &= 0x03030303u;
+            } else if ((*hi >> 24 & 7) != 5) {
+                *lo &= 0x02003003u;
+                *hi = set_bits(*hi, 0, 15, rnd() % 4 << 4);
+            }
+        } else if ((group & 3) == 2) {
+            *hi = set_bits(*hi, 24, 26, rnd() % 2 ? 3 + rnd() % 2 : rnd() % 3);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* gen_word for usse2. one word in 16 keeps random bits in every field, so both sides refuse the same forms */
+static uint64_t gen_word2(uint32_t op, bool allow_transcendental)
+{
+    for (;;) {
+        uint32_t lo = rnd(), hi = rnd();
+        uint64_t w;
+
+        if (rnd() % 16) {
+            lo = set_bits(lo, 21, 27, rnd() % 20);
+            lo = set_bits(lo, 14, 20, rnd() % 20);
+            lo = set_bits(lo, 7, 13, rnd() % 20);
+            lo = set_bits(lo, 0, 6, rnd() % 20);
+            hi = set_bits(hi, 0, 1, rnd() % 3);
+            hi = set_bits(hi, 19, 19, rnd() % 8 == 0);
+            hi = set_bits(hi, 12, 15, op == 0x00 || (op >= 0x01 && op <= 0x05) ? rnd() : rnd() % 4);
+            src_bank(&lo, &hi, 1);
+            src_bank(&lo, &hi, 2);
+            if (op == 0x00 || op == 0x04 || op == 0x05) {
+                hi = set_bits(hi, 24, 25, rnd() % 4 ? 0 : rnd());
+            } else {
+                hi = set_bits(hi, 24, 26, rnd() % 4 ? 0 : rnd() % 7);
+            }
+            shape_word2(op, &lo, &hi);
+        } else if (op == 0x1f && !(hi >> 20 & 7)) {
+            continue;
+        } else if (op == 0x1d || op == 0x1e) {
+            hi = set_bits(hi, 10, 11, 1);
+        }
+        if (op != 0x04 && op != 0x05) {
+            hi = set_bits(hi, 27, 31, op);
+        } else {
+            /* the low bit of the class number selects three or four components */
+            hi = set_bits(hi, 28, 31, 2);
+        }
+        w = (uint64_t)hi << 32 | lo;
+        if (allow_transcendental || !is_transcendental2(w)) {
+            return w;
+        }
+    }
+}
+
+/* the classes usse2 has. its derivatives are forms of 0x01 and 0x02 */
+static uint32_t gen_class2(bool quad)
+{
+    static const uint32_t ops[] = { 0x00, 0x00, 0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x04, 0x05, 0x07, 0x07, 0x08,
+                                    0x08, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+                                    0x15, 0x1a, 0x1d, 0x1e, 0x1f, 0x1f };
+
+    if (quad && rnd() % 8 == 0) {
+        return 0x1c;
+    }
+    return ops[rnd() % (sizeof(ops) / sizeof(ops[0]))];
+}
+
 typedef struct Harness {
+    bool usse2;
     SGXVk *vk;
     SGXVkPipeline pipe[2];  /* lone, quad */
     bool have_quad;
     SGXVkBuffer state, prog;
 } Harness;
 
-static bool harness_init(Harness *h, uint32_t file, uint32_t scratch)
+static const char *prefix_for(bool usse2, char **owned)
+{
+    *owned = g_strconcat(usse2 ? "#define HARNESS_USSE2 1\n" : "", harness_prefix, NULL);
+    return *owned;
+}
+
+/* builds the interpreter for lone or quad programs, NONE for a test that brings its own shaders: a driver takes
+ * many seconds over it */
+typedef enum Interpreter { INTERPRETER_LONE, INTERPRETER_QUAD, INTERPRETER_NONE } Interpreter;
+
+static bool harness_init(Harness *h, bool usse2, Interpreter which, uint32_t file, uint32_t scratch)
 {
     char err[1024];
 
     memset(h, 0, sizeof(*h));
+    h->usse2 = usse2;
     h->vk = sgx_vk_new(getenv("SGX_VK_DEVICE") ? getenv("SGX_VK_DEVICE") : "cpu", NULL, err, sizeof(err));
     if (!h->vk) {
         g_test_skip(err);
@@ -238,13 +556,15 @@ static bool harness_init(Harness *h, uint32_t file, uint32_t scratch)
     }
     h->have_quad = sgx_vk_info(h->vk)->quad_compute && sgx_vk_info(h->vk)->subgroup >= 4;
     for (int q = 0; q < 2; q++) {
-        SGXUsseVariant v = { .file = file, .scratch = scratch, .quad = q == 1, .interpreter = true };
-        g_autofree char *src = sgx_usse_shader_source(&v, harness_prefix, harness_suffix);
+        SGXUsseVariant v = { .file = file, .scratch = scratch, .quad = q == 1, .interpreter = true,
+                              .usse2 = usse2 };
+        g_autofree char *prefix = NULL;
+        g_autofree char *src = sgx_usse_shader_source(&v, prefix_for(usse2, &prefix), harness_suffix);
         uint32_t *spv;
         size_t nwords;
 
-        if (q == 1 && !h->have_quad) {
-            break;
+        if (q != (int)which || (q == 1 && !h->have_quad)) {
+            continue;
         }
         g_assert_nonnull(src);
         if (!sgx_vk_compile(h->vk, q ? "usse-quad" : "usse-lone", src, &spv, &nwords, err, sizeof(err))) {
@@ -302,7 +622,26 @@ static uint32_t rnd_value(void)
     }
 }
 
-static void fill_lane(uint32_t *s)
+static bool half_nan(uint32_t h)
+{
+    return (h & 0x7c00) == 0x7c00 && (h & 0x3ff);
+}
+
+/* a usse2 float test that looks at the sign of a half float result */
+static bool tests_half_sign(const uint64_t *words, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t hi = (uint32_t)(words[i] >> 32), op = hi >> 27;
+
+        if ((op == 0x09 || op == 0x0f) && !(words[i] >> 18 & 3) && !(hi >> 15 & 1) && (hi >> 10 & 3)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* finite makes every half float input a finite one */
+static void fill_lane(uint32_t *s, bool usse2, bool finite)
 {
     memset(s, 0, STRIDE * 4);
     for (uint32_t k = 0; k < 512; k++) {
@@ -312,6 +651,26 @@ static void fill_lane(uint32_t *s)
         s[OFF_P + k] = rnd() & 1;
     }
     s[OFF_FACING] = rnd() & 1;
+    if (usse2) {
+        for (uint32_t k = 0; k < 12; k++) {
+            s[OFF_INTERNAL + k] = rnd_value();
+        }
+        for (uint32_t k = 0; k < OFF_INTERNAL + 12; k += k == 511 ? OFF_INTERNAL - 511 : 1) {
+            for (int shift = 0; shift < 32; shift += 16) {
+                uint32_t half = s[k] >> shift & 0xffff;
+
+                if (finite && (half & 0x7c00) == 0x7c00) {
+                    /* nor is it so large that a product or a sum overflows */
+                    s[k] &= ~(0x4000u << shift);
+                } else if (half_nan(half)) {
+                    /* a quiet nan: gpus may quieten a signalling one at any step, which min and max then see */
+                    s[k] |= 0x200u << shift;
+                }
+            }
+        }
+        s[OFF_IDX] = rnd() % 8;
+        s[OFF_IDX + 1] = rnd() % 8;
+    }
 }
 
 static void load_c(USSEState *st, const uint32_t *s)
@@ -325,6 +684,9 @@ static void load_c(USSEState *st, const uint32_t *s)
         st->p[k] = s[OFF_P + k];
     }
     st->facing = s[OFF_FACING];
+    memcpy(st->internal_hi, s + OFF_INTERNAL, sizeof(st->internal_hi));
+    st->idx[0] = s[OFF_IDX];
+    st->idx[1] = s[OFF_IDX + 1];
 }
 
 static void store_c(const USSEState *st, USSEStatus status, uint32_t *s)
@@ -350,11 +712,7 @@ static void store_c(const USSEState *st, USSEStatus status, uint32_t *s)
     s[OFF_KILLED] = st->killed;
     s[OFF_STATUS] = status;
     s[OFF_EMITS] = st->emits;
-}
-
-static bool half_nan(uint32_t h)
-{
-    return (h & 0x7c00) == 0x7c00 && (h & 0x3ff);
+    memcpy(s + OFF_INTERNAL, st->internal_hi, sizeof(st->internal_hi));
 }
 
 /*
@@ -396,6 +754,22 @@ static bool float_close(uint32_t a, uint32_t b)
     }
     /* the gpu's sin and cos are only accurate to about 2^-11 absolute; the rest to a few ulp */
     return fabsf(x - y) <= 1e-3f + 1e-5f * fmaxf(fabsf(x), fabsf(y));
+}
+
+/* float_close for a register of two f16 or a c10 colour, which the vector classes write their results to */
+static bool packed_close(uint32_t a, uint32_t b)
+{
+    bool half = true, c10 = a >> 30 == b >> 30;
+
+    for (int i = 0; i < 2; i++) {
+        float x = usse_f16_to_f32((uint16_t)(a >> (16 * i))), y = usse_f16_to_f32((uint16_t)(b >> (16 * i)));
+
+        half &= x == y || (isnan(x) && isnan(y)) || fabsf(x - y) <= 1e-3f + 2e-3f * fmaxf(fabsf(x), fabsf(y));
+    }
+    for (int i = 0; i < 3; i++) {
+        c10 &= abs((int)(a >> (10 * i) & 0x3ff) - (int)(b >> (10 * i) & 0x3ff)) <= 1;
+    }
+    return half || c10;
 }
 
 typedef struct Tally {
@@ -459,6 +833,8 @@ static void run_case(Harness *h, const SGXVkPipeline *pipe, const uint64_t *word
     USSEEnv env = { .sample = sample_stub };
     g_autofree USSEProgram *p = g_new0(USSEProgram, 1);
     char err[512];
+    /* no nan may reach a test of the sign: a new one has a different sign on x86 and on gpus */
+    bool finite = h->usse2 && tests_half_sign(words, n);
 
     for (uint32_t i = 0; i < n; i++) {
         prog[PROG_HEADER + 2 * i] = (uint32_t)words[i];
@@ -467,11 +843,12 @@ static void run_case(Harness *h, const SGXVkPipeline *pipe, const uint64_t *word
     }
     p->count = n;
     p->phase1 = UINT32_MAX;
+    p->usse2 = h->usse2;
     for (uint32_t l = 0; l < LANES; l++) {
         if (forced_lane) {
             memcpy(&in[l * STRIDE], forced_lane + (l % forced_count) * STRIDE, STRIDE * 4);
         } else {
-            fill_lane(&in[l * STRIDE]);
+            fill_lane(&in[l * STRIDE], h->usse2, finite);
         }
     }
     g_assert_true(sgx_vk_upload(h->vk, &h->prog, 0, prog, sizeof(prog), err, sizeof(err)));
@@ -528,12 +905,17 @@ static void run_case(Harness *h, const SGXVkPipeline *pipe, const uint64_t *word
         for (uint32_t l = 0; l < nl && !differ; l++) {
             const uint32_t *c = &cpu[(q + l) * STRIDE], *g = &gpu[(q + l) * STRIDE];
 
-            for (uint32_t k = 0; k < OFF_STATUS; k++) {
+            for (uint32_t k = 0; k < OFF_INTERNAL + 12; k++) {
                 /* register like words: the files, the index registers (a mov can fill one with a float) and
                  * the clip outputs */
-                bool fl = k < 512 || k == OFF_IDX || k == OFF_IDX + 1 || (k >= OFF_CLIP && k < OFF_CLIP + 8);
+                bool fl = k < 512 || k == OFF_IDX || k == OFF_IDX + 1 || (k >= OFF_CLIP && k < OFF_CLIP + 8) ||
+                          k >= OFF_INTERNAL;
+                bool close = tolerant && ((fl && float_close(c[k], g[k])) ||
+                                          (h->usse2 && fl && packed_close(c[k], g[k])) ||
+                                          (h->usse2 && k >= OFF_ALPHA && k < OFF_ALPHA + 4 &&
+                                           abs((int)c[k] - (int)g[k]) <= 1));
 
-                if (c[k] != g[k] && !(fl && same_bits(c[k], g[k])) && !(tolerant && fl && float_close(c[k], g[k]))) {
+                if (k != OFF_STATUS && c[k] != g[k] && !(fl && same_bits(c[k], g[k])) && !close) {
                     differ = true;
                     if (t->mismatches < 4) {
                         g_test_message("%s %s lane %u word %u: cpu %08x gpu %08x", quad ? "quad" : "lone",
@@ -559,7 +941,9 @@ static void run_case(Harness *h, const SGXVkPipeline *pipe, const uint64_t *word
                 }
                 memcpy(saved, &in[q * STRIDE], nl * STRIDE * 4);
                 t->mismatches++;
-                bisect(h, words, n, saved, quad);
+                if (h->pipe[quad].pipe) {
+                    bisect(h, words, n, saved, quad);
+                }
                 continue;
             }
             t->mismatches++;
@@ -574,9 +958,22 @@ static void run_case(Harness *h, const SGXVkPipeline *pipe, const uint64_t *word
  * one transcendental instruction: chained ones would magnify the gpu's last bit differences without bound,
  * and the exact runs already cover how instructions chain
  */
-static uint32_t gen_program(uint64_t *words, bool quad, bool tolerant)
+static uint32_t gen_program(uint64_t *words, bool usse2, bool quad, bool tolerant)
 {
     uint32_t n = 1 + rnd() % 6;
+
+    if (usse2) {
+        static const uint32_t transcendental[] = { 0x04, 0x05, 0x06, 0x06, 0x06, 0x09, 0x0f };
+
+        n = tolerant ? 1 : n;
+        for (uint32_t i = 0; i < n; i++) {
+            do {
+                words[i] = gen_word2(tolerant ? transcendental[rnd() % 7] : gen_class2(quad), tolerant);
+            } while (tolerant && !is_transcendental2(words[i]));
+        }
+        words[n] = (uint64_t)0xfb275000u << 32 | 0xa0200000u;
+        return n + 1;
+    }
 
     if (tolerant) {
         do {
@@ -599,13 +996,13 @@ static uint32_t gen_program(uint64_t *words, bool quad, bool tolerant)
     return n + 1;
 }
 
-static void run_fuzz(bool quad, bool tolerant, uint32_t file, uint32_t programs, uint64_t seed)
+static void run_fuzz(bool usse2, bool quad, bool tolerant, uint32_t file, uint32_t programs, uint64_t seed)
 {
     Harness h;
     Tally t = { 0 };
     uint64_t words[MAX_PROG];
 
-    if (!harness_init(&h, file, 64)) {
+    if (!harness_init(&h, usse2, quad ? INTERPRETER_QUAD : INTERPRETER_LONE, file, 64)) {
         return;
     }
     if (quad && !h.have_quad) {
@@ -615,7 +1012,7 @@ static void run_fuzz(bool quad, bool tolerant, uint32_t file, uint32_t programs,
     }
     rng_state = seed;
     for (uint32_t i = 0; i < programs; i++) {
-        uint32_t n = gen_program(words, quad, tolerant);
+        uint32_t n = gen_program(words, usse2, quad, tolerant);
 
         run_case(&h, &h.pipe[quad], words, n, quad, tolerant, &t);
     }
@@ -629,17 +1026,17 @@ static void run_fuzz(bool quad, bool tolerant, uint32_t file, uint32_t programs,
 
 static void test_lone_exact(void)
 {
-    run_fuzz(false, false, 128, 400, 0x9e3779b97f4a7c15ull);
+    run_fuzz(false, false, false, 128, 400, 0x9e3779b97f4a7c15ull);
 }
 
 static void test_quad_exact(void)
 {
-    run_fuzz(true, false, 128, 300, 0xd1b54a32d192ed03ull);
+    run_fuzz(false, true, false, 128, 300, 0xd1b54a32d192ed03ull);
 }
 
 static void test_lone_tolerant(void)
 {
-    run_fuzz(false, true, 128, 150, 0x8cb92ba72f3d8dd7ull);
+    run_fuzz(false, false, true, 128, 150, 0x8cb92ba72f3d8dd7ull);
 }
 
 /* a small variant must give the same results as long as the program stays inside it, and say when not */
@@ -653,7 +1050,7 @@ static void test_small_variant(void)
     const uint64_t far_prog[2] = { (uint64_t)0x00001000u << 32 | 0x006000a8u, (uint64_t)0xfb275000u << 32 | 0xa0200000u };
     SGXVkBuffer *bufs[2];
 
-    if (!harness_init(&h, 16, 0)) {
+    if (!harness_init(&h, false, INTERPRETER_LONE, 16, 0)) {
         return;
     }
     bufs[0] = &h.state;
@@ -667,7 +1064,7 @@ static void test_small_variant(void)
 
         rng_state = 12345;
         for (uint32_t l = 0; l < LANES; l++) {
-            fill_lane(&in[l * STRIDE]);
+            fill_lane(&in[l * STRIDE], false, false);
         }
         g_assert_true(sgx_vk_upload(h.vk, &h.prog, 0, prog, sizeof(prog), err, sizeof(err)));
         g_assert_true(sgx_vk_upload(h.vk, &h.state, 0, in, sizeof(in), err, sizeof(err)));
@@ -695,7 +1092,7 @@ static void test_small_variant(void)
  * runs in the variant sgx_usse_program_variant picks, and again in the full one when it reports
  * USSE_ERR_VARIANT, as the pixel stage does
  */
-static void run_specialised(bool quad, uint32_t programs, uint64_t seed)
+static void run_specialised(bool usse2, bool quad, uint32_t programs, uint64_t seed)
 {
     Harness h;
     Tally t = { 0 };
@@ -705,7 +1102,7 @@ static void run_specialised(bool quad, uint32_t programs, uint64_t seed)
     /* the harness's main with the program's own run in place of the interpreter's */
     g_autofree char *suffix = g_strjoinv("usse_run_program();", halves);
 
-    if (!harness_init(&h, 128, 64)) {
+    if (!harness_init(&h, usse2, INTERPRETER_NONE, 128, 64)) {
         return;
     }
     if (quad && !h.have_quad) {
@@ -715,7 +1112,7 @@ static void run_specialised(bool quad, uint32_t programs, uint64_t seed)
     }
     rng_state = seed;
     for (uint32_t i = 0; i < programs; i++) {
-        uint32_t n = gen_program(words, quad, false);
+        uint32_t n = gen_program(words, usse2, quad, false);
         g_autofree USSEProgram *p = g_new0(USSEProgram, 1);
         SGXUsseVariant v;
         uint32_t *spv;
@@ -726,15 +1123,17 @@ static void run_specialised(bool quad, uint32_t programs, uint64_t seed)
         memcpy(p->insn, words, n * sizeof(words[0]));
         p->count = n;
         p->phase1 = UINT32_MAX;
+        p->usse2 = usse2;
         sgx_usse_program_variant(p, quad, &v);
         for (int attempt = 0; attempt < 2; attempt++) {
             g_autofree char *body = sgx_usse_program_source(p);
             g_autofree char *full = NULL;
+            g_autofree char *prefix = NULL;
             g_autofree char *src = NULL;
 
             g_assert_nonnull(body);
             full = g_strconcat(body, suffix, NULL);
-            src = sgx_usse_shader_source(&v, harness_prefix, full);
+            src = sgx_usse_shader_source(&v, prefix_for(usse2, &prefix), full);
             g_assert_nonnull(src);
             if (!sgx_vk_compile_opt(h.vk, "usse-specialised", src, false, &spv, &nwords, err, sizeof(err))) {
                 g_error("%s", err);
@@ -798,12 +1197,39 @@ static void test_moved_program_source(void)
 
 static void test_specialised_lone(void)
 {
-    run_specialised(false, 40, 0x2545f4914f6cdd1dull);
+    run_specialised(false, false, 40, 0x2545f4914f6cdd1dull);
 }
 
 static void test_specialised_quad(void)
 {
-    run_specialised(true, 30, 0x9e3779b97f4a7c15ull);
+    run_specialised(false, true, 30, 0x9e3779b97f4a7c15ull);
+}
+
+static void test_usse2_lone_exact(void)
+{
+    run_fuzz(true, false, false, 128, 1500, 0x2545f4914f6cdd1dull);
+}
+
+static void test_usse2_quad_exact(void)
+{
+    run_fuzz(true, true, false, 128, 1000, 0x6c8e9cf570932bd5ull);
+}
+
+static void test_usse2_lone_tolerant(void)
+{
+    run_fuzz(true, false, true, 128, 300, 0xb5ad4eceda1ce2a9ull);
+}
+
+/*
+ * the specialised programs in parts that can run at the same time: data is the part's seed, bit 0 quad.
+ * SGX_USSE_SEED picks other programs, for longer runs by hand
+ */
+static void test_usse2_specialised(gconstpointer data)
+{
+    const char *extra = getenv("SGX_USSE_SEED");
+    uint64_t part = GPOINTER_TO_UINT(data), seed = part + (extra ? g_ascii_strtoull(extra, NULL, 0) * 8 : 0);
+
+    run_specialised(true, part & 1, 20, 0x71c9d5b3a4e8f60bull * (2 * seed + 1));
 }
 
 int main(int argc, char **argv)
@@ -816,5 +1242,14 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse-glsl/specialised-lone", test_specialised_lone);
     g_test_add_func("/sgx/usse-glsl/specialised-quad", test_specialised_quad);
     g_test_add_func("/sgx/usse-glsl/moved-program-source", test_moved_program_source);
+    g_test_add_func("/sgx/usse-glsl/usse2-lone-exact", test_usse2_lone_exact);
+    g_test_add_func("/sgx/usse-glsl/usse2-quad-exact", test_usse2_quad_exact);
+    g_test_add_func("/sgx/usse-glsl/usse2-lone-tolerant", test_usse2_lone_tolerant);
+    for (uint32_t i = 0; i < 8; i++) {
+        g_autofree char *name = g_strdup_printf("/sgx/usse-glsl/usse2-specialised-%s-%u", i & 1 ? "quad" : "lone",
+                                                i / 2);
+
+        g_test_add_data_func(name, GUINT_TO_POINTER(i), test_usse2_specialised);
+    }
     return g_test_run();
 }

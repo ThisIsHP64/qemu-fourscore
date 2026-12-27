@@ -55,7 +55,12 @@ struct Repeat {
  * and a single load, which matters because the compiler inlines every access site of the interpreter
  */
 const uint USSE_I = 4u * uint(USSE_FILE);
+//@535
 uint usse_regs[4 * USSE_FILE + 4];
+//@543
+/* x of i0 to i3 at USSE_I as on the other core, then y, z and w of each: they are 128 bits wide here */
+uint usse_regs[4 * USSE_FILE + 16];
+//@end
 int usse_c10_alpha[4];
 bool usse_p[4];
 uint usse_idx[2];
@@ -103,7 +108,11 @@ void usse_state_init()
 #ifdef USSE_REGS_ZERO
     usse_regs = USSE_REGS_ZERO;
 #else
+//@535
     for (uint i = 0u; i < USSE_I + 4u; i++) {
+//@543
+    for (uint i = 0u; i < USSE_I + 16u; i++) {
+//@end
         usse_regs[i] = 0u;
     }
 #endif
@@ -186,6 +195,7 @@ uint write_f32(float f)
     return v;
 }
 
+//@535
 /* the hardware constants c0 to c63 (usse-decode.c hw_constant_bits) */
 uint hw_constant(uint n)
 {
@@ -222,6 +232,33 @@ uint hw_constant(uint n)
     }
 }
 
+//@543
+/* the halves of the 64 bit constants (usse2-decode.c constant_lo and constant_hi) */
+const uint USSE2_CONSTANT_LO[64] = uint[64](
+    0x00000000u, 0x00000000u, 0x3f800000u, 0x3f800000u, 0x40000000u, 0x41000000u, 0x42000000u, 0x43000000u,
+    0x44000000u, 0x45000000u, 0x46000000u, 0x47000000u, 0x3f000000u, 0x3e000000u, 0x3d000000u, 0x3c000000u,
+    0x3b000000u, 0x3a000000u, 0x39000000u, 0x38000000u, 0x402df854u, 0x3fb504f3u, 0x40490fdbu, 0x3f490fdbu,
+    0x40c90fdbu, 0x41c90fdbu, 0x37800000u, 0x37800080u, 0x35d00d01u, 0x39888889u, 0x3caaaaabu, 0x3f000000u,
+    0x00000000u, 0x00000000u, 0x3c003c00u, 0x44004000u, 0x54005000u, 0x64006000u, 0x74007000u, 0x34003800u,
+    0x24002800u, 0x14001800u, 0x04000800u, 0x35e2416fu, 0x39a83da8u, 0x3e484248u, 0x4a484648u, 0x00000000u,
+    0x00000000u, 0x30002555u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0x7fff7fffu, 0x7fff7fffu, 0x7fff7fffu, 0x7fff7fffu);
+const uint USSE2_CONSTANT_HI[64] = uint[64](
+    0x00000000u, 0x3f800000u, 0x00000000u, 0x3f800000u, 0x40800000u, 0x41800000u, 0x42800000u, 0x43800000u,
+    0x44800000u, 0x45800000u, 0x46800000u, 0x47800000u, 0x3e800000u, 0x3d800000u, 0x3c800000u, 0x3b800000u,
+    0x3a800000u, 0x39800000u, 0x38800000u, 0x37800000u, 0x3ebc5ab2u, 0x3f3504f3u, 0x3fc90fdbu, 0x3ec90fdbu,
+    0x41490fdbu, 0x00000000u, 0x38000000u, 0x38000100u, 0x37b60b61u, 0x3b2aaaabu, 0x3e000000u, 0x3f800000u,
+    0x3c000000u, 0x00000000u, 0x3c003c00u, 0x4c004800u, 0x5c005800u, 0x6c006800u, 0x00007800u, 0x2c003000u,
+    0x1c002000u, 0x0c001000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x36483a48u, 0x00004e48u, 0x00000000u,
+    0x19550c44u, 0x3c003800u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u);
+
+uint hw_constant(uint n)
+{
+    return USSE2_CONSTANT_LO[n & 63u];
+}
+
+//@end
 float usse_f16_to_f32(uint h)
 {
     uint sign = (h >> 15 & 1u) << 31, e = h >> 10 & 0x1fu, man = h & 0x3ffu;
@@ -288,6 +325,7 @@ Operand usse_reg(uint bank, uint num)
     return Operand(bank, num, false, false, 0u);
 }
 
+//@535
 Operand indexed_operand(uint num)
 {
     uint b = num >> 5 & 3u;
@@ -344,6 +382,47 @@ Operand usse_decode_src(uvec2 w, int slot, bool ext_allowed)
     }
 }
 
+//@543
+Operand internal_operand(uint n)
+{
+    return usse_reg(BANK_R, INTERNAL_BASE + (n & 3u));
+}
+
+/* the operands of the classes that kept their usse layout. they are never doubled, and an internal register is
+ * r124 to r127 there: its first 32 bits. idx counts from 1 as in Operand */
+Operand usse2_scalar(uint bank, uint num, uint idx)
+{
+    if (bank == BANK_C) {
+        return usse_reg((num & 0x40u) != 0u ? BANK_G : BANK_C, num & 0x3fu);
+    }
+    if (bank == BANK_IDX) {
+        return num >= 1u && num <= 2u ? usse_reg(BANK_IDX, num - 1u) : usse_bad_operand();
+    }
+    if (idx != 0u) {
+        return Operand(num >> 5 & 3u, num & 0x1fu, false, false, idx);
+    }
+    return usse_reg(bank, num);
+}
+
+Operand usse_decode_dst(uvec2 w, bool ext_allowed)
+{
+    const uint banks[8] = uint[8](BANK_R, BANK_O, BANK_PA, BANK_R, BANK_SA, BANK_C, BANK_IDX, BANK_R);
+    uint sel = hi_bits(w, 0, 1) | (ext_allowed ? hi_bits(w, 19, 19) << 2 : 0u);
+
+    return usse2_scalar(banks[sel], lo_bits(w, 21, 27), sel == 3u ? 1u : (sel == 7u ? 2u : 0u));
+}
+
+Operand usse_decode_src(uvec2 w, int slot, bool ext_allowed)
+{
+    const uint banks[8] = uint[8](BANK_R, BANK_O, BANK_PA, BANK_SA, BANK_R, BANK_C, BANK_IMM, BANK_R);
+    uint num = slot == 1 ? lo_bits(w, 7, 13) : lo_bits(w, 0, 6);
+    uint bank = slot == 1 ? lo_bits(w, 30, 31) : lo_bits(w, 28, 29);
+    uint sel = bank | (ext_allowed ? (slot == 1 ? hi_bits(w, 17, 17) : hi_bits(w, 16, 16)) << 2 : 0u);
+
+    return usse2_scalar(banks[sel], num, sel == 4u ? 1u : (sel == 7u ? 2u : 0u));
+}
+
+//@end
 Operand usse_decode_src0(uvec2 w, int ext_bit)
 {
     uint num = lo_bits(w, 14, 20);
@@ -391,10 +470,17 @@ int register_index(Operand op, int offset)
 {
     uint idx = op.idx != 0u ? usse_idx[op.idx - 1u] : 0u;
 
+//@535
     if (idx >= 0x40000000u) {
         return 0x40000000;
     }
     return int(op.num) + offset + int(idx);
+//@543
+    if (idx >= 0x20000000u) {
+        return 0x40000000;
+    }
+    return int(op.num) + offset + 2 * int(idx);  /* an index counts 64 bit registers */
+//@end
 }
 
 /* the slot of usse_c10_alpha (the fourth c10 channel an internal register keeps), -1 for any other operand */
@@ -446,12 +532,21 @@ bool usse_read(Operand op, int offset, out uint res)
     res = 0u;
     switch (op.bank) {
     case BANK_C:
+//@535
         if (n < 0 || n >= 64) {
             return false;
         }
         res = hw_constant(uint(n));
         return true;
     case BANK_G:
+//@543
+        res = hw_constant(op.num);  /* a constant stays put under a repeat */
+        return true;
+    case BANK_G:
+        if (n != 16) {
+            return false;
+        }
+//@end
         res = n == 16 ? usse_facing : 0u;
         return true;
     case BANK_IMM:
