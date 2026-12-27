@@ -1837,9 +1837,9 @@ static void sgx_context(QTestState *qts, uint32_t ctx, uint32_t ring, uint32_t i
 }
 
 /* builds the mmu tables and the shared blocks, and starts the microkernel */
-static QTestState *sgx_start(void)
+static QTestState *sgx_start_args(const char *args)
 {
-    QTestState *qts = qtest_init(N42_ARGS);
+    QTestState *qts = qtest_initf(N42_ARGS "%s", args);
 
     qtest_writel(qts, SGX_PD + (SGX_DEV >> 22) * 4, SGX_PT | 1);
     for (unsigned n = 0; n < SGX_PAGES; n++) {
@@ -1859,6 +1859,11 @@ static QTestState *sgx_start(void)
     sgx_kick(qts);
     qtest_writel(qts, SGX_BASE + SGX_EVENT_HOST_CLEAR, SGX_SW_EVENT);
     return qts;
+}
+
+static QTestState *sgx_start(void)
+{
+    return sgx_start_args("");
 }
 
 /* a render packet at offset at of its ring, with one wait when wait_addr is not 0 */
@@ -1988,6 +1993,31 @@ static void test_sgx_waits(void)
     sgx_kick(qts);
     g_assert_cmpuint(sgx_get(qts, SGX_STAMP(0)), ==, 2);
     qtest_quit(qts);
+}
+
+/* jobs complete alike on the vulkan pixel stage's software device and with a device name that matches nothing. a
+ * build without vulkan, or a host without the device, stays on the cpu */
+static void test_sgx_vulkan(void)
+{
+    const char *devices[] = { "cpu", "no-such-gpu" };
+
+    for (size_t i = 0; i < ARRAY_SIZE(devices); i++) {
+        g_autofree char *args = g_strdup_printf(" -global s5l8950-sgx543.renderer=vulkan"
+                                                " -global s5l8950-sgx543.render-device=%s", devices[i]);
+        QTestState *qts = sgx_start_args(args);
+
+        sgx_render(qts, 0, RENDER_FIRST | RENDER_LAST, 5, 0, 0);
+        sgx_queue(qts, SGX_RENDER, SGX_RENDER_CTX);
+        sgx_kick(qts);
+        g_assert_cmpuint(sgx_get(qts, SGX_STAMP(0)), ==, 5);
+        g_assert_cmpuint(sgx_counter(qts, "renders"), ==, 1);
+        /* the packet names no scene, so nothing reaches either stage */
+        g_assert_cmpuint(sgx_counter(qts, "render-errors"), ==, 1);
+        g_assert_cmpuint(sgx_counter(qts, "gpu-draws"), ==, 0);
+        g_assert_cmpuint(sgx_counter(qts, "cpu-fallback-draws"), ==, 0);
+        g_assert_cmpuint(sgx_counter(qts, "gpu-reruns"), ==, 0);
+        qtest_quit(qts);
+    }
 }
 
 /* the pixel stage has its own stamp and waits. neither stamp may come before the packet can be drawn whole */
@@ -2189,6 +2219,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/sgx/power-up", test_sgx_power_up);
     qtest_add_func("/fourscore-n42/sgx/jobs", test_sgx_jobs);
     qtest_add_func("/fourscore-n42/sgx/waits", test_sgx_waits);
+    qtest_add_func("/fourscore-n42/sgx/vulkan", test_sgx_vulkan);
     qtest_add_func("/fourscore-n42/sgx/stages", test_sgx_stages);
     qtest_add_func("/fourscore-n42/sgx/index-at-kick", test_sgx_index_at_kick);
     qtest_add_func("/fourscore-n42/sgx/ring-wrap", test_sgx_ring_wrap);

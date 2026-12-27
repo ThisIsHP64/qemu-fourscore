@@ -1,5 +1,5 @@
 /*
- * gpu pixel stage of the sgx535 renderer, see vk-stage.h.
+ * gpu pixel stage of the sgx535 and sgx543 renderer, see vk-stage.h.
  *
  * the cpu sets every primitive up (isp_setup, shared with the cpu stage) and bins it into the 16 x 16 tiles
  * its box touches. the primitives then run in submission order as segments of one draw each: a segment whose
@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "../pds-exec.h"
 #include "../render-internal.h"
 #include "usse-shader.h"
 #include "vk-pixel.h"
@@ -71,10 +72,12 @@ typedef struct RasterPush {
 /* one tsp input as the pipeline's code depends on it */
 typedef struct KeyEntry {
     uint32_t sample, src, comps, fmt, flat, sprite, coord_set, ccomps, projected, dim, reg;
+    uint32_t sample_format;  /* PDS_SAMPLE_x */
 } KeyEntry;
 
 /* the bytes that decide a draw's shader; the program's words follow it */
 typedef struct KeyHead {
+    uint32_t core;  /* SGXCore: the same words are another program on the other one */
     uint32_t shade, file, scratch, nent;
     uint32_t entry, phase1, count, code_base, base_va;
     KeyEntry ent[MAX_TSP_ENTRIES];
@@ -208,7 +211,8 @@ static bool texture_slot(Stage *s, const SGXTexture *t, uint32_t *slot)
 static bool program_samples(Stage *s, const DrawState *ds, uint32_t *rec)
 {
     const USSEProgram *prog = ds->pix.code;
-    uint32_t n = 0;
+    /* word 3 only decides the image on the sgx543, whose channel order is in it (tex.c same_image) */
+    uint32_t n = 0, order = s->r->job->core == SGX_CORE_543 ? 0x70000000u : 0;
 
     for (uint32_t i = 0; i < prog->count; i++) {
         uint64_t w = prog->insn[i];
@@ -220,15 +224,12 @@ static bool program_samples(Stage *s, const DrawState *ds, uint32_t *rec)
         if (op != 0x1c) {
             continue;
         }
-        /* the state operand is source 1 (usse_decode_src): bank bits 30-31 with the extension bit 49, a plain
-         * sa register is bank 3 without it */
-        uint32_t bank = (uint32_t)(w >> 30 & 3) | (uint32_t)(w >> 49 & 1) << 2, num = (uint32_t)(w >> 7 & 0x7f);
-        uint32_t words[4] = { 0 }, slot;
+        uint32_t words[4] = { 0 }, slot, num;
         const SGXTexture *t;
         char err[96];
         bool seen = false;
 
-        if (bank != 3 || num + 4 > USSE_REGS) {
+        if (!sgx_usse_sample_state(prog->usse2, w, &num)) {
             return false;
         }
         if (ds->pix.has_sa) {
@@ -236,7 +237,7 @@ static bool program_samples(Stage *s, const DrawState *ds, uint32_t *rec)
         }
         for (uint32_t k = 0; k < n; k++) {
             seen |= rec[DR_SMP + 4 * k] == words[0] && rec[DR_SMP + 4 * k + 1] == words[1] &&
-                    rec[DR_SMP + 4 * k + 2] == words[2];
+                    rec[DR_SMP + 4 * k + 2] == words[2] && !((rec[DR_SMP + 4 * k + 3] ^ words[3]) & order);
         }
         if (seen) {
             continue;
@@ -248,7 +249,7 @@ static bool program_samples(Stage *s, const DrawState *ds, uint32_t *rec)
         rec[DR_SMP + 4 * n] = words[0];
         rec[DR_SMP + 4 * n + 1] = words[1];
         rec[DR_SMP + 4 * n + 2] = words[2];
-        rec[DR_SMP + 4 * n + 3] = slot;
+        rec[DR_SMP + 4 * n + 3] = slot | (words[3] & order);
         n++;
     }
     rec[DR_NSMP] = n;
@@ -283,7 +284,11 @@ static bool shade_key(Stage *s, const DrawState *ds, KeyHead *k, uint32_t *rec)
             ke->ccomps = ds->layout.set_size[e->coord_set];
             ke->projected = e->projected;
             ke->dim = e->tex->layout == TEXLAYOUT_CUBE ? 3 : 2;
-            n = 1;
+            ke->sample_format = e->sample_format;
+            if (e->sample_format == PDS_SAMPLE_NATIVE && e->tex->format == TEXFMT_F16X4) {
+                return false;  /* the cpu reports that this has no known result */
+            }
+            n = e->sample_format == PDS_SAMPLE_NATIVE ? 1 : (e->sample_format == PDS_SAMPLE_F16 ? 2 : 4);
         } else {
             ke->src = e->src;
             ke->comps = e->comps;
@@ -349,7 +354,10 @@ static char *tsp_fill_source(const KeyHead *k)
     for (uint32_t i = 0; ok && i < k->nent; i++) {
         const KeyEntry *e = &k->ent[i];
 
-        if (e->sample) {
+        if (e->sample && k->core == SGX_CORE_543) {
+            snprintf(line, sizeof(line), "    tsp_sample_entry(%uu, %uu, %uu, %s, %uu, %uu, %uu);\n", i, e->coord_set,
+                     e->ccomps, e->projected ? "true" : "false", e->dim, e->sample_format, e->reg);
+        } else if (e->sample) {
             snprintf(line, sizeof(line), "    tsp_sample_entry(%uu, %uu, %uu, %s, %uu, %uu);\n", i, e->coord_set,
                      e->ccomps, e->projected ? "true" : "false", e->dim, e->reg);
         } else {
@@ -370,7 +378,13 @@ static char *make_source(void *opaque)
 {
     const SourceCtx *c = opaque;
     const KeyHead *k = c->key;
-    SGXUsseVariant v = { .file = k->shade ? k->file : 16, .scratch = k->scratch, .quad = true };
+    SGXUsseVariant v = { .file = k->shade ? k->file : 16, .scratch = k->scratch, .quad = true,
+                          .usse2 = k->core == SGX_CORE_543 };
+    /* head, tsp, main */
+    static const char *const raster[2][3] = {
+        { sgx_glsl_raster_head, sgx_glsl_raster_tsp, sgx_glsl_raster_main },
+        { sgx_glsl2_raster_head, sgx_glsl2_raster_tsp, sgx_glsl2_raster_main },
+    };
     char *fill = k->shade ? tsp_fill_source(k) : NULL;
     char *prog = k->shade ? sgx_usse_program_source(c->prog) : NULL;
     size_t cap = 4096, at = 0;
@@ -381,13 +395,13 @@ static char *make_source(void *opaque)
         goto out;
     }
     if (!prefix || !append(&prefix, &cap, &at, k->shade ? "#define RASTER_SHADE 1\n" : "#define RASTER_SHADE 0\n") ||
-        !append(&prefix, &cap, &at, sgx_glsl_raster_head)) {
+        !append(&prefix, &cap, &at, raster[v.usse2][0])) {
         goto out;
     }
     suffix = malloc(scap);
-    if (!suffix || !append(&suffix, &scap, &sat, sgx_glsl_raster_tsp) ||
+    if (!suffix || !append(&suffix, &scap, &sat, raster[v.usse2][1]) ||
         (k->shade && (!append(&suffix, &scap, &sat, fill) || !append(&suffix, &scap, &sat, prog))) ||
-        !append(&suffix, &scap, &sat, sgx_glsl_raster_main)) {
+        !append(&suffix, &scap, &sat, raster[v.usse2][2])) {
         goto out;
     }
     full = sgx_usse_shader_source(&v, prefix, suffix);
@@ -430,6 +444,7 @@ static const SGXVkPipeline *draw_pipeline(Stage *s, uint32_t d)
     if (!k) {
         return NULL;
     }
+    k->core = s->r->job->core;
     if (draw_shades(ds)) {
         if (shade_key(s, ds, k, rec)) {
             SourceCtx ctx = { .key = k, .prog = ds->pix.code };
@@ -480,7 +495,7 @@ static uint64_t texture_words(const SGXTexture *t)
         for (uint32_t l = 0; l < t->levels && l < TEX_MAX_LEVELS; l++) {
             uint64_t w = t->width >> l ? t->width >> l : 1, h = t->height >> l ? t->height >> l : 1;
 
-            n += w * h;
+            n += w * h * sgx_tex_texel_words(t);
         }
     }
     return n;
@@ -528,7 +543,7 @@ static bool upload_textures(Stage *s)
         uint32_t *d = desc + (size_t)i * TEXD, at = base[i];
         uint32_t flags = (t->filterable ? 1u : 0) | (t->min_linear ? 2u : 0) | (t->mag_linear ? 4u : 0) |
                          (t->mip_linear ? 8u : 0) | (t->mipmapped ? 16u : 0) |
-                         (t->layout == TEXLAYOUT_CUBE ? 32u : 0);
+                         (t->layout == TEXLAYOUT_CUBE ? 32u : 0) | (t->format == TEXFMT_F16X4 ? 64u : 0);
 
         d[0] = t->width;
         d[1] = t->height;
@@ -537,6 +552,9 @@ static bool upload_textures(Stage *s)
         d[4] = t->wrap_s;
         d[5] = t->wrap_t;
         memcpy(&d[6], &t->lod_bias, sizeof(d[6]));
+        for (int c = 0; t->format == TEXFMT_F16X4 && c < 4; c++) {
+            d[7] |= (uint32_t)t->lane[c] << (4 * c);
+        }
         /* faces and levels in the order texture_words counts them */
         for (uint32_t f = 0; ok && f < t->faces && f < TEX_MAX_FACES; f++) {
             for (uint32_t l = 0; ok && l < t->levels && l < TEX_MAX_LEVELS; l++) {
@@ -549,10 +567,10 @@ static bool upload_textures(Stage *s)
                 }
                 d[8 + f * TEX_MAX_LEVELS + l] = at;
                 if (fresh[i]) {
-                    ok = sgx_vk_upload(vk, b, (VkDeviceSize)at * 4, t->data[f][l], (size_t)w * h * 4, s->err,
-                                       sizeof(s->err));
+                    ok = sgx_vk_upload(vk, b, (VkDeviceSize)at * 4, t->data[f][l],
+                                       (size_t)w * h * sgx_tex_texel_words(t) * 4, s->err, sizeof(s->err));
                 }
-                at += w * h;
+                at += w * h * sgx_tex_texel_words(t);
             }
         }
         if (ok && fresh[i]) {

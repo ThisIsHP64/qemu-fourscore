@@ -160,8 +160,14 @@ void tsp_iterate(uint src, uint comps, uint fmt, bool is_flat, bool sprite, uint
                      (comps > 3u ? tsp_u8(val[3]) : 255u) << 24);
         return;
     case ITER_C10:
+//@535
         tsp_put(reg, (comps > 2u ? tsp_c10(val[2]) : 0u) | (comps > 1u ? tsp_c10(val[1]) << 10 : 0u) |
                      tsp_c10(val[0]) << 20);
+//@543
+        /* x is in the low channel: this core keeps the order and its pbe swaps */
+        tsp_put(reg, tsp_c10(val[0]) | (comps > 1u ? tsp_c10(val[1]) << 10 : 0u) |
+                     (comps > 2u ? tsp_c10(val[2]) << 20 : 0u));
+//@end
         if (comps >= 4u) {
             tsp_put(reg + 1u, tsp_c10(val[3]));
         }
@@ -187,7 +193,12 @@ void tsp_iterate(uint src, uint comps, uint fmt, bool is_flat, bool sprite, uint
  * projected, the gradients from the quad's neighbours (a sample apart in a 4x render, scaled to the resolved
  * pixel) and one result register. every lane of the quad runs this, helpers included
  */
+//@535
 void tsp_sample_entry(uint entry, uint coord_set, uint ccomps, bool projected, uint dim, uint reg)
+//@543
+/* format: 0 the texel's own, in one register, 2 four half floats in two, 3 four floats */
+void tsp_sample_entry(uint entry, uint coord_set, uint ccomps, bool projected, uint dim, uint format, uint reg)
+//@end
 {
     bool sprite = tsp_sprite_set0 && coord_set == 0u;
     float c[4] = float[4](0.0, 0.0, 0.0, 1.0);
@@ -218,6 +229,24 @@ void tsp_sample_entry(uint entry, uint coord_set, uint ccomps, bool projected, u
         grad[k] = gx;
         grad[3u + k] = gy;
     }
+//@535
     tex_sample(draws[tsp_draw * DSTRIDE + DR_TEXSLOT + entry], dim, coord, 0, 0.0, grad, true, false, res, count);
     tsp_put(reg, res[0]);
+//@543
+    if (!tex_sample(draws[tsp_draw * DSTRIDE + DR_TEXSLOT + entry], dim, coord, 0, 0.0, grad, true, format != 0u, res,
+                    count)) {
+        usse_fail(USSE_ERR_SAMPLE);
+        return;
+    }
+    if (format == 2u) {
+        for (uint k = 0u; k < 2u; k++) {
+            tsp_put(reg + k, usse_f32_to_f16(uintBitsToFloat(res[2u * k]), true) |
+                             usse_f32_to_f16(uintBitsToFloat(res[2u * k + 1u]), true) << 16);
+        }
+        return;
+    }
+    for (uint k = 0u; k < (format == 3u ? 4u : 1u); k++) {
+        tsp_put(reg + k, res[k]);
+    }
+//@end
 }

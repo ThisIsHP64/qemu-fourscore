@@ -12,10 +12,13 @@
 #include "qemu/osdep.h"
 #include <glib/gstdio.h>
 #include "../../hw/arm/s5l8930/sgx/pbe.h"
+#include "../../hw/arm/s5l8930/sgx/pds-exec.h"
+#include "../../hw/arm/s5l8930/sgx/render-internal.h"
 #include "../../hw/arm/s5l8930/sgx/render.h"
 #include "../../hw/arm/s5l8930/sgx/tex.h"
 #ifdef SGX_TEST_GPU
 #include "../../hw/arm/s5l8930/sgx/vk/vk-pixel.h"
+#include "../../hw/arm/s5l8930/sgx/vk/vk-stage.h"
 
 static SGXVkPixel *gpu;
 #endif
@@ -1223,6 +1226,336 @@ static void test_synth_zls_reload(void)
     g_free(zls);
 }
 
+/*
+ * the sgx543's pixel inputs: draws built straight into the renderer, each showing one register its program was
+ * given in a column of its own. that core's colour mask is always full, so the frame holds the register as it is
+ */
+#define IN_COL 8u
+#define IN_COLS 8u
+#define IN_W (IN_COL * IN_COLS)
+#define IN_H 64u
+#define IN_FLAT 32u  /* rows above it have constant inputs, rows below varying ones in perspective */
+#define IN_CODE 0x1000u
+#define IN_TEX 0x8000u
+#define IN_BYTES 0x9000u
+
+typedef struct Inputs {
+    uint8_t mem[IN_BYTES];
+    USSEProgram *prog[IN_COLS];
+    uint32_t code_used;
+    Renderer r;
+    SGXRenderJob job;
+    SGXFrame fb;
+    SGXRenderStats stats;
+    DrawState draws[IN_COLS];
+    Vertex verts[8];
+    Prim prims[IN_COLS * 4];
+    uint32_t *cpu;  /* the cpu's frame */
+} Inputs;
+
+static bool in_read(void *opaque, uint32_t dva, void *buf, size_t len)
+{
+    Inputs *in = opaque;
+
+    if (dva >= IN_BYTES || len > IN_BYTES - dva) {
+        return false;
+    }
+    memcpy(buf, in->mem + dva, len);
+    return true;
+}
+
+static bool in_write(void *opaque, uint32_t dva, const void *buf, size_t len)
+{
+    return false;
+}
+
+static const SGXMem *in_mem(Inputs *in)
+{
+    static SGXMem mem = { .read = in_read, .write = in_write };
+
+    mem.opaque = in;
+    return &mem;
+}
+
+/* two rectangles: set 0 is a texture coordinate, set 1 four components */
+static Inputs *in_new(void)
+{
+    static const float corner[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+    static const float constant[4] = { 0.25f, 0.5f, 1.0f, 0.75f };
+    Inputs *in = g_new0(Inputs, 1);
+    Renderer *r = &in->r;
+
+    for (uint32_t i = 0; i < 8; i++) {
+        const float *c = corner[i & 3];
+        bool vary = i >= 4;
+        Vertex *v = &in->verts[i];
+
+        v->x = c[0] * IN_W;
+        v->y = (vary ? IN_FLAT : 0) + c[1] * IN_FLAT;
+        v->z = 0.5f;
+        v->w = vary ? 1.0f + c[0] + 0.5f * c[1] : 1.0f;
+        v->var[0] = vary ? c[0] * 3.0f - 1.0f : 0.5f;
+        v->var[1] = vary ? c[1] * 2.0f - 0.5f : 0.5f;
+        for (int k = 0; k < 4; k++) {
+            v->var[2 + k] = vary ? c[k & 1] * 1.5f - 0.25f * (float)k : constant[k];
+        }
+    }
+    in->job = (SGXRenderJob){ .core = SGX_CORE_543, .threads = 2 };
+    in->fb = (SGXFrame){ .width = IN_W, .height = IN_H, .pixels = g_new(uint32_t, IN_W * IN_H) };
+    r->job = &in->job;
+    r->mem = in_mem(in);
+    r->fb = &in->fb;
+    r->stats = &in->stats;
+    r->scale = 1.0f;
+    r->env = (USSEEnv){ .opaque = r, .sample = tsp_sample, .mem = r->mem };
+    r->draws = in->draws;
+    r->verts = in->verts;
+    r->nverts = 8;
+    r->prims = in->prims;
+    r->mask = g_malloc(IN_W * IN_H);
+    r->depth = g_new(float, IN_W * IN_H);
+    r->stencil = g_malloc(IN_W * IN_H);
+    pthread_mutex_init(&r->programs.lock, NULL);
+    sgx_tex_cache_init(&r->tex, r->mem, SGX_CORE_543, NULL);
+    return in;
+}
+
+static void in_free(Inputs *in)
+{
+    for (uint32_t i = 0; i < in->r.ndraws; i++) {
+        g_free(in->prog[i]);
+    }
+    sgx_tex_cache_free(&in->r.tex);
+    pthread_mutex_destroy(&in->r.programs.lock);
+    g_free(in->r.mask);
+    g_free(in->r.depth);
+    g_free(in->r.stencil);
+    g_free(in->fb.pixels);
+    g_free(in->cpu);
+    g_free(in);
+}
+
+/* the next column shows pa[reg] after the program's n words; the caller adds the inputs */
+static PixelProgram *in_draw(Inputs *in, const uint64_t *words, uint32_t n, uint32_t reg)
+{
+    static const uint32_t tri[4][3] = { { 0, 1, 2 }, { 2, 3, 0 }, { 4, 5, 6 }, { 6, 7, 4 } };
+    /* mov o0, pa[reg], then nop [end] */
+    const uint64_t tail[2] = { 0x50810009a0000000ull | (uint64_t)reg << 7, 0xfb275000a0200000ull };
+    uint32_t i = in->r.ndraws++, at = IN_CODE + in->code_used;
+    DrawState *ds = &in->draws[i];
+
+    g_assert_cmpuint(i, <, IN_COLS);
+    memcpy(in->mem + at, words, n * 8);
+    memcpy(in->mem + at + n * 8, tail, sizeof(tail));
+    in->code_used += (n * 8 + sizeof(tail) + 15) & ~15u;
+    in->prog[i] = g_new0(USSEProgram, 1);
+    g_assert_cmpint(usse_program_load(in->prog[i], in->r.mem, true, 0, at, 0), ==, USSE_OK);
+    ds->isp[0][0] = ds->isp[1][0] = Z_ALWAYS << 22;
+    ds->pass = PASS_OPAQUE;
+    ds->clip[0] = (int)(i * IN_COL);
+    ds->clip[2] = (int)((i + 1) * IN_COL);
+    ds->clip[3] = IN_H;
+    ds->layout = (OutputLayout){ .count = 10, .colour0 = -1, .psize = -1, .set_off = { 4, 6 }, .set_size = { 2, 4 },
+                                 .nsets = 2 };
+    ds->pix.valid = true;
+    ds->pix.code = in->prog[i];
+    for (uint32_t k = 0; k < 4; k++) {
+        Prim *p = &in->prims[in->r.nprims++];
+
+        *p = (Prim){ .v = { tri[k][0], tri[k][1], tri[k][2] }, .provoking = tri[k][0], .draw = i };
+    }
+    return &ds->pix;
+}
+
+static void in_iterate(PixelProgram *p, uint32_t set, uint32_t comps, uint32_t fmt)
+{
+    p->ent[p->nent++] = (TspEntry){ .src = set, .comps = comps, .fmt = fmt };
+}
+
+static void in_sample(Inputs *in, PixelProgram *p, const uint32_t words[4], uint32_t format)
+{
+    TspEntry *e = &p->ent[p->nent++];
+    char err[96] = "";
+
+    *e = (TspEntry){ .sample = true, .sample_format = format };
+    memcpy(e->tex_words, words, sizeof(e->tex_words));
+    e->tex = sgx_tex_get(&in->r.tex, words, err, sizeof(err));
+    g_assert_nonnull(e->tex);
+}
+
+static void in_reset(Inputs *in)
+{
+    memset(&in->stats, 0, sizeof(in->stats));
+    for (uint32_t i = 0; i < IN_W * IN_H; i++) {
+        in->fb.pixels[i] = SYN_CLEAR;
+        in->r.mask[i] = 1;
+        in->r.depth[i] = 1.0f;
+        in->r.stencil[i] = 0;
+    }
+    for (uint32_t i = 0; i < in->r.ndraws; i++) {
+        in->draws[i].pix.failed = false;
+    }
+}
+
+/* draws on the cpu, then on the gpu, whose frame must be the same. fails is how many draws end in an error */
+static void in_run(Inputs *in, uint32_t fails)
+{
+    in_reset(in);
+    render_cpu_setups(&in->r, NULL, 0, 0, IN_H);
+    if (in->stats.skipped_draws != fails) {
+        g_test_message("render error: %s", in->stats.last_error);
+    }
+    g_assert_cmpuint(in->stats.skipped_draws, ==, fails);
+    in->cpu = g_memdup2(in->fb.pixels, IN_W * IN_H * 4);
+#ifdef SGX_TEST_GPU
+    if (gpu) {
+        in_reset(in);
+        in->job.gpu = gpu;
+        sgx_vk_stage_run(&in->r, 0, IN_H);
+        g_assert_cmpuint(in->stats.skipped_draws, ==, fails);
+        if (!fails) {
+            g_assert_cmpuint(in->stats.gpu_draws, ==, in->r.ndraws);
+            g_assert_cmpuint(in->stats.gpu_reruns, ==, 0);
+            assert_same("frame", in->cpu, in->fb.pixels, IN_W * IN_H * 4);
+        }
+    }
+#endif
+}
+
+/* the register column col shows where the inputs are constant */
+static uint32_t in_at(const Inputs *in, uint32_t col)
+{
+    return in->cpu[(IN_FLAT / 2) * IN_W + col * IN_COL + IN_COL / 2];
+}
+
+/* iterated colours keep x in the low channel, whatever their component count */
+static void test_543_iterated_c10(void)
+{
+    static const struct { uint32_t comps, reg, want; } cases[] = {
+        { 1, 0, 64 }, { 2, 0, 64 | 128 << 10 }, { 3, 0, 64 | 128 << 10 | 255 << 20 },
+        { 4, 0, 64 | 128 << 10 | 255 << 20 }, { 4, 1, 191 },
+    };
+    Inputs *in = in_new();
+
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        in_iterate(in_draw(in, NULL, 0, cases[i].reg), 1, cases[i].comps, ITER_C10);
+    }
+    in_run(in, 0);
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_assert_cmphex(in_at(in, i), ==, cases[i].want);
+    }
+    in_free(in);
+}
+
+/* two 8888 texels, and two of half floats, both filtered; sampled in the middle they give the mean */
+static const uint32_t in_bytes[2] = { 0xff000000, 0xff66cc00 };
+static const uint16_t in_halves[2][4] = { { 0x3c00, 0x3800, 0x0000, 0x3c00 }, { 0x4000, 0x3800, 0x3c00, 0x0000 } };
+static const uint32_t in_tex_bytes[4] = { 1u << 12, 0x0cu << 24 | 3u << 29 | 1u << 12, IN_TEX, 1u << 31 };
+static const uint32_t in_tex_halves[4] = { 1u << 12, 0x1bu << 24 | 1u << 16, IN_TEX + 0x100, 1u << 31 };
+
+static void in_textures(Inputs *in)
+{
+    memcpy(in->mem + IN_TEX, in_bytes, sizeof(in_bytes));
+    memcpy(in->mem + IN_TEX + 0x100, in_halves, sizeof(in_halves));
+}
+
+/* each format a sample can arrive in, followed by another input to show how many registers it took */
+static void test_543_sample_formats(void)
+{
+    static const struct { const uint32_t *tex; uint32_t format, reg, want; } cases[2][IN_COLS] = {
+        {
+            { in_tex_bytes, PDS_SAMPLE_NATIVE, 0, 0xff336600 }, { in_tex_bytes, PDS_SAMPLE_NATIVE, 1, 0x3e800000 },
+            { in_tex_bytes, PDS_SAMPLE_F16, 0, 0x36660000 }, { in_tex_bytes, PDS_SAMPLE_F16, 1, 0x3c003266 },
+            { in_tex_bytes, PDS_SAMPLE_F16, 2, 0x3e800000 }, { in_tex_bytes, PDS_SAMPLE_F32, 1, 0x3ecccccd },
+            { in_tex_bytes, PDS_SAMPLE_F32, 3, 0x3f800000 }, { in_tex_bytes, PDS_SAMPLE_F32, 4, 0x3e800000 },
+        }, {
+            { in_tex_halves, PDS_SAMPLE_F16, 0, 0x38003e00 }, { in_tex_halves, PDS_SAMPLE_F16, 1, 0x38003800 },
+            { in_tex_halves, PDS_SAMPLE_F16, 2, 0x3e800000 }, { in_tex_halves, PDS_SAMPLE_F32, 0, 0x3fc00000 },
+            { in_tex_halves, PDS_SAMPLE_F32, 1, 0x3f000000 }, { in_tex_halves, PDS_SAMPLE_F32, 2, 0x3f000000 },
+            { in_tex_halves, PDS_SAMPLE_F32, 3, 0x3f000000 }, { in_tex_halves, PDS_SAMPLE_F32, 4, 0x3e800000 },
+        },
+    };
+
+    for (size_t s = 0; s < ARRAY_SIZE(cases); s++) {
+        Inputs *in = in_new();
+
+        in_textures(in);
+        for (uint32_t i = 0; i < IN_COLS; i++) {
+            PixelProgram *p = in_draw(in, NULL, 0, cases[s][i].reg);
+
+            in_sample(in, p, cases[s][i].tex, cases[s][i].format);
+            in_iterate(p, 1, 1, ITER_F32);
+        }
+        in_run(in, 0);
+        for (uint32_t i = 0; i < IN_COLS; i++) {
+            g_test_message("set %zu column %u", s, i);
+            g_assert_cmphex(in_at(in, i), ==, cases[s][i].want);
+        }
+        in_free(in);
+    }
+}
+
+/* smp pa[dst], coordinate pa0 and pa1, texture words sa[sa]; conv 0 the texel's format, 2 half floats, 3 floats */
+static uint64_t in_smp(uint32_t dst, uint32_t sa, uint32_t conv)
+{
+    return (uint64_t)(0xe0000484u | conv << 14) << 32 | 0xc0000000u | dst << 21 | (sa / 2) << 7;
+}
+
+/* dependent samples: the fourth texture word orders the channels, so words that differ only there are two textures */
+static void test_543_dependent_samples(void)
+{
+    static const uint32_t swapped = 1u << 28 | 1u << 31;
+    const struct { uint64_t smp; uint32_t reg, want; } cases[] = {
+        { in_smp(4, 0, 0), 4, 0xff336600 }, { in_smp(4, 4, 0), 4, 0xff006633 },
+        { in_smp(4, 0, 3), 6, 0x3e4ccccd }, { in_smp(4, 4, 3), 4, 0x3e4ccccd },
+        { in_smp(4, 8, 3), 4, 0x3fc00000 }, { in_smp(4, 8, 2), 5, 0x38003800 },
+    };
+    Inputs *in = in_new();
+
+    in_textures(in);
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        /* both orders are sampled, so the draw's table holds words that only the fourth tells apart */
+        const uint64_t words[3] = { in_smp(12, 0, 0), in_smp(16, 4, 0), cases[i].smp };
+        PixelProgram *p = in_draw(in, words, 3, cases[i].reg);
+
+        in_iterate(p, 0, 2, ITER_F32);
+        p->has_sa = true;
+        memcpy(&p->sa[0], in_tex_bytes, 16);
+        memcpy(&p->sa[4], in_tex_bytes, 16);
+        p->sa[7] = swapped;
+        memcpy(&p->sa[8], in_tex_halves, 16);
+    }
+    in_run(in, 0);
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_test_message("column %zu", i);
+        g_assert_cmphex(in_at(in, i), ==, cases[i].want);
+    }
+    in_free(in);
+}
+
+/* what the cpu refuses, the gpu must not draw: a half float texel in its own format, and converting integers */
+static void test_543_refused_samples(void)
+{
+    for (int kind = 0; kind < 3; kind++) {
+        const uint64_t smp = in_smp(4, 0, kind == 1 ? 0 : 3);
+        Inputs *in = in_new();
+        PixelProgram *p;
+
+        in_textures(in);
+        p = in_draw(in, &smp, kind ? 1 : 0, 0);
+        if (kind == 0) {
+            in_sample(in, p, in_tex_halves, PDS_SAMPLE_NATIVE);
+        } else {
+            in_iterate(p, 0, 2, ITER_F32);
+            p->has_sa = true;
+            memcpy(p->sa, kind == 1 ? in_tex_halves : in_tex_bytes, 16);
+            p->sa[3] = kind == 1 ? p->sa[3] : 0;
+        }
+        in_run(in, 1);
+        in_free(in);
+    }
+}
+
 #ifdef SGX_TEST_GPU
 /* five draws that hand depth, stencil and colour on to each other: a stencil mask, depth tests both ways */
 static uint32_t *syn_layered(uint32_t flags, SGXRenderStats *stats)
@@ -1428,6 +1761,10 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/synth/msaa-scale", test_synth_msaa_scale);
     g_test_add_func("/sgx/render/synth/execute-downscale", test_synth_execute_downscale);
     g_test_add_func("/sgx/render/synth/zls-reload", test_synth_zls_reload);
+    g_test_add_func("/sgx/render/543/iterated-c10", test_543_iterated_c10);
+    g_test_add_func("/sgx/render/543/sample-formats", test_543_sample_formats);
+    g_test_add_func("/sgx/render/543/dependent-samples", test_543_dependent_samples);
+    g_test_add_func("/sgx/render/543/refused-samples", test_543_refused_samples);
     status = g_test_run();
 #ifdef SGX_TEST_GPU
     sgx_vk_pixel_free(gpu);

@@ -49,6 +49,12 @@ typedef struct SGXTexture {
     uint64_t serial;  /* unique to this decode for the life of the process, unlike the address of the struct */
 } SGXTexture;
 
+/* the words of one decoded texel */
+static inline uint32_t sgx_tex_texel_words(const SGXTexture *t)
+{
+    return t->format == TEXFMT_F16X4 ? 2 : 1;
+}
+
 #define TEX_CACHE_MAX 1024
 
 /*

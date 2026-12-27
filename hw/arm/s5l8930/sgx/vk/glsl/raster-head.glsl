@@ -52,7 +52,11 @@ const uint DR_SETSIZE = 16u;
 const uint DR_COLOUR0 = 24u;   /* the colour block's first output, 0xffffffff for none */
 const uint DR_NSMP = 25u;      /* entries of the smp texture table */
 const uint DR_TEXSLOT = 32u;   /* the texture slot of each tsp entry that samples */
+//@535
 const uint DR_SMP = 48u;       /* smp texture table: words 0 to 2 and the slot, 16 entries */
+//@543
+const uint DR_SMP = 48u;       /* smp texture table: words 0 to 2, then the slot with word 3 b28-31, 16 entries */
+//@end
 const uint DR_SA = 128u;       /* the secondary program's result */
 layout(std430, binding = 5) readonly buffer Draws { uint draws[]; };
 
@@ -68,6 +72,10 @@ const uint TEXD = 88u;
 const uint TEX_MAX_LEVELS = 13u;
 const uint TF_FILTERABLE = 1u, TF_MIN_LINEAR = 2u, TF_MAG_LINEAR = 4u, TF_MIP_LINEAR = 8u, TF_MIPMAPPED = 16u,
            TF_CUBE = 32u;
+//@543
+const uint TF_HALF = 64u;  /* texels of four half floats in two words. descriptor word 7 then holds what r, g, b and
+                            * a take, 4 bits each: 0 to 3 a stored channel, 4 zero and 5 one */
+//@end
 layout(std430, binding = 7) readonly buffer Tex { uint tex[]; };
 
 layout(push_constant) uniform Push {
@@ -80,6 +88,9 @@ layout(push_constant) uniform Push {
 
 /* from the usse library, which comes after this part */
 float usse_div(float a, float b);
+//@543
+float usse_f16_to_f32(uint h);
+//@end
 
 /*
  * an int64 to float rounded to nearest even, as the host's conversion does; spelled out in integers so the
@@ -159,6 +170,49 @@ uint tex_fetch(uint d, uint face, uint level, int x, int y)
     return tex[tex[d + 8u + face * TEX_MAX_LEVELS + level] + uint(y) * w + uint(x)];
 }
 
+//@543
+/* tex.c fetch_f16x4 */
+void tex_fetch_half(uint d, uint face, uint level, int x, int y, out float res[4])
+{
+    uint w = tex_dim(tex[d], level), h = tex_dim(tex[d + 1u], level), lanes = tex[d + 7u], at;
+
+    x = wrap_coord(x, int(w), tex[d + 4u]);
+    y = wrap_coord(y, int(h), tex[d + 5u]);
+    at = tex[d + 8u + face * TEX_MAX_LEVELS + level] + 2u * (uint(y) * w + uint(x));
+    for (uint c = 0u; c < 4u; c++) {
+        uint lane = lanes >> (4u * c) & 0xfu;
+
+        res[c] = lane < 4u ? usse_f16_to_f32(tex[at + (lane >> 1)] >> (16u * (lane & 1u)) & 0xffffu)
+                           : (lane == 5u ? 1.0 : 0.0);
+    }
+}
+
+/* the half float part of tex.c sample_level. a nearest sample goes through the same sums as a bilinear one */
+void sample_level_half(uint d, uint face, uint level, float fx, float fy, bool linear, out float res[4])
+{
+    precise float gx = fx - 0.5;
+    precise float gy = fy - 0.5;
+    float bx = linear ? gx : fx, by = linear ? gy : fy;
+    precise float rx = bx - floor(bx);
+    precise float ry = by - floor(by);
+    float ax = linear ? rx : 0.0, ay = linear ? ry : 0.0;
+    int x0 = host_f2i(floor(bx)), y0 = host_f2i(floor(by)), step_ = linear ? 1 : 0;
+    float t00[4], t10[4], t01[4], t11[4];
+
+    tex_fetch_half(d, face, level, x0, y0, t00);
+    tex_fetch_half(d, face, level, x0 + step_, y0, t10);
+    tex_fetch_half(d, face, level, x0, y0 + step_, t01);
+    tex_fetch_half(d, face, level, x0 + step_, y0 + step_, t11);
+    for (int c = 0; c < 4; c++) {
+        precise float a = t00[c] * (1.0 - ax) + t10[c] * ax;
+        precise float b = t01[c] * (1.0 - ax) + t11[c] * ax;
+        precise float v = a * (1.0 - ay) + b * ay;
+
+        res[c] = v;
+    }
+}
+
+//@end
 /* tex.c sample_level: nearest, or bilinear per byte channel */
 void sample_level(uint d, uint face, uint level, float s, float tt, bool linear, out float res[4], out uint raw)
 {
@@ -166,6 +220,13 @@ void sample_level(uint d, uint face, uint level, float s, float tt, bool linear,
     precise float fx = s * float(w);
     precise float fy = tt * float(h);
 
+//@543
+    if ((tex[d + 3u] & TF_HALF) != 0u) {
+        raw = 0u;
+        sample_level_half(d, face, level, fx, fy, linear, res);
+        return;
+    }
+//@end
     if (!linear || (tex[d + 3u] & TF_FILTERABLE) == 0u) {
         uint v = tex_fetch(d, face, level, host_f2i(floor(fx)), host_f2i(floor(fy)));
 
@@ -264,7 +325,12 @@ float tex_log2f(float x)
     return r;
 }
 
+//@535
 /* tex.c sgx_tex_sample on the texture in slot; grad as the request carries it */
+//@543
+/* tex.c sgx_tex_sample on the texture in slot; grad as the request carries it. raw asks for a float per channel on
+ * this core. its false is a half float texture sampled in its native format, which the host never sends */
+//@end
 bool tex_sample(uint slot, uint dim, vec3 coord, int lod_mode, float lod, float grad[6], bool has_grad, bool raw,
                 out uint res[4], out uint count)
 {
@@ -309,10 +375,12 @@ bool tex_sample(uint slot, uint dim, vec3 coord, int lod_mode, float lod, float 
     precise float extra = uintBitsToFloat(tex[d + 6u]) + (lod_mode == 1 ? lod : 0.0);
     lambda = lambda + extra;
     linear = lambda <= 0.0 ? (flags & TF_MAG_LINEAR) != 0u : (flags & TF_MIN_LINEAR) != 0u;
+//@535
     if (raw) {
         linear = false;
         lambda = 0.0;
     }
+//@end
     if ((flags & TF_MIPMAPPED) == 0u || lambda <= 0.0 || levels == 1u) {
         sample_level(d, face, 0u, s, tt, linear, c0, rawv);
     } else if ((flags & TF_MIP_LINEAR) == 0u) {
@@ -334,6 +402,18 @@ bool tex_sample(uint slot, uint dim, vec3 coord, int lod_mode, float lod, float 
             c0[c] = v;
         }
     }
+//@543
+    if (raw) {
+        for (int c = 0; c < 4; c++) {
+            res[c] = floatBitsToUint((flags & TF_HALF) != 0u ? c0[c] : usse_div(c0[c], 255.0));
+        }
+        count = 4u;
+        return true;
+    }
+    if ((flags & TF_HALF) != 0u) {
+        return false;
+    }
+//@end
     if ((flags & TF_FILTERABLE) == 0u) {
         res[0] = rawv;
     } else {
@@ -362,7 +442,16 @@ bool usse_texture_sample(uint state[4], uint dim, vec3 coord, int lod_mode, floa
     for (uint i = 0u; i < n; i++) {
         uint e = base + DR_SMP + 4u * i;
 
+//@535
         if (draws[e] == state[0] && draws[e + 1u] == state[1] && draws[e + 2u] == state[2]) {
+//@543
+        /* bits 28 to 30 of word 3 order the channels */
+        if (draws[e] == state[0] && draws[e + 1u] == state[1] && draws[e + 2u] == state[2] &&
+            ((draws[e + 3u] ^ state[3]) & 0x70000000u) == 0u) {
+            if (raw && (state[3] >> 31) == 0u) {
+                return false;  /* only a normalized texture converts */
+            }
+//@end
             if (has_grad && pc.scale != 1.0) {
                 for (int k = 0; k < 6; k++) {
                     precise float g = grad[k] * pc.scale;
@@ -370,7 +459,12 @@ bool usse_texture_sample(uint state[4], uint dim, vec3 coord, int lod_mode, floa
                     grad[k] = g;
                 }
             }
+//@535
             return tex_sample(draws[e + 3u], dim, coord, lod_mode, lod, grad, has_grad, raw, res, count);
+//@543
+            return tex_sample(draws[e + 3u] & 0x0fffffffu, dim, coord, lod_mode, lod, grad, has_grad, raw, res,
+                              count);
+//@end
         }
     }
     return false;

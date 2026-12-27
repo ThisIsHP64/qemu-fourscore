@@ -299,12 +299,6 @@ static uint32_t texel_bytes(uint32_t format)
     }
 }
 
-/* words of a decoded texel */
-static uint32_t texel_words(const SGXTexture *t)
-{
-    return t->format == TEXFMT_F16X4 ? 2 : 1;
-}
-
 static bool block_format(uint32_t format)
 {
     return format == TEXFMT_DXT1 || format == TEXFMT_DXT3 || format == TEXFMT_DXT5 ||
@@ -980,7 +974,7 @@ static SGXTexture *decode_texture(SGXTexCache *c, const uint32_t words[4], char 
         uint32_t lw = t->width >> l ? t->width >> l : 1, lh = t->height >> l ? t->height >> l : 1;
 
         chain += level_bytes(t->format, lw, lh);
-        image += (size_t)lw * lh * 4 * texel_words(t) * t->faces;
+        image += (size_t)lw * lh * 4 * sgx_tex_texel_words(t) * t->faces;
     }
     if (core == SGX_CORE_543) {
         if (image > c->budget) {
@@ -1003,7 +997,7 @@ static SGXTexture *decode_texture(SGXTexCache *c, const uint32_t words[4], char 
             ok = read_level(mem, t, level_addr, lw, lh, &raw[f][l], &len[f][l], err, errlen);
             if (ok) {
                 hash = hash_bytes(hash, raw[f][l], len[f][l]);
-                decoded += (size_t)lw * lh * 4 * texel_words(t);
+                decoded += (size_t)lw * lh * 4 * sgx_tex_texel_words(t);
             }
             level_addr += (uint32_t)level_bytes(t->format, lw, lh);
         }
@@ -1022,7 +1016,7 @@ static SGXTexture *decode_texture(SGXTexCache *c, const uint32_t words[4], char 
         for (uint32_t l = 0; ok && l < t->levels; l++) {
             uint32_t lw = t->width >> l ? t->width >> l : 1, lh = t->height >> l ? t->height >> l : 1;
 
-            t->data[f][l] = malloc((size_t)lw * lh * 4 * texel_words(t));
+            t->data[f][l] = malloc((size_t)lw * lh * 4 * sgx_tex_texel_words(t));
             if (!t->data[f][l]) {
                 snprintf(err, errlen, "out of memory decoding a %u x %u texture", lw, lh);
                 ok = false;
@@ -1145,7 +1139,7 @@ static const uint32_t *fetch_texel(const SGXTexture *t, uint32_t face, uint32_t 
 
     x = wrap_coord(x, (int)w, t->wrap_s);
     y = wrap_coord(y, (int)h, t->wrap_t);
-    return &t->data[face][level][((size_t)y * w + (uint32_t)x) * texel_words(t)];
+    return &t->data[face][level][((size_t)y * w + (uint32_t)x) * sgx_tex_texel_words(t)];
 }
 
 static uint32_t fetch(const SGXTexture *t, uint32_t face, uint32_t level, int x, int y)

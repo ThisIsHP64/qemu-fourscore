@@ -188,8 +188,7 @@ static void run_pixel_stage(Renderer *r)
     fb->dirty_y0 = y0;
     fb->dirty_y1 = y1;
 #ifdef CONFIG_SGX_VULKAN
-    /* its shaders interpret usse only */
-    if (r->job->gpu && r->job->core == SGX_CORE_535) {
+    if (r->job->gpu) {
         sgx_vk_stage_run(r, y0, y1);
         return;
     }
