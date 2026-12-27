@@ -1,5 +1,5 @@
 /*
- * fourscore iphone 4 multitouch controller (N1, the zephyr family) on spi1
+ * fourscore multitouch controller (N1, the zephyr family) on spi1, for both phones
  *
  * the model follows what the multitouch spi kext does on the wire, not the
  * chip internals. every exchange is one full duplex transfer framed by the chip
@@ -25,6 +25,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qapi/error.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/resettable.h"
@@ -58,16 +59,32 @@ OBJECT_DECLARE_SIMPLE_TYPE(MultitouchN1State, MULTITOUCH_N1)
 #define FRAME_PATH      0x44
 #define MT_HEADER_LEN   0x18
 #define MT_FINGER_LEN   0x1c
-/* sensor grid reported by report d3, and the position bounds user space derives from it */
-#define MT_ROWS         16
-#define MT_COLS         11
-#define MT_X_MIN        (-83)
-#define MT_X_MAX        (((MT_COLS - 1) * 5600) / 11 + 83)
-#define MT_Y_MIN        (-84)
-#define MT_Y_MAX        (((MT_ROWS - 1) * 3600) / 7 + 84)
 #define STAGE_MAKE      3
 #define STAGE_TOUCH     4
 #define STAGE_BREAK     5
+
+/*
+ * what user space knows about a sensor by its family id. it lays the grid of report d3 out with the
+ * pitch below, in 1/100 mm as a fraction, and takes positions from the middle of the first cell to the
+ * middle of the last, plus a margin of 42/256 of a cell at each end
+ */
+typedef struct MTSensor {
+    uint8_t family;
+    uint8_t rows;
+    uint8_t cols;
+    /* the version of the firmware the phone downloads, as bcd */
+    uint16_t version;
+    int x_pitch_num, x_pitch_den;
+    int y_pitch_num, y_pitch_den;
+    /* surface of report d9 in 0.01 mm */
+    uint32_t width;
+    uint32_t height;
+} MTSensor;
+
+static const MTSensor mt_sensors[] = {
+    { MULTITOUCH_N1_FAMILY_N90, 16, 11, 0x0001, 5600, 11, 3600, 7, 5000, 7500 },
+    { MULTITOUCH_N1_FAMILY_N42, 20, 10, 0x0264, 74900, 150, 40900, 92, 5000, 8900 },
+};
 
 typedef enum MTMode {
     MT_ROM,
@@ -115,9 +132,8 @@ struct MultitouchN1State {
     bool vblank_scan;
     bool scanned;
 
-    uint32_t x_max;
-    uint32_t y_max;
     uint32_t family_id;
+    const MTSensor *sensor;
 };
 
 static uint16_t sum16(const uint8_t *p, size_t n)
@@ -240,6 +256,15 @@ static void queue_push(MultitouchN1State *s, const uint8_t *data, uint8_t len)
     irq_pulse(s);
 }
 
+/* a pointer position over the panel on one sensor axis of n cells */
+static int sensor_axis(int ptr, int cells, int pitch_num, int pitch_den)
+{
+    int margin = (pitch_num / pitch_den) * 42 >> 8;
+    int span = (cells - 1) * pitch_num / pitch_den + 2 * margin;
+
+    return (int64_t)ptr * span / INPUT_EVENT_ABS_MAX - margin;
+}
+
 /*
  * one finger (or none) as a type 0x44 path report: a 0x18 byte header, then one
  * 0x1c byte record per finger. user space maps x and y onto bounds it derives from
@@ -258,9 +283,10 @@ static void send_finger_frame(MultitouchN1State *s, int stage, bool with_finger)
     f[0x11] = MT_FINGER_LEN;
     if (with_finger) {
         uint8_t *c = f + MT_HEADER_LEN;
-        int x = MT_X_MIN + (int64_t)s->ptr_x * (MT_X_MAX - MT_X_MIN) / INPUT_EVENT_ABS_MAX;
+        const MTSensor *g = s->sensor;
+        int x = sensor_axis(s->ptr_x, g->cols, g->x_pitch_num, g->x_pitch_den);
         /* the sensor's y axis starts at the bottom edge of the screen */
-        int y = MT_Y_MAX - (int64_t)s->ptr_y * (MT_Y_MAX - MT_Y_MIN) / INPUT_EVENT_ABS_MAX;
+        int y = sensor_axis(INPUT_EVENT_ABS_MAX - s->ptr_y, g->rows, g->y_pitch_num, g->y_pitch_den);
 
         f[0x10] = 1;
         c[0] = 1;
@@ -288,14 +314,13 @@ static int report_data(MultitouchN1State *s, uint8_t id, uint8_t *out)
     case REPORT_GEOMETRY:
         /* endianness, rows, columns and the firmware version as bcd */
         out[0] = 1;
-        out[1] = MT_ROWS;
-        out[2] = MT_COLS;
-        out[3] = 0x01;
-        out[4] = 0x00;
+        out[1] = s->sensor->rows;
+        out[2] = s->sensor->cols;
+        put_le16(out + 3, s->sensor->version);
         return 5;
     case REPORT_SIZE:
-        put_le32(out, s->x_max);
-        put_le32(out + 4, s->y_max);
+        put_le32(out, s->sensor->width);
+        put_le32(out + 4, s->sensor->height);
         return 8;
     case REPORT_BUTTONS:
         out[0] = 0;
@@ -388,6 +413,10 @@ static void firmware_command(MultitouchN1State *s)
     switch (c[0]) {
     case 0xe1:
         /* the status read collects the answer of the write before it */
+        latch_set_idle(s);
+        return;
+    case 0xee:
+        /* the ios 7 driver wakes the chip up before it talks to it */
         latch_set_idle(s);
         return;
     case 0xe4:
@@ -640,6 +669,15 @@ static void mt_realize(SSIPeripheral *dev, Error **errp)
 {
     MultitouchN1State *s = MULTITOUCH_N1(dev);
 
+    for (int i = 0; i < ARRAY_SIZE(mt_sensors); i++) {
+        if (mt_sensors[i].family == s->family_id) {
+            s->sensor = &mt_sensors[i];
+        }
+    }
+    if (!s->sensor) {
+        error_setg(errp, "multitouch-n1: no sensor of family 0x%x", s->family_id);
+        return;
+    }
     s->repeat = timer_new_ms(QEMU_CLOCK_VIRTUAL, mt_repeat, s);
 }
 
@@ -669,10 +707,7 @@ static void mt_init(Object *obj)
 }
 
 static const Property mt_properties[] = {
-    /* surface size in 0.01 mm; the user space algorithms expect an iphone sized panel */
-    DEFINE_PROP_UINT32("x-max", MultitouchN1State, x_max, 5000),
-    DEFINE_PROP_UINT32("y-max", MultitouchN1State, y_max, 7500),
-    DEFINE_PROP_UINT32("family-id", MultitouchN1State, family_id, 0x50),
+    DEFINE_PROP_UINT32("family-id", MultitouchN1State, family_id, MULTITOUCH_N1_FAMILY_N90),
     DEFINE_PROP_BOOL("vblank-scan", MultitouchN1State, vblank_scan, true),
 };
 

@@ -889,6 +889,9 @@ void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *p
 #define DP_INT_FIFO_DONE  (1u << 8)
 #define DP_FIFO_OP_WRITE  1
 
+/* s5l8950: the driver sets bit 6 to have new timings taken over and waits for it to clear */
+#define A6_CLCD_UPDATE     0x2c
+#define A6_CLCD_UPDATE_GO  (1u << 6)
 /* s5l8950: clcd interrupt mask and write one to clear status. the driver waits for bits 0 and 2 (0x80e60b20) */
 #define A6_CLCD_INT_MASK   0x64
 #define A6_CLCD_INT_STATUS 0x68
@@ -1031,6 +1034,9 @@ static void clcd_write(void *opaque, hwaddr offset, uint64_t value, unsigned siz
     S5L8930DisplayPipeState *s = opaque;
 
     dp_trace("clcd", true, offset, value);
+    if (s->s5l8950 && offset == A6_CLCD_UPDATE) {
+        value &= ~(uint64_t)A6_CLCD_UPDATE_GO;
+    }
     if (s->s5l8950 && offset == A6_CLCD_INT_STATUS) {
         s->clcd_regs[offset / 4] &= ~value;
     } else {

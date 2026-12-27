@@ -10,6 +10,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "hw/arm/fourscore-bundle.h"
@@ -45,6 +46,9 @@ struct FourscoreN42MachineState {
 
     S5L8950State *soc;
     char *boot_bundle;
+    char *skin;
+    char *remote_token_file;
+    uint16_t remote_port;
     FourscoreBundle bundle;
 };
 
@@ -93,6 +97,17 @@ static void fourscore_n42_init(MachineState *machine)
     }
     qdev_prop_set_uint32(DEVICE(m->soc), "panel-width", N42_PANEL_WIDTH);
     qdev_prop_set_uint32(DEVICE(m->soc), "panel-height", N42_PANEL_HEIGHT);
+    if (m->skin) {
+        qdev_prop_set_string(DEVICE(m->soc), "skin-layout", m->skin);
+    }
+    if (m->remote_port) {
+        if (!m->remote_token_file) {
+            error_report("fourscore-n42: remote-port needs remote-token-file");
+            exit(EXIT_FAILURE);
+        }
+        qdev_prop_set_uint16(DEVICE(m->soc), "remote-port", m->remote_port);
+        qdev_prop_set_string(DEVICE(m->soc), "remote-token-file", m->remote_token_file);
+    }
     qdev_realize(DEVICE(m->soc), NULL, &error_fatal);
     n42_connect_pmu(m->soc);
     i2c_slave_create_simple(m->soc->i2c[0].bus, TYPE_LM3534, N42_BACKLIGHT_ADDR);
@@ -127,9 +142,47 @@ static void n42_set_boot_bundle(Object *obj, const char *value, Error **errp)
     m->boot_bundle = g_strdup(value);
 }
 
+static char *n42_get_skin(Object *obj, Error **errp)
+{
+    return g_strdup(FOURSCORE_N42_MACHINE(obj)->skin);
+}
+
+static void n42_set_skin(Object *obj, const char *value, Error **errp)
+{
+    FourscoreN42MachineState *m = FOURSCORE_N42_MACHINE(obj);
+
+    g_free(m->skin);
+    m->skin = g_strdup(value);
+}
+
+static char *n42_get_remote_token_file(Object *obj, Error **errp)
+{
+    return g_strdup(FOURSCORE_N42_MACHINE(obj)->remote_token_file);
+}
+
+static void n42_set_remote_token_file(Object *obj, const char *value, Error **errp)
+{
+    FourscoreN42MachineState *m = FOURSCORE_N42_MACHINE(obj);
+
+    g_free(m->remote_token_file);
+    m->remote_token_file = g_strdup(value);
+}
+
+static void n42_get_remote_port(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    visit_type_uint16(v, name, &FOURSCORE_N42_MACHINE(obj)->remote_port, errp);
+}
+
+static void n42_set_remote_port(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{
+    visit_type_uint16(v, name, &FOURSCORE_N42_MACHINE(obj)->remote_port, errp);
+}
+
 static void fourscore_n42_finalize(Object *obj)
 {
     g_free(FOURSCORE_N42_MACHINE(obj)->boot_bundle);
+    g_free(FOURSCORE_N42_MACHINE(obj)->skin);
+    g_free(FOURSCORE_N42_MACHINE(obj)->remote_token_file);
 }
 
 static void fourscore_n42_class_init(ObjectClass *oc, const void *data)
@@ -149,6 +202,17 @@ static void fourscore_n42_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "boot-bundle", n42_get_boot_bundle, n42_set_boot_bundle);
     object_class_property_set_description(oc, "boot-bundle",
         "kernel boot bundle from fourscore-tools kernel-prep, started instead of the securerom");
+    object_class_property_add_str(oc, "skin", n42_get_skin, n42_set_skin);
+    object_class_property_set_description(oc, "skin",
+        "device frame layout (json) shown around the screen; its buttons take mouse clicks");
+    object_class_property_add(oc, "remote-port", "uint16", n42_get_remote_port, n42_set_remote_port,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "remote-port",
+        "port of the web remote that drives the phone from another phone's browser; 0 for none");
+    object_class_property_add_str(oc, "remote-token-file", n42_get_remote_token_file,
+                                  n42_set_remote_token_file);
+    object_class_property_set_description(oc, "remote-token-file",
+        "file (mode 0600) holding the web remote's access code");
 }
 
 static const TypeInfo fourscore_n42_info = {

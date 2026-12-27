@@ -11,6 +11,8 @@
 #include "qapi/error.h"
 #include "exec/cpu-common.h"
 #include "hw/arm/s5l8930/uart.h"
+#include "hw/arm/s5l8930/input.h"
+#include "hw/arm/s5l8930/multitouch-n1.h"
 #include "hw/arm/s5l8950/s5l8950.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -118,6 +120,25 @@ static bool s5l8950_realize_display(S5L8950State *s, Error **errp)
            s5l8950_map_regs(&s->dwi, "s5l8950-dwi", S5L8950_DWI_BASE, errp);
 }
 
+/* the phone has no accelerometer model yet, so turning the window does not turn ios */
+static bool s5l8950_create_input(S5L8950State *s, Error **errp)
+{
+    const FourscoreInputConfig input = {
+        .display = &s->displaypipe,
+        .gpio = s->gpio,
+        .touch_bus = s->spi[S5L8950_TOUCH_SPI].bus,
+        .touch_family = MULTITOUCH_N1_FAMILY_N42,
+        .touch_cs_pin = S5L8950_TOUCH_CS_PIN,
+        .touch_irq_pin = S5L8950_TOUCH_IRQ_PIN,
+        .touch_reset_pin = S5L8950_TOUCH_RESET_PIN,
+        .skin_layout = s->skin_layout,
+        .remote_port = s->remote_port,
+        .remote_token_file = s->remote_token_file,
+    };
+
+    return fourscore_input_create(OBJECT(s), &input, errp);
+}
+
 static void s5l8950_realize(DeviceState *dev, Error **errp)
 {
     S5L8950State *s = S5L8950(dev);
@@ -219,6 +240,9 @@ static void s5l8950_realize(DeviceState *dev, Error **errp)
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(s->gpio), 0, S5L8950_GPIO_BASE);
     sysbus_connect_irq(SYS_BUS_DEVICE(s->gpio), 0, s5l8950_irq(s, S5L8950_GPIO_IRQ));
+    if (!s5l8950_create_input(s, errp)) {
+        return;
+    }
 
     for (int i = 0; i < S5L8950_NUM_UART; i++) {
         g_autofree char *name = g_strdup_printf("uart%d", i);
@@ -246,6 +270,10 @@ qemu_irq s5l8950_irq(S5L8950State *s, unsigned n)
 
 static const Property s5l8950_properties[] = {
     DEFINE_PROP_LINK("dram", S5L8950State, dram, TYPE_MEMORY_REGION, MemoryRegion *),
+    /* device frame layout (json) the console shows around the panel; empty for the bare panel */
+    DEFINE_PROP_STRING("skin-layout", S5L8950State, skin_layout),
+    DEFINE_PROP_UINT16("remote-port", S5L8950State, remote_port, 0),
+    DEFINE_PROP_STRING("remote-token-file", S5L8950State, remote_token_file),
 };
 
 static void s5l8950_class_init(ObjectClass *oc, const void *data)

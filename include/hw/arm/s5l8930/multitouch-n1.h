@@ -1,5 +1,5 @@
 /*
- * fourscore iphone 4 multitouch controller (N1) on spi1
+ * fourscore multitouch controller (N1) on spi1
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -10,6 +10,10 @@
 #include "hw/core/qdev.h"
 
 #define TYPE_MULTITOUCH_N1 "fourscore-multitouch-n1"
+
+/* values of the family-id property: the sensors of the iphone 4 and the iphone 5 */
+#define MULTITOUCH_N1_FAMILY_N90 0x50
+#define MULTITOUCH_N1_FAMILY_N42 0x57
 
 /*
  * the controller has no pointer handler of its own: the skin owns the host pointer and hands it the

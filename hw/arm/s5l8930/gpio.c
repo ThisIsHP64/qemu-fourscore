@@ -65,8 +65,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930GPIOState, S5L8930_GPIO)
 #define PIN_MODE_MASK    0xe
 #define PIN_MODE_OUTPUT  0x2
 
-/* output pins that boards wire to a peripheral: ports 0 to 7 */
-#define GPIO_OUT_PINS    64
+/* output pins that boards wire to a peripheral: ports 0 to 28, all the a6 has */
+#define GPIO_OUT_PINS    232
 
 /* home, hold (power), volume up, volume down, ringer switch on port 0 */
 #define GPIO_NUM_BUTTONS 5

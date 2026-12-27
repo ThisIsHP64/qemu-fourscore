@@ -96,6 +96,7 @@
 #define PIN_OUTPUT_HIGH     0x3
 #define PIN_OUTPUT_LOW      0x2
 #define PIN_LEVEL_IRQ       0x4
+#define PIN_EDGE_IRQ        0xc
 #define PIN_KEEPACT         19
 #define PIN_PMU             6
 
@@ -105,10 +106,30 @@
 #define SPI_SETUP           0x04
 #define SPI_STATUS          0x08
 #define SPI_TXDATA          0x10
+#define SPI_RXDATA          0x20
+#define SPI_RXLENGTH        0x34
 #define SPI_TXLENGTH        0x4c
 #define SPI_SETUP_DMA_TX    (1u << 6)
 #define SPI_SETUP_TX_IRQ    (1u << 21)
 #define SPI_DRAINED         (1u << 1)
+#define SPI_START           0xd
+#define SPI_FIFO            16
+
+#define BUTTONS             5
+#define PIN_RINGER          4
+
+/* the touch controller on spi port 1 */
+#define TOUCH_SPI           1
+#define TOUCH_CS            49
+#define TOUCH_IRQ           201
+#define TOUCH_RESET         231
+#define TOUCH_IDLE          0x18e1
+#define TOUCH_DATA_OK       0x4bc1
+#define TOUCH_FAMILY        0x57
+#define TOUCH_HEADER        0x18
+#define TOUCH_FINGER        0x1c
+/* the model's command buffer, and more than it */
+#define TOUCH_CMD_MAX       0x20000
 
 #define UART_BASE(n)        (0x32500000ULL + (n) * 0x100000)
 #define UART_IRQ(n)         (21 + (n))
@@ -198,6 +219,8 @@
 #define DP_WIN_TABLE(n)     (0x98 + 4 * (n))
 #define CLCD_BASE           0x39200000ULL
 #define CLCD_IRQ            42
+#define CLCD_UPDATE         0x2c
+#define CLCD_UPDATE_GO      (1u << 6)
 #define CLCD_VIDCON         0x50
 #define CLCD_SIZE           0x60
 #define CLCD_INT_MASK       0x64
@@ -1400,6 +1423,316 @@ static void test_backlight(void)
     qtest_quit(qts);
 }
 
+/* -------------------------------------------------------- touch and buttons */
+
+static void touch_pin(QTestState *qts, unsigned pin, bool high)
+{
+    qtest_writel(qts, GPIO_PIN(pin), high ? PIN_OUTPUT_HIGH : PIN_OUTPUT_LOW);
+}
+
+/* one full duplex transfer framed by the chip select, a fifo at a time. rx may be NULL */
+static void touch_xfer(QTestState *qts, const uint8_t *tx, uint8_t *rx, unsigned n)
+{
+    const uint64_t spi = SPI_BASE(TOUCH_SPI);
+
+    qtest_writel(qts, spi + SPI_CTRL, SPI_START);
+    qtest_writel(qts, spi + SPI_RXLENGTH, n);
+    touch_pin(qts, TOUCH_CS, false);
+    for (unsigned done = 0; done < n;) {
+        unsigned chunk = MIN(n - done, SPI_FIFO);
+
+        for (unsigned i = 0; i < chunk; i++) {
+            qtest_writel(qts, spi + SPI_TXDATA, tx[done + i]);
+        }
+        for (unsigned i = 0; i < chunk; i++) {
+            uint8_t v = qtest_readl(qts, spi + SPI_RXDATA);
+
+            if (rx) {
+                rx[done + i] = v;
+            }
+        }
+        done += chunk;
+    }
+    touch_pin(qts, TOUCH_CS, true);
+}
+
+static uint16_t touch_sum(const uint8_t *p, unsigned n)
+{
+    uint16_t sum = 0;
+
+    while (n--) {
+        sum += *p++;
+    }
+    return sum;
+}
+
+/* the first word the chip shifts out while the driver probes it: the idle pattern in rom mode only */
+static uint16_t touch_probe(QTestState *qts)
+{
+    uint8_t tx[16] = { 0x1a, 0xa1, 0x18, 0xe1 }, rx[16];
+
+    touch_xfer(qts, tx, rx, sizeof(tx));
+    return rx[0] << 8 | rx[1];
+}
+
+static void touch_start_firmware(QTestState *qts)
+{
+    const uint8_t execute[12] = { 0x1d, 0x53, 0x18, 0x00, 0x10, 0x00, 0x00, 0x01 };
+
+    touch_xfer(qts, execute, NULL, sizeof(execute));
+}
+
+/* a sixteen byte command of the running firmware */
+static void touch_command(QTestState *qts, uint8_t op, uint8_t a, uint8_t b, uint8_t *rx)
+{
+    uint8_t tx[16] = { op, a, b };
+    uint16_t sum = touch_sum(tx, 14);
+
+    tx[14] = sum;
+    tx[15] = sum >> 8;
+    touch_xfer(qts, tx, rx, sizeof(tx));
+}
+
+/* a property the driver reads in two steps */
+static void touch_report(QTestState *qts, uint8_t id, uint8_t *data, unsigned n)
+{
+    uint8_t rx[16];
+
+    touch_command(qts, 0xe6, id, 0, rx);
+    touch_command(qts, 0xe6, id, 1, rx);
+    g_assert_cmphex(rx[0], ==, 0xe6);
+    g_assert_cmphex(rx[14] | rx[15] << 8, ==, touch_sum(rx, 14));
+    memcpy(data, rx + 3, n);
+}
+
+/* a position on the panel in input layer units, 0 to 0x7fff on each axis */
+static void touch_host(QTestState *qts, int x, int y, bool down)
+{
+    qtest_qmp_assert_success(qts,
+        "{'execute': 'input-send-event', 'arguments': {'events': ["
+        "{'type': 'abs', 'data': {'axis': 'x', 'value': %d}},"
+        "{'type': 'abs', 'data': {'axis': 'y', 'value': %d}},"
+        "{'type': 'btn', 'data': {'down': %i, 'button': 'left'}}]}}", x, y, down);
+}
+
+typedef struct TouchFrame {
+    unsigned fingers;
+    unsigned stage;
+    int x;
+    int y;
+} TouchFrame;
+
+/* reads the next finger frame, which starts five bytes into its transfer */
+static TouchFrame touch_frame(QTestState *qts)
+{
+    uint8_t len[16], tx[128] = { 0xeb, 1, 1 }, rx[128];
+    const uint8_t *f = rx + 5;
+    TouchFrame frame = { 0 };
+    unsigned n;
+
+    touch_command(qts, 0xeb, 1, 0, len);
+    g_assert_cmphex(len[0], ==, 0xea);
+    n = len[1] | len[2] << 8;
+    g_assert_cmpuint(n, >=, TOUCH_HEADER + 2);
+    g_assert_cmpuint(n, <=, sizeof(rx) - 5);
+    touch_xfer(qts, tx, rx, n + 5);
+    g_assert_cmphex(f[0], ==, 0x44);
+    g_assert_cmphex(f[n - 2] | f[n - 1] << 8, ==, touch_sum(f, n - 2));
+    frame.fingers = f[0x10];
+    if (frame.fingers) {
+        g_assert_cmpuint(n, ==, TOUCH_HEADER + TOUCH_FINGER + 2);
+        g_assert_cmpuint(f[0x11], ==, TOUCH_FINGER);
+        frame.stage = f[TOUCH_HEADER + 1];
+        frame.x = (int16_t)(f[TOUCH_HEADER + 4] | f[TOUCH_HEADER + 5] << 8);
+        frame.y = (int16_t)(f[TOUCH_HEADER + 6] | f[TOUCH_HEADER + 7] << 8);
+    }
+    return frame;
+}
+
+/* the rom mode chip answers the probe and takes a firmware larger than its buffer without harm */
+static void test_touch_download(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    g_autofree uint8_t *blob = g_malloc0(TOUCH_CMD_MAX + 64);
+    const uint8_t packet[40] = { 0x18, 0xe1, 0x30, 0x01, 0x00, 0x04 };
+
+    g_assert_cmphex(touch_probe(qts), ==, TOUCH_IDLE);
+    touch_xfer(qts, packet, NULL, sizeof(packet));
+    g_assert_cmphex(touch_probe(qts), ==, TOUCH_DATA_OK);
+    memcpy(blob, packet, 6);
+    touch_xfer(qts, blob, NULL, TOUCH_CMD_MAX + 64);
+    g_assert_cmphex(touch_probe(qts), ==, TOUCH_DATA_OK);
+    g_assert_cmphex(touch_probe(qts), ==, TOUCH_IDLE);
+    qtest_quit(qts);
+}
+
+/* what user space builds its picture of the sensor from: 20 by 10 cells over 50 by 89 mm */
+static void test_touch_properties(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    uint8_t d[8];
+
+    touch_start_firmware(qts);
+    touch_report(qts, 0xd1, d, 1);
+    g_assert_cmphex(d[0], ==, TOUCH_FAMILY);
+    touch_report(qts, 0xd3, d, 5);
+    g_assert_cmpuint(d[1], ==, 20);
+    g_assert_cmpuint(d[2], ==, 10);
+    g_assert_cmphex(d[3] | d[4] << 8, ==, 0x0264);
+    touch_report(qts, 0xd9, d, 8);
+    g_assert_cmpuint(ldl_le_p(d), ==, 5000);
+    g_assert_cmpuint(ldl_le_p(d + 4), ==, 8900);
+    qtest_quit(qts);
+}
+
+/* a finger is announced on pin 201 and lands on the bounds user space works out for this sensor */
+static void test_touch_frames(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    static const struct {
+        int host_x, host_y, x, y;
+    } points[] = {
+        { 0x4000, 0x4000, 2247, 4223 },
+        /* y runs upwards on the sensor */
+        { 0, 0, -81, 8518 },
+        { 0x7fff, 0, 4575, 8518 },
+        { 0, 0x7fff, -81, -72 },
+        { 0x7fff, 0x7fff, 4575, -72 },
+    };
+    const unsigned group = TOUCH_IRQ / 32;
+    const uint32_t bit = 1u << (TOUCH_IRQ % 32);
+
+    qtest_writel(qts, GPIO_PIN(TOUCH_IRQ), PIN_EDGE_IRQ);
+    qtest_writel(qts, GPIO_UNMASK(group), bit);
+    touch_start_firmware(qts);
+    qtest_writel(qts, GPIO_STATUS(group), bit);
+    g_assert_false(aic_line(qts, GPIO_IRQ));
+
+    for (unsigned i = 0; i < ARRAY_SIZE(points); i++) {
+        TouchFrame f;
+
+        touch_host(qts, points[i].host_x, points[i].host_y, true);
+        g_assert_true(aic_line(qts, GPIO_IRQ));
+        g_assert_cmphex(qtest_readl(qts, GPIO_STATUS(group)), ==, bit);
+        f = touch_frame(qts);
+        g_assert_cmpuint(f.fingers, ==, 1);
+        g_assert_cmpuint(f.stage, ==, 3);
+        g_assert_cmpint(ABS(f.x - points[i].x), <=, 1);
+        g_assert_cmpint(ABS(f.y - points[i].y), <=, 1);
+
+        /* the lift is a last frame with the finger and one without */
+        touch_host(qts, points[i].host_x, points[i].host_y, false);
+        g_assert_cmpuint(touch_frame(qts).stage, ==, 5);
+        g_assert_cmpuint(touch_frame(qts).fingers, ==, 0);
+        qtest_writel(qts, GPIO_STATUS(group), bit);
+        g_assert_false(aic_line(qts, GPIO_IRQ));
+    }
+    qtest_quit(qts);
+}
+
+/* pin 231 takes the chip back to its rom, with no finger left over */
+static void test_touch_reset(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    touch_start_firmware(qts);
+    touch_host(qts, 0x4000, 0x4000, true);
+    g_assert_cmphex(touch_probe(qts), !=, TOUCH_IDLE);
+    touch_pin(qts, TOUCH_RESET, false);
+    touch_pin(qts, TOUCH_RESET, true);
+    g_assert_cmphex(touch_probe(qts), ==, TOUCH_IDLE);
+    g_assert_cmphex(touch_probe(qts), ==, TOUCH_IDLE);
+    qtest_quit(qts);
+}
+
+/* pins 0 to 4 interrupt on both edges. they are low while pressed, but the ringer switch is high at silent */
+static void test_buttons(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    /* the power button is held for a moment at the start */
+    qtest_clock_step(qts, MS_TO_NS(4000));
+    for (unsigned n = 0; n < BUTTONS; n++) {
+        const uint32_t bit = 1u << n;
+        const unsigned at_rest = n == PIN_RINGER ? 0 : 1;
+
+        g_assert_cmphex(qtest_readl(qts, GPIO_PIN(n)) & 1, ==, at_rest);
+        qtest_writel(qts, GPIO_PIN(n), PIN_EDGE_IRQ);
+        qtest_writel(qts, GPIO_STATUS(0), bit);
+        qtest_writel(qts, GPIO_UNMASK(0), bit);
+        g_assert_false(aic_line(qts, GPIO_IRQ));
+        for (int pressed = 1; pressed >= 0; pressed--) {
+            qtest_set_irq_in(qts, "/machine/soc/gpio", "button", n, pressed);
+            g_assert_cmphex(qtest_readl(qts, GPIO_PIN(n)) & 1, ==, pressed ? !at_rest : at_rest);
+            g_assert_cmphex(qtest_readl(qts, GPIO_STATUS(0)), ==, bit);
+            g_assert_true(aic_line(qts, GPIO_IRQ));
+            qtest_writel(qts, GPIO_STATUS(0), bit);
+            g_assert_false(aic_line(qts, GPIO_IRQ));
+        }
+    }
+    qtest_quit(qts);
+}
+
+/* a click on a drawn button presses it, and one on the drawn screen touches the panel there */
+static void test_frame_clicks(void)
+{
+    static const char layout[] =
+        "{\"size\": [800, 1300], \"screen\": [80, 100], \"background\": \"#102030\",\n"
+        " \"buttons\": {\"home\": [350, 1240, 100, 50], \"volume-up\": [0, 200, 30, 60]}}\n";
+    g_autofree char *dir = g_dir_make_tmp("n42-frame-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "skin.json", NULL);
+    QTestState *qts;
+    TouchFrame f;
+
+    g_assert_true(g_file_set_contents(path, layout, -1, NULL));
+    qts = qtest_initf(N42_ARGS ",skin=%s", path);
+    touch_start_firmware(qts);
+
+    touch_host(qts, 400 * 0x7fff / 800, 1265 * 0x7fff / 1300, true);
+    g_assert_cmphex(qtest_readl(qts, GPIO_PIN(0)) & 1, ==, 0);
+    touch_host(qts, 400 * 0x7fff / 800, 1265 * 0x7fff / 1300, false);
+    touch_host(qts, 15 * 0x7fff / 800, 230 * 0x7fff / 1300, true);
+    g_assert_cmphex(qtest_readl(qts, GPIO_PIN(2)) & 1, ==, 0);
+    touch_host(qts, 15 * 0x7fff / 800, 230 * 0x7fff / 1300, false);
+
+    /* the middle of the drawn screen, within a pixel */
+    touch_host(qts, 400 * 0x7fff / 800, 668 * 0x7fff / 1300, true);
+    f = touch_frame(qts);
+    g_assert_cmpuint(f.fingers, ==, 1);
+    g_assert_cmpint(ABS(f.x - 2247), <=, 15);
+    g_assert_cmpint(ABS(f.y - 4223), <=, 15);
+    qtest_quit(qts);
+    unlink(path);
+    rmdir(dir);
+}
+
+/* the remote opens a port, so it must not start without a code to guard it */
+static void test_remote_needs_a_code(void)
+{
+    const char *argv[] = {
+        qtest_qemu_binary(NULL), "-M", "fourscore-n42,remote-port=1", "-display", "none", "-nodefaults",
+        "-S", "-accel", "qtest", "-qtest", "null", NULL,
+    };
+    g_autofree char *err = NULL;
+    GError *gerr = NULL;
+    int status;
+
+    g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL, &err, &status, &gerr);
+    g_assert_no_error(gerr);
+    g_assert_true(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+    g_assert_nonnull(strstr(err, "remote-token-file"));
+}
+
+/* the driver waits for the panel to take new timings over, or the screen stays off after a lock */
+static void test_display_update_completes(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    clcd_set(qts, CLCD_UPDATE, CLCD_UPDATE_GO | 0x5);
+    g_assert_cmphex(clcd_reg(qts, CLCD_UPDATE), ==, 0x5);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1448,6 +1781,14 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/display/mmu-bounds", test_display_mmu_bounds);
     qtest_add_func("/fourscore-n42/mipi/status", test_mipi_status);
     qtest_add_func("/fourscore-n42/backlight", test_backlight);
+    qtest_add_func("/fourscore-n42/display/update-completes", test_display_update_completes);
+    qtest_add_func("/fourscore-n42/touch/download", test_touch_download);
+    qtest_add_func("/fourscore-n42/touch/properties", test_touch_properties);
+    qtest_add_func("/fourscore-n42/touch/frames", test_touch_frames);
+    qtest_add_func("/fourscore-n42/touch/reset", test_touch_reset);
+    qtest_add_func("/fourscore-n42/buttons", test_buttons);
+    qtest_add_func("/fourscore-n42/frame-clicks", test_frame_clicks);
+    qtest_add_func("/fourscore-n42/remote-needs-a-code", test_remote_needs_a_code);
 
     return g_test_run();
 }

@@ -67,6 +67,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8950State, S5L8950)
 #define S5L8950_GPIO_IRQ        119
 #define S5L8950_GPIO_GROUPS     8
 
+/* the touch controller: its spi port, and its gpio pins as port * 8 + pin */
+#define S5L8950_TOUCH_SPI       1
+#define S5L8950_TOUCH_CS_PIN    49
+#define S5L8950_TOUCH_IRQ_PIN   201
+#define S5L8950_TOUCH_RESET_PIN 231
+
 /* the panel's timing block (clcd), a dither window beside it, and the pipe that composes and scans out */
 #define S5L8950_CLCD_BASE       0x39200000
 #define S5L8950_CLCD_IRQ        42
@@ -99,6 +105,10 @@ struct S5L8950State {
     S5L8950RegsState dsim_phy;
     S5L8950RegsState dwi;
     DeviceState *gpio;
+
+    char *skin_layout;
+    char *remote_token_file;
+    uint16_t remote_port;
 
     MemoryRegion *dram;
     MemoryRegion reset_page;

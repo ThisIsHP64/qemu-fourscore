@@ -22,6 +22,7 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
   'fmi.c',
   'mipi-dsim.c',
   'gpio.c',
+  'input.c',
   'skin.c',
   'skin-layout.c',
   'multitouch-n1.c',

@@ -24,8 +24,7 @@
 #include "hw/arm/s5l8930/sdio-card.h"
 #include "hw/arm/s5l8930/bcm4329.h"
 #include "hw/arm/s5l8930/multitouch-n1.h"
-#include "hw/arm/s5l8930/skin.h"
-#include "hw/arm/s5l8930/remote.h"
+#include "hw/arm/s5l8930/input.h"
 #include "hw/arm/s5l8930/lis331dlh.h"
 #include "hw/ssi/ssi.h"
 #include "chardev/char.h"
@@ -273,75 +272,28 @@ static void s5l8930_realize(DeviceState *dev, Error **errp)
     }
     {
         /*
-         * the touch controller sits on spi1. its chip select is gpio 49, its
-         * interrupt gpio 21 and its reset gpio 20 (device tree multi-touch node).
-         * the skin below owns the host pointer and feeds it
-         */
-        DeviceState *touch = qdev_new(TYPE_MULTITOUCH_N1);
-        I2CSlave *accel;
-        DeviceState *skin;
-        const SkinLayout *layout;
-
-        object_property_add_child(OBJECT(dev), "multitouch", OBJECT(touch));
-        if (!ssi_realize_and_unref(touch, s->spi[1].bus, errp)) {
-            return;
-        }
-        qdev_connect_gpio_out_named(touch, "irq", 0,
-                                    qdev_get_gpio_in_named(s->gpio, "pin", 21));
-        qdev_connect_gpio_out_named(s->gpio, "pin-out", 49,
-                                    qdev_get_gpio_in_named(touch, SSI_GPIO_CS, 0));
-        qdev_connect_gpio_out_named(s->gpio, "pin-out", 20,
-                                    qdev_get_gpio_in_named(touch, "reset", 0));
-        /* the sensor scans once per display frame, so finger moves arrive one per frame */
-        qdev_connect_gpio_out_named(DEVICE(&s->displaypipe), "vblank", 0,
-                                    qdev_get_gpio_in_named(touch, "scan", 0));
-
-        /*
          * the accelerometer is what ios turns its interface by; the skin tells it how the host
          * has turned the device. its interrupt lines (gpio 36, 38) only carry shake events, which
          * the model never raises, so they stay unconnected and idle
          */
-        accel = i2c_slave_create_simple(s->i2c[S5L8930_ACCEL_I2C_BUS].bus, TYPE_LIS331DLH,
-                                        S5L8930_ACCEL_I2C_ADDR);
+        I2CSlave *accel = i2c_slave_create_simple(s->i2c[S5L8930_ACCEL_I2C_BUS].bus, TYPE_LIS331DLH,
+                                                  S5L8930_ACCEL_I2C_ADDR);
+        const FourscoreInputConfig input = {
+            .display = &s->displaypipe,
+            .gpio = s->gpio,
+            .touch_bus = s->spi[1].bus,
+            .accel = OBJECT(accel),
+            .touch_family = MULTITOUCH_N1_FAMILY_N90,
+            .touch_cs_pin = 49,
+            .touch_irq_pin = 21,
+            .touch_reset_pin = 20,
+            .skin_layout = s->skin_layout,
+            .remote_port = s->remote_port,
+            .remote_token_file = s->remote_token_file,
+        };
 
-        /* the device frame: clicks on the panel touch it, clicks on drawn buttons press gpio port 0 */
-        skin = qdev_new(TYPE_FOURSCORE_SKIN);
-        object_property_add_child(OBJECT(dev), "skin", OBJECT(skin));
-        if (s->skin_layout) {
-            qdev_prop_set_string(skin, "layout", s->skin_layout);
-        }
-        object_property_set_link(OBJECT(skin), "touch", OBJECT(touch), &error_abort);
-        object_property_set_link(OBJECT(skin), "display", OBJECT(&s->displaypipe), &error_abort);
-        object_property_set_link(OBJECT(skin), "accel", OBJECT(accel), &error_abort);
-        if (!qdev_realize_and_unref(skin, NULL, errp)) {
+        if (!fourscore_input_create(OBJECT(dev), &input, errp)) {
             return;
-        }
-        qemu_register_resettable(OBJECT(skin));
-        for (int n = 0; n < SKIN_BUTTON_COUNT; n++) {
-            qdev_connect_gpio_out_named(skin, "button", n,
-                                        qdev_get_gpio_in_named(s->gpio, "button", n));
-        }
-        layout = fourscore_skin_layout(FOURSCORE_SKIN(skin));
-        s5l8930_displaypipe_set_frame(&s->displaypipe, layout->pixels, layout->width, layout->height,
-                                      layout->screen.x, layout->screen.y);
-
-        /* the web remote drives the same skin, so its touches and buttons meet the mouse's there */
-        if (s->remote_port) {
-            DeviceState *remote;
-
-            if (!object_class_by_name(TYPE_FOURSCORE_REMOTE)) {
-                error_setg(errp, "this qemu was built without the web remote (libjpeg was not found)");
-                return;
-            }
-            remote = qdev_new(TYPE_FOURSCORE_REMOTE);
-            object_property_add_child(OBJECT(dev), "remote", OBJECT(remote));
-            qdev_prop_set_uint16(remote, "port", s->remote_port);
-            qdev_prop_set_string(remote, "token-file", s->remote_token_file);
-            object_property_set_link(OBJECT(remote), "skin", OBJECT(skin), &error_abort);
-            object_property_set_link(OBJECT(remote), "display", OBJECT(&s->displaypipe), &error_abort);
-            if (!qdev_realize_and_unref(remote, NULL, errp)) {
-                return;
-            }
         }
     }
     {
