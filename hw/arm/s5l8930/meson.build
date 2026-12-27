@@ -28,6 +28,8 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
   'multitouch-n1.c',
   'uart.c',
   'iop.c',
+  'sgx-mmu.c',
+  'sgx-worker.c',
   'sgx535.c',
   'sgx535-dump.c',
   'm2scaler.c',

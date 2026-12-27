@@ -7,8 +7,8 @@
 #ifndef HW_ARM_S5L8930_SGX535_H
 #define HW_ARM_S5L8930_SGX535_H
 
+#include "hw/arm/s5l8930/sgx-worker.h"
 #include "hw/core/sysbus.h"
-#include "qemu/thread.h"
 #include "qom/object.h"
 
 #define TYPE_S5L8930_SGX "s5l8930-sgx535"
@@ -66,19 +66,12 @@ struct S5L8930SGXState {
      * drew again on the cpu after an error */
     uint32_t gpu_draws, cpu_fallback_draws, cpu_unsupported_draws, gpu_reruns;
     /*
-     * render-async: one worker thread runs the kicked commands in order. q_lock guards the queue, q_running,
-     * q_quit, q_done and the power down hand-off; the job counters above have the worker as their only writer
-     * while it runs. jobs_pending (bql) counts commands queued whose completion the bh has not seen yet
+     * render-async: one worker thread runs the kicked commands in order. its lock guards the power down
+     * hand-off; the job counters above have the worker as their only writer while it runs. jobs_pending (bql)
+     * counts commands queued whose completion has not been reported yet
      */
     bool render_async;
-    bool worker_started;
-    QemuThread worker;
-    QemuMutex q_lock;
-    QemuCond q_work, q_idle;
-    GQueue *q;
-    bool q_running, q_quit;
-    uint32_t q_done;
-    QEMUBH *done_bh;
+    SGXWorker worker;
     bool power_pending;
     uint32_t power_pd, power_hostctl;
     uint32_t jobs_pending;

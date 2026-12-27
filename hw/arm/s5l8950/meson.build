@@ -9,4 +9,5 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N42', if_true: files(
   'pmgr.c',
   'pmu-d1972.c',
   'regs.c',
+  'sgx543.c',
 ))

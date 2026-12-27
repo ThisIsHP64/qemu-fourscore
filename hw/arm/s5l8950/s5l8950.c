@@ -50,6 +50,7 @@ static void s5l8950_init(Object *obj)
     object_initialize_child(obj, "displaypipe", &s->displaypipe, TYPE_S5L8930_DISPLAYPIPE);
     object_property_add_alias(obj, "panel-width", OBJECT(&s->displaypipe), "panel-width");
     object_property_add_alias(obj, "panel-height", OBJECT(&s->displaypipe), "panel-height");
+    object_initialize_child(obj, "sgx", &s->sgx, TYPE_S5L8950_SGX);
     object_initialize_child(obj, "clcd-window", &s->clcd_window, TYPE_S5L8950_REGS);
     object_initialize_child(obj, "dsim-phy", &s->dsim_phy, TYPE_S5L8950_REGS);
     object_initialize_child(obj, "dwi", &s->dwi, TYPE_S5L8950_REGS);
@@ -224,6 +225,10 @@ static void s5l8950_realize(DeviceState *dev, Error **errp)
     if (!s5l8950_realize_display(s, errp)) {
         return;
     }
+    if (!s5l8950_map(SYS_BUS_DEVICE(&s->sgx), S5L8950_SGX_BASE, errp)) {
+        return;
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->sgx), 0, s5l8950_irq(s, S5L8950_SGX_IRQ));
 
     pull_ups = qlist_new();
     for (int i = 0; i < ARRAY_SIZE(s5l8950_pull_ups); i++) {

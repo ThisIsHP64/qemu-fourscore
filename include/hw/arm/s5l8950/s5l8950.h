@@ -18,6 +18,7 @@
 #include "hw/arm/s5l8950/iop.h"
 #include "hw/arm/s5l8950/pmgr.h"
 #include "hw/arm/s5l8950/regs.h"
+#include "hw/arm/s5l8950/sgx543.h"
 #include "qom/object.h"
 #include "target/arm/cpu.h"
 
@@ -80,6 +81,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8950State, S5L8950)
 #define S5L8950_DISPLAYPIPE_BASE 0x3a100000
 #define S5L8950_DISPLAYPIPE_IRQ 43
 
+#define S5L8950_SGX_BASE        0x35100000
+#define S5L8950_SGX_IRQ         49
+
 #define S5L8950_DSIM_BASE       0x39500000
 #define S5L8950_DSIM_IRQ        41
 #define S5L8950_DSIM_PHY_BASE   0x3f110000
@@ -101,6 +105,7 @@ struct S5L8950State {
     S5L8930SPIState spi[S5L8950_NUM_SPI];
     S5L8950I2CState i2c[S5L8950_NUM_I2C];
     S5L8930DisplayPipeState displaypipe;
+    S5L8950SGXState sgx;
     S5L8950RegsState clcd_window;
     S5L8950RegsState dsim_phy;
     S5L8950RegsState dwi;
