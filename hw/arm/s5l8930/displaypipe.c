@@ -37,8 +37,10 @@
  *
  * the s5l8950 (iphone 5) kept this pipe and its command fifo. with the "s5l8950" property set the model follows
  * what its ios 7.0.6 driver does differently (AppleH5PDisplayPipe and AppleH5PCLCD, kernel addresses):
- *   +0x4c window: origin inside the source surface, x << 16 | y
- *   +0x60 and +0x70 window: start and end corners, 14 bit fields (0x80bb0cbc)
+ *   +0x4c and +0x50 window: origin and size of what is shown of the source surface, x << 16 | y (0x80bb47fa)
+ *   +0x54 and +0x58 window: corner and size on the panel, 11 bit fields (0x80bb4858)
+ *   +0x60 and +0x70 window: corners inside the surface, 14 bit fields. at the handoff the driver takes the panel
+ *         size from them (0x80bb0cbc)
  *   +0x88 and +0x8c window: source to panel scale, 1.0 is 0x100000
  *   +0x90 window: bit 0 sends the window through the pipe's own mmu (0x80bb4a78); no dart is involved
  *   +0x98 window: physical addresses of 64 page tables, 4 mb of surface each (0x80bb3b76). a table is 1024 words,
@@ -75,6 +77,9 @@
 #define WIN_LINEAR      (1u << 0)
 /* s5l8950 only, see the top of the file */
 #define A6_WIN_ORIGIN       0x4c
+#define A6_WIN_POSITION     0x54
+#define A6_WIN_SIZE         0x58
+#define A6_WIN_PLACE_MASK   0x07ff07ff
 #define A6_WIN_START        0x60
 #define A6_WIN_END          0x70
 #define A6_WIN_COORD_MASK   0x3fff
@@ -153,14 +158,18 @@ static uint32_t dp_reg(S5L8930DisplayPipeState *s, hwaddr off)
     return s->regs[off / 4];
 }
 
+/* the corners of window n on the panel */
 static uint32_t dp_start(S5L8930DisplayPipeState *s, int n)
 {
-    return dp_reg(s, WIN_BASE(n) + (s->s5l8950 ? A6_WIN_START : WIN_START));
+    return s->s5l8950 ? dp_reg(s, WIN_BASE(n) + A6_WIN_POSITION) & A6_WIN_PLACE_MASK :
+                        dp_reg(s, WIN_BASE(n) + WIN_START);
 }
 
 static uint32_t dp_end(S5L8930DisplayPipeState *s, int n)
 {
-    return dp_reg(s, WIN_BASE(n) + (s->s5l8950 ? A6_WIN_END : WIN_END));
+    /* the sums of two 11 bit fields stay inside their halves */
+    return s->s5l8950 ? dp_start(s, n) + (dp_reg(s, WIN_BASE(n) + A6_WIN_SIZE) & A6_WIN_PLACE_MASK) :
+                        dp_reg(s, WIN_BASE(n) + WIN_END);
 }
 
 static uint32_t dp_coord_x(S5L8930DisplayPipeState *s, uint32_t v)
@@ -445,6 +454,32 @@ static bool dp_window_view(S5L8930DisplayPipeState *s, int n, WindowView *v)
     return true;
 }
 
+/* saturates the two sums of 8 bit values in the halves of v */
+static inline uint32_t dp_saturate2(uint32_t v)
+{
+    uint32_t over = v & 0x01000100;
+
+    return (v | (over - (over >> 8))) & 0x00ff00ff;
+}
+
+/*
+ * p, premultiplied by its alpha, over the pixel under it: p + (under * (255 - alpha) + 127) / 255 in every colour.
+ * this runs for each pixel of each frame and sound waits for it, so it takes two colours at a time and divides by
+ * 255 with the exact (v + 1 + (v >> 8)) >> 8
+ */
+static inline uint32_t dp_blend(uint32_t p, uint32_t under)
+{
+    uint32_t through = 255 - (p >> 24);
+    uint32_t rb = (under & 0x00ff00ff) * through + 0x007f007f;
+    uint32_t g = ((under >> 8) & 0xff) * through + 0x7f;
+
+    rb = ((rb + 0x00010001 + ((rb >> 8) & 0x00ff00ff)) >> 8) & 0x00ff00ff;
+    g = (g + 1 + (g >> 8)) >> 8;
+    rb = dp_saturate2(rb + (p & 0x00ff00ff));
+    g = dp_saturate2(g + ((p >> 8) & 0xff));
+    return rb | g << 8;
+}
+
 /*
  * draws window n into the composed panel (rows of dst_stride bytes). with blend set (the video plane
  * or a lower window is beneath) its premultiplied alpha lets that picture through. false if it is off
@@ -487,14 +522,14 @@ static bool dp_draw_window(S5L8930DisplayPipeState *s, int n, uint8_t *panel, in
         }
         if (bpp == 4 && blend) {
             for (uint32_t x = 0; x < w; x++) {
-                uint32_t p = ldl_le_p(src + 4 * x), a = p >> 24, under = out[x], mixed = 0;
+                uint32_t p = ldl_le_p(src + 4 * x);
 
-                for (int sh = 0; sh < 24; sh += 8) {
-                    uint32_t c = ((p >> sh) & 0xff) + (((under >> sh) & 0xff) * (255 - a) + 127) / 255;
-
-                    mixed |= MIN(c, 255u) << sh;
+                /* most of a window is clear or opaque */
+                if (p >> 24 == 255) {
+                    out[x] = p & 0xffffff;
+                } else if (p) {
+                    out[x] = dp_blend(p, out[x]);
                 }
-                out[x] = mixed;
             }
         } else if (bpp == 4) {
             memcpy(out, src, w * 4);
@@ -1100,6 +1135,10 @@ static void dp_apply_boot_fb(S5L8930DisplayPipeState *s)
     s->regs[(base + WIN_STRIDE) / 4] = s->boot_fb_stride;
     s->regs[(base + (s->s5l8950 ? A6_WIN_START : WIN_START)) / 4] = 0;
     s->regs[(base + (s->s5l8950 ? A6_WIN_END : WIN_END)) / 4] = (s->boot_fb_width << 16) | s->boot_fb_height;
+    if (s->s5l8950) {
+        s->regs[(base + A6_WIN_POSITION) / 4] = 0;
+        s->regs[(base + A6_WIN_SIZE) / 4] = (s->boot_fb_width << 16) | s->boot_fb_height;
+    }
     s->regs[(base + WIN_CTRL) / 4] = WIN_LINEAR | (WIN_FMT_XRGB << WIN_FMT_SHIFT);
     s->regs[DP_LAYER_ENABLE / 4] |= DP_LAYER_WIN(n);
     if (s->clcd_handoff) {
@@ -1206,8 +1245,9 @@ static char *dp_get_scanout(Object *obj, Error **errp)
         uint32_t addr = dp_reg(s, base + WIN_ADDR);
         uint32_t stride = dp_reg(s, base + WIN_STRIDE) & ~0x3fu;
         uint32_t end = dp_end(s, n), end_y = dp_coord_y(s, end);
+        uint32_t rows = end_y - MIN(dp_coord_y(s, dp_start(s, n)), end_y);
         bool tiled = !(ctrl & WIN_LINEAR);
-        uint32_t len = tiled ? stride * DIV_ROUND_UP(end_y, TILE_ROWS) : stride * end_y;
+        uint32_t len = tiled ? stride * DIV_ROUND_UP(rows, TILE_ROWS) : stride * rows;
         hwaddr run_start = 0, run_end = 0, pa;
 
         if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n))) {

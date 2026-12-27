@@ -22,21 +22,26 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/i2c/i2c.h"
+#include "hw/ssi/ssi.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
 #include "system/qtest.h"
 #include "system/reset.h"
 
 #define N42_DRAM_SIZE       (1 * GiB)
-#define N42_CORES           (S5L8950_NUM_CPUS + 1)
+#define N42_CORES           (S5L8950_NUM_CPUS + 2)
 #define N42_PANEL_WIDTH     640
 #define N42_PANEL_HEIGHT    1136
 
 #define N42_PMU_ADDR        0x74
 #define N42_BACKLIGHT_ADDR  0x63
-/* soc gpio pins, port * 8 + pin: the interrupt of the pmu, and the line that feeds its watchdog */
+#define N42_AMP_ADDR        0x40
+#define N42_TRISTAR_ADDR    0x1a
+#define N42_CODEC_SPI       3
+/* soc gpio pins, port * 8 + pin: the interrupt of the pmu, the line that feeds its watchdog, and a chip select */
 #define N42_PIN_PMU_IRQ     6
 #define N42_PIN_KEEPACT     19
+#define N42_PIN_CODEC_CS    87
 
 #define TYPE_FOURSCORE_N42_MACHINE MACHINE_TYPE_NAME("fourscore-n42")
 OBJECT_DECLARE_SIMPLE_TYPE(FourscoreN42MachineState, FOURSCORE_N42_MACHINE)
@@ -76,6 +81,19 @@ static void n42_connect_pmu(S5L8950State *soc)
                                 qdev_get_gpio_in_named(pmu, "keepact", 0));
 }
 
+static void n42_connect_audio(S5L8950State *soc)
+{
+    DeviceState *codec = qdev_new(TYPE_CS42L65);
+    I2CSlave *amp = i2c_slave_new(TYPE_CS35L19, N42_AMP_ADDR);
+
+    object_property_set_link(OBJECT(codec), "port", OBJECT(&soc->i2s[0]), &error_abort);
+    ssi_realize_and_unref(codec, soc->spi[N42_CODEC_SPI].bus, &error_fatal);
+    qdev_connect_gpio_out_named(soc->gpio, "pin-out", N42_PIN_CODEC_CS,
+                                qdev_get_gpio_in_named(codec, SSI_GPIO_CS, 0));
+    object_property_set_link(OBJECT(amp), "port", OBJECT(&soc->mca[0]), &error_abort);
+    i2c_slave_realize_and_unref(amp, soc->i2c[0].bus, &error_fatal);
+}
+
 static void fourscore_n42_init(MachineState *machine)
 {
     FourscoreN42MachineState *m = FOURSCORE_N42_MACHINE(machine);
@@ -108,9 +126,14 @@ static void fourscore_n42_init(MachineState *machine)
         qdev_prop_set_uint16(DEVICE(m->soc), "remote-port", m->remote_port);
         qdev_prop_set_string(DEVICE(m->soc), "remote-token-file", m->remote_token_file);
     }
+    if (machine->audiodev) {
+        qdev_prop_set_string(DEVICE(m->soc), "audiodev", machine->audiodev);
+    }
     qdev_realize(DEVICE(m->soc), NULL, &error_fatal);
     n42_connect_pmu(m->soc);
     i2c_slave_create_simple(m->soc->i2c[0].bus, TYPE_LM3534, N42_BACKLIGHT_ADDR);
+    i2c_slave_create_simple(m->soc->i2c[0].bus, TYPE_THS7383, N42_TRISTAR_ADDR);
+    n42_connect_audio(m->soc);
 
     if (!m->boot_bundle) {
         /* qtest drives registers directly and never executes guest code */
@@ -192,9 +215,10 @@ static void fourscore_n42_class_init(ObjectClass *oc, const void *data)
     mc->desc = "Fourscore iPhone 5 (n42ap, Apple A6 / S5L8950X)";
     mc->init = fourscore_n42_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("apple-swift");
+    machine_add_audiodev_property(mc);
     mc->default_ram_size = N42_DRAM_SIZE;
     mc->default_ram_id = "dram";
-    /* the soc creates its cores itself; the count, which includes the iop, sizes tcg's threads */
+    /* the soc creates its cores itself; the count, which includes the two helper cores, sizes tcg's threads */
     mc->min_cpus = N42_CORES;
     mc->max_cpus = N42_CORES;
     mc->default_cpus = N42_CORES;

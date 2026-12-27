@@ -7,18 +7,22 @@
 #ifndef HW_ARM_S5L8950_H
 #define HW_ARM_S5L8950_H
 
-#include "hw/core/qdev.h"
 #include "hw/arm/s5l8930/cdma.h"
 #include "hw/arm/s5l8930/displaypipe.h"
+#include "hw/arm/s5l8930/i2s.h"
 #include "hw/arm/s5l8930/iotrace.h"
 #include "hw/arm/s5l8930/spi.h"
+#include "hw/arm/s5l8950/ae2.h"
 #include "hw/arm/s5l8950/aic.h"
 #include "hw/arm/s5l8950/fmi-ppn.h"
 #include "hw/arm/s5l8950/i2c.h"
 #include "hw/arm/s5l8950/iop.h"
+#include "hw/arm/s5l8950/mca.h"
 #include "hw/arm/s5l8950/pmgr.h"
 #include "hw/arm/s5l8950/regs.h"
 #include "hw/arm/s5l8950/sgx543.h"
+#include "hw/core/qdev.h"
+#include "hw/usb/hcd-ehci.h"
 #include "qom/object.h"
 #include "target/arm/cpu.h"
 
@@ -68,6 +72,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8950State, S5L8950)
 #define S5L8950_GPIO_IRQ        119
 #define S5L8950_GPIO_GROUPS     8
 
+/* the parts of the board that sound goes through: the codec on an spi port, and the speaker's amplifier */
+#define TYPE_CS42L65            "cs42l65-codec"
+#define TYPE_CS35L19            "cs35l19-amp"
+/* the chip of the lightning port */
+#define TYPE_THS7383            "ths7383-tristar"
+
 /* the touch controller: its spi port, and its gpio pins as port * 8 + pin */
 #define S5L8950_TOUCH_SPI       1
 #define S5L8950_TOUCH_CS_PIN    49
@@ -80,6 +90,31 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8950State, S5L8950)
 #define S5L8950_CLCD_WINDOW_BASE 0x39300000
 #define S5L8950_DISPLAYPIPE_BASE 0x3a100000
 #define S5L8950_DISPLAYPIPE_IRQ 43
+
+/* the audio ports: three i2s ones and two mca ones, and the switch between them and the parts they feed */
+#define S5L8950_NUM_I2S         3
+#define S5L8950_I2S_BASE(n)     (0x34190000 + (n) * 0x1000)
+#define S5L8950_I2S_IRQ(n)      (99 + (n))
+#define S5L8950_NUM_MCA         2
+#define S5L8950_MCA_BASE(n)     (0x34196000 + (n) * 0x1000)
+/* the clock generators of the mca ports */
+#define S5L8950_MCA0_NCO        6
+#define S5L8950_MCA1_NCO        3
+#define S5L8950_I2S_SWITCH_BASE 0x3fa01000
+
+#define TYPE_S5L8950_EHCI       "s5l8950-ehci-usb"
+#define S5L8950_EHCI_BASE       0x36400000
+#define S5L8950_EHCI_IRQ        12
+
+/* the audio engine's register pages, its memory, and the pages only its own core uses */
+#define S5L8950_AE2_MCS_BASE    0x341e0000
+#define S5L8950_AE2_HOST_IRQ_BASE   0x341e1000
+#define S5L8950_AE2_ACS_BASE    0x341a0000
+#define S5L8950_AE2_WGT_BASE    0x341c1000
+#define S5L8950_AE2_SRAM_BASE   0x34000000
+#define S5L8950_AE2_CORE_IRQ_BASE 0x341a1000
+#define S5L8950_AE2_TIMER_BASE  0x341a2000
+#define S5L8950_AE2_IRQ(n)      (97 + (n))
 
 #define S5L8950_SGX_BASE        0x35100000
 #define S5L8950_SGX_IRQ         49
@@ -100,6 +135,11 @@ struct S5L8950State {
     S5L8950AICState aic;
     S5L8950PMGRState pmgr;
     S5L8950IOPState iop;
+    S5L8950AE2State ae2;
+    EHCISysBusState ehci;
+    S5L8930I2SState i2s[S5L8950_NUM_I2S];
+    S5L8950MCAState mca[S5L8950_NUM_MCA];
+    S5L8950RegsState i2s_switch;
     S5L8930CDMAState cdma;
     S5L8950FMIState fmi;
     S5L8930SPIState spi[S5L8950_NUM_SPI];
@@ -113,6 +153,8 @@ struct S5L8950State {
 
     char *skin_layout;
     char *remote_token_file;
+    /* host audio backend id; NULL keeps the phone silent */
+    char *audiodev;
     uint16_t remote_port;
 
     MemoryRegion *dram;

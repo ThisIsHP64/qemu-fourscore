@@ -17,7 +17,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8950AICState, S5L8950_AIC)
 #define S5L8950_AIC_SIZE    0x10000
 #define S5L8950_AIC_IRQS    192
 #define S5L8950_AIC_WORDS   (S5L8950_AIC_IRQS / 32)
-/* two application cores, the iop, and the audio engine's core, which has no model */
+/* two application cores, the iop, and the audio engine's core, which has its own controller */
 #define S5L8950_AIC_CPUS    4
 
 struct S5L8950AICState {

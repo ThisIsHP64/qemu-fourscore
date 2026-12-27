@@ -746,3 +746,4 @@ config FOURSCORE_N42
     default y
     depends on TCG && ARM
     select FOURSCORE_N90
+    select USB_EHCI_SYSBUS

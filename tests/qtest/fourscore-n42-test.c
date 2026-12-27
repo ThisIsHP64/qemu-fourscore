@@ -118,6 +118,54 @@
 #define BUTTONS             5
 #define PIN_RINGER          4
 
+#define AE2_MCS_BASE        0x341e0000ULL
+#define AE2_HOST_BASE       0x341e1000ULL
+#define AE2_CORE_BASE       0x341a1000ULL
+#define AE2_TIMER_BASE      0x341a2000ULL
+#define AE2_SRAM_BASE       0x34000000ULL
+#define AE2_SRAM_SIZE       0x30000
+#define AE2_IRQ(n)          (97 + (n))
+#define AE2_STATUS          0x00
+#define AE2_ENABLE_SET(n)   (0x08 + 0x10 * (n))
+#define AE2_ENABLE_CLR(n)   (0x0c + 0x10 * (n))
+#define AE2_RAISE           0x20
+#define AE2_CLEAR           0x24
+#define AE2_DOORBELL        0x10
+
+#define EHCI_BASE           0x36400000ULL
+#define TRISTAR_ADDR        0x1a
+#define AMP_ADDR            0x40
+#define AMP_RATE            0x08
+#define AMP_CLOCK           0x0d
+#define AMP_CLOCK_MASTER    0x40
+#define AMP_VOLUME          0x10
+#define CODEC_SPI           3
+#define CODEC_CS            87
+#define CODEC_WRITE         0x6c
+#define CODEC_READ          0x6d
+#define CODEC_VOLUME        0x252
+#define I2S_BASE(n)         (0x34190000ULL + (n) * 0x1000)
+#define I2S_TXCOM           0x08
+#define I2S_TXDATA          0x10
+#define I2S_RXCOM           0x34
+#define I2S_RXDATA          0x38
+#define I2S_RUN             0x6
+#define MCA_BASE(n)         (0x34196000ULL + (n) * 0x1000)
+#define MCA_FORMAT          0x08
+#define MCA_FRAME           0x0c
+#define MCA_TX_CONFIG       0x18
+#define MCA_TX_SLOTS        0x24
+#define MCA_TXDATA          0x28
+/* two slots of 16 bits, and half the generator's clock for the bits */
+#define MCA_FRAME_STEREO    (1u << 20 | 1u << 12)
+#define MCA_FRAME_MASTER    0x1
+#define NCO_MCA0            0x310
+#define AUDIO_CH            30
+#define AUDIO_ENTRY         (DRAM_BASE + 0x1000)
+#define AUDIO_BUF           (DRAM_BASE + 0x10000)
+/* what the stream takes ahead of its clock */
+#define AUDIO_LEAD_BYTES    8192
+
 /* the touch controller on spi port 1 */
 #define TOUCH_SPI           1
 #define TOUCH_CS            49
@@ -213,6 +261,8 @@
 #define DP_WIN_ADDR         0x44
 #define DP_WIN_STRIDE       0x48
 #define DP_WIN_ORIGIN       0x4c
+#define DP_WIN_POSITION     0x54
+#define DP_WIN_SIZE         0x58
 #define DP_WIN_START        0x60
 #define DP_WIN_END          0x70
 #define DP_WIN_MMU          0x90
@@ -501,9 +551,9 @@ static void i2c_set(QTestState *qts, unsigned n, uint32_t reg, uint32_t v)
 }
 
 /* the driver's transfers, register number first; both end with a check of the status it waits for */
-static void pmu_write_many(QTestState *qts, uint8_t reg, const uint8_t *data, unsigned len)
+static void i2c0_write(QTestState *qts, uint8_t addr, uint8_t reg, const uint8_t *data, unsigned len)
 {
-    i2c_set(qts, 0, I2C_TXFIFO, TX_START | PMU_ADDR << 1);
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | addr << 1);
     i2c_set(qts, 0, I2C_TXFIFO, reg);
     for (unsigned i = 0; i < len; i++) {
         i2c_set(qts, 0, I2C_TXFIFO, data[i] | (i == len - 1 ? TX_STOP : 0));
@@ -512,11 +562,11 @@ static void pmu_write_many(QTestState *qts, uint8_t reg, const uint8_t *data, un
     i2c_set(qts, 0, I2C_STATUS, STATUS_ENDED);
 }
 
-static void pmu_read_many(QTestState *qts, uint8_t reg, uint8_t *data, unsigned len)
+static void i2c0_read(QTestState *qts, uint8_t addr, uint8_t reg, uint8_t *data, unsigned len)
 {
-    i2c_set(qts, 0, I2C_TXFIFO, TX_START | PMU_ADDR << 1);
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | addr << 1);
     i2c_set(qts, 0, I2C_TXFIFO, reg);
-    i2c_set(qts, 0, I2C_TXFIFO, TX_START | PMU_ADDR << 1 | 1);
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | addr << 1 | 1);
     i2c_set(qts, 0, I2C_READ_COUNT, len << 8);
     i2c_set(qts, 0, I2C_TXFIFO, len | TX_READ | TX_STOP);
     g_assert_cmphex(i2c_reg(qts, 0, I2C_STATUS), ==, STATUS_ENDED | STATUS_RECEIVED);
@@ -529,6 +579,16 @@ static void pmu_read_many(QTestState *qts, uint8_t reg, uint8_t *data, unsigned 
         data[i] = v;
     }
     g_assert_cmphex(i2c_reg(qts, 0, I2C_RXFIFO), ==, RX_EMPTY);
+}
+
+static void pmu_write_many(QTestState *qts, uint8_t reg, const uint8_t *data, unsigned len)
+{
+    i2c0_write(qts, PMU_ADDR, reg, data, len);
+}
+
+static void pmu_read_many(QTestState *qts, uint8_t reg, uint8_t *data, unsigned len)
+{
+    i2c0_read(qts, PMU_ADDR, reg, data, len);
 }
 
 static void pmu_write(QTestState *qts, uint8_t reg, uint8_t v)
@@ -595,7 +655,7 @@ static void test_i2c_late_read_count(void)
 static void test_i2c_nak(void)
 {
     QTestState *qts = qtest_init(N42_ARGS);
-    const unsigned missing = 0x1a;
+    const unsigned missing = 0x1b;
 
     i2c_set(qts, 0, I2C_IRQ_MASK, READ_IRQS);
     i2c_set(qts, 0, I2C_TXFIFO, TX_START | missing << 1);
@@ -1191,8 +1251,8 @@ static void dp_show_window(QTestState *qts, uint32_t addr)
 {
     dp_set(qts, DP_WIN_A + DP_WIN_ADDR, addr);
     dp_set(qts, DP_WIN_A + DP_WIN_STRIDE, PANEL_STRIDE);
-    dp_set(qts, DP_WIN_A + DP_WIN_START, 0);
-    dp_set(qts, DP_WIN_A + DP_WIN_END, PANEL_WIDTH << 16 | PANEL_HEIGHT);
+    dp_set(qts, DP_WIN_A + DP_WIN_POSITION, 0);
+    dp_set(qts, DP_WIN_A + DP_WIN_SIZE, PANEL_WIDTH << 16 | PANEL_HEIGHT);
     dp_set(qts, DP_WIN_A + DP_WIN_CTRL, 0x1001);
     dp_set(qts, DP_LAYER_ENABLE, DP_LAYER_A);
 }
@@ -1255,10 +1315,43 @@ static void test_display_window(void)
 
     /* a window at (1, 1100) that shows its surface from (3, 2) */
     dp_set(qts, DP_WIN_A + DP_WIN_ORIGIN, 3 << 16 | 2);
-    dp_set(qts, DP_WIN_A + DP_WIN_START, 1 << 16 | 1100);
+    dp_set(qts, DP_WIN_A + DP_WIN_POSITION, 1 << 16 | 1100);
     ppm = dp_dump(qts);
     g_assert_cmphex(dp_pixel(ppm, 0, 0), ==, 0);
     g_assert_cmphex(dp_pixel(ppm, 1, 1100), ==, 0x445566);
+    qtest_quit(qts);
+}
+
+/* a window smaller than the panel, as voice memos has for its waveform, with the values ios writes */
+static void test_display_window_placed(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    g_autofree uint8_t *ppm = NULL, *beyond = NULL;
+
+    for (unsigned y = 0; y < 291; y++) {
+        qtest_writel(qts, BOOT_FB + y * PANEL_STRIDE, 0x00100000 + y);
+    }
+    dp_show_window(qts, BOOT_FB);
+    dp_set(qts, DP_WIN_A + DP_WIN_POSITION, 210);
+    dp_set(qts, DP_WIN_A + DP_WIN_SIZE, PANEL_WIDTH << 16 | 290);
+    /* the corners inside the surface do not move the window */
+    dp_set(qts, DP_WIN_A + DP_WIN_START, 0);
+    dp_set(qts, DP_WIN_A + DP_WIN_END, PANEL_WIDTH << 16 | 290);
+    ppm = dp_dump(qts);
+    g_assert_cmphex(dp_pixel(ppm, 0, 0), ==, 0);
+    g_assert_cmphex(dp_pixel(ppm, 0, 209), ==, 0);
+    g_assert_cmphex(dp_pixel(ppm, 0, 210), ==, 0x100000);
+    g_assert_cmphex(dp_pixel(ppm, 0, 499), ==, 0x100000 + 289);
+    g_assert_cmphex(dp_pixel(ppm, 0, 500), ==, 0);
+
+    /* the largest fields there are reach past the panel, which cuts the window off */
+    dp_set(qts, DP_WIN_A + DP_WIN_POSITION, 0xf800fc6f);
+    dp_set(qts, DP_WIN_A + DP_WIN_SIZE, 0xffffffff);
+    beyond = dp_dump(qts);
+    g_assert_cmphex(dp_pixel(beyond, 0, 1134), ==, 0);
+    g_assert_cmphex(dp_pixel(beyond, 0, 1135), ==, 0x100000);
+    dp_set(qts, DP_WIN_A + DP_WIN_POSITION, 0xffffffff);
+    dp_check_pixel(qts, 639, 1135, 0);
     qtest_quit(qts);
 }
 
@@ -1267,7 +1360,7 @@ static void test_display_swap(void)
 {
     const uint32_t swap[] = {
         0x00010000 | (DP_WIN_A + DP_WIN_ADDR), BOOT_FB + 0x800000,
-        0x00010000 | (DP_WIN_A + DP_WIN_START), 5 << 16 | 1000,
+        0x00010000 | (DP_WIN_A + DP_WIN_POSITION), 5 << 16 | 1000,
     };
     QTestState *qts = qtest_init(N42_ARGS);
 
@@ -1339,13 +1432,13 @@ static void test_display_mmu(void)
     dp_set(qts, DP_WIN_A + DP_WIN_TABLE(1), DP_TABLE + 0x1000);
     dp_set(qts, DP_WIN_A + DP_WIN_MMU, 1);
     /* one row in reach of the panel at a time, so an unmapped row cannot hide the others */
-    dp_set(qts, DP_WIN_A + DP_WIN_END, PANEL_WIDTH << 16 | 1);
+    dp_set(qts, DP_WIN_A + DP_WIN_SIZE, PANEL_WIDTH << 16 | 1);
     dp_check_pixel(qts, 0, 0, 0xbbbbbb);
     dp_set(qts, DP_WIN_A + DP_WIN_ADDR, 0x1000);
     dp_check_pixel(qts, 0, 0, 0xaaaaaa);
     dp_set(qts, DP_WIN_A + DP_WIN_ADDR, rows);
     dp_check_pixel(qts, 0, 0, 0);
-    dp_set(qts, DP_WIN_A + DP_WIN_END, 64 << 16 | 1);
+    dp_set(qts, DP_WIN_A + DP_WIN_SIZE, 64 << 16 | 1);
     dp_set(qts, DP_WIN_A + DP_WIN_ADDR, 0xa000);
     dp_check_pixel(qts, 0, 0, 0xcccccc);
     dp_set(qts, DP_WIN_A + DP_WIN_ADDR, 0x400000);
@@ -1362,7 +1455,7 @@ static void test_display_mmu_bounds(void)
     qtest_writel(qts, BOOT_FB, 0x00aaaaaa);
     qtest_writel(qts, DP_TABLE, BOOT_FB | 1);
     dp_show_window(qts, 0);
-    dp_set(qts, DP_WIN_A + DP_WIN_END, 64 << 16 | 1);
+    dp_set(qts, DP_WIN_A + DP_WIN_SIZE, 64 << 16 | 1);
     dp_set(qts, DP_WIN_A + DP_WIN_MMU, 1);
     for (unsigned i = 0; i < ARRAY_SIZE(bad); i++) {
         /* a table there, then a page there, then an untranslated surface there */
@@ -1425,19 +1518,19 @@ static void test_backlight(void)
 
 /* -------------------------------------------------------- touch and buttons */
 
-static void touch_pin(QTestState *qts, unsigned pin, bool high)
+static void set_pin(QTestState *qts, unsigned pin, bool high)
 {
     qtest_writel(qts, GPIO_PIN(pin), high ? PIN_OUTPUT_HIGH : PIN_OUTPUT_LOW);
 }
 
 /* one full duplex transfer framed by the chip select, a fifo at a time. rx may be NULL */
-static void touch_xfer(QTestState *qts, const uint8_t *tx, uint8_t *rx, unsigned n)
+static void spi_xfer(QTestState *qts, unsigned port, unsigned cs, const uint8_t *tx, uint8_t *rx, unsigned n)
 {
-    const uint64_t spi = SPI_BASE(TOUCH_SPI);
+    const uint64_t spi = SPI_BASE(port);
 
     qtest_writel(qts, spi + SPI_CTRL, SPI_START);
     qtest_writel(qts, spi + SPI_RXLENGTH, n);
-    touch_pin(qts, TOUCH_CS, false);
+    set_pin(qts, cs, false);
     for (unsigned done = 0; done < n;) {
         unsigned chunk = MIN(n - done, SPI_FIFO);
 
@@ -1453,7 +1546,12 @@ static void touch_xfer(QTestState *qts, const uint8_t *tx, uint8_t *rx, unsigned
         }
         done += chunk;
     }
-    touch_pin(qts, TOUCH_CS, true);
+    set_pin(qts, cs, true);
+}
+
+static void touch_xfer(QTestState *qts, const uint8_t *tx, uint8_t *rx, unsigned n)
+{
+    spi_xfer(qts, TOUCH_SPI, TOUCH_CS, tx, rx, n);
 }
 
 static uint16_t touch_sum(const uint8_t *p, unsigned n)
@@ -1549,6 +1647,266 @@ static TouchFrame touch_frame(QTestState *qts)
     return frame;
 }
 
+/* -------------------------------------------------------- audio */
+
+static void codec_write(QTestState *qts, uint16_t reg, uint8_t v)
+{
+    const uint8_t tx[] = { CODEC_WRITE, reg >> 8, reg & 0x7f, 0, v };
+
+    spi_xfer(qts, CODEC_SPI, CODEC_CS, tx, NULL, sizeof(tx));
+}
+
+static void codec_read(QTestState *qts, uint16_t reg, uint8_t *data, unsigned len)
+{
+    uint8_t tx[16] = { CODEC_READ, reg >> 8, (reg & 0x7f) | 0x80, len - 1 }, rx[16];
+
+    g_assert_cmpuint(len, <=, sizeof(tx) - 4);
+    spi_xfer(qts, CODEC_SPI, CODEC_CS, tx, rx, 4 + len);
+    memcpy(data, rx + 4, len);
+}
+
+static void amp_write(QTestState *qts, uint8_t reg, uint8_t v)
+{
+    i2c0_write(qts, AMP_ADDR, reg, &v, 1);
+}
+
+/* the drivers give up without these answers */
+static void test_audio_parts(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    static const uint8_t codec_id[] = { 0x42, 0xa6, 0x50 }, amp_id[] = { 0x35, 0xa1, 0x90 };
+    uint8_t v[3];
+
+    codec_read(qts, 1, v, 3);
+    g_assert_cmpmem(v, 3, codec_id, 3);
+    /* powered down only once it was asked to be */
+    codec_read(qts, 0x4b, v, 1);
+    g_assert_cmphex(v[0], ==, 0);
+    codec_write(qts, 0x06, 0x01);
+    codec_read(qts, 0x4b, v, 1);
+    g_assert_cmphex(v[0], ==, 0x80);
+    /* a register past the first 128, and the last one there is, after which the address starts over */
+    codec_write(qts, 0x0253, 0x5a);
+    codec_read(qts, 0x0252, v, 2);
+    g_assert_cmphex(v[1], ==, 0x5a);
+    codec_write(qts, 0xff7f, 0x77);
+    codec_read(qts, 0xff7f, v, 1);
+    g_assert_cmphex(v[0], ==, 0x77);
+
+    i2c0_read(qts, AMP_ADDR, 1, v, 3);
+    g_assert_cmpmem(v, 3, amp_id, 3);
+    /* the port has nothing in it, and the chip a system id */
+    i2c0_read(qts, TRISTAR_ADDR, 0x0c, v, 1);
+    g_assert_cmphex(v[0], ==, 0x04);
+    i2c0_read(qts, TRISTAR_ADDR, 0x20, v, 1);
+    g_assert_cmphex(v[0], ==, 0x74);
+    /* the controller for the wi-fi chip has four ports */
+    g_assert_cmphex(qtest_readl(qts, EHCI_BASE + 4) & 0xf, ==, 4);
+    qtest_quit(qts);
+}
+
+/* the loudest sample that the host got while a port played a steady one */
+static int audio_peak(bool speaker, uint8_t volume)
+{
+    g_autofree char *dir = g_dir_make_tmp("n42-audio-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "out.wav", NULL);
+    g_autofree char *wav = NULL;
+    QTestState *qts = qtest_initf(N42_ARGS ",audiodev=a -audiodev wav,id=a,path=%s", path);
+    gsize len;
+    int peak = 0;
+
+    if (speaker) {
+        amp_write(qts, AMP_CLOCK, AMP_CLOCK_MASTER);
+        amp_write(qts, AMP_RATE, 0x4b);
+        amp_write(qts, AMP_VOLUME, volume);
+        qtest_writel(qts, MCA_BASE(0) + MCA_FORMAT, 16);
+        qtest_writel(qts, MCA_BASE(0) + MCA_FRAME, MCA_FRAME_STEREO);
+        qtest_writel(qts, MCA_BASE(0) + MCA_TX_SLOTS, 3);
+    } else {
+        codec_write(qts, CODEC_VOLUME, volume);
+    }
+    for (unsigned i = 0; i < 2000; i++) {
+        qtest_writel(qts, speaker ? MCA_BASE(0) + MCA_TXDATA : I2S_BASE(0) + I2S_TXDATA, 0x40004000);
+    }
+    if (speaker) {
+        qtest_writel(qts, MCA_BASE(0) + MCA_TX_CONFIG, 1);
+    } else {
+        qtest_writel(qts, I2S_BASE(0) + I2S_TXCOM, I2S_RUN);
+    }
+    for (unsigned i = 0; i < 20; i++) {
+        qtest_clock_step(qts, MS_TO_NS(5));
+    }
+    qtest_quit(qts);
+    g_assert_true(g_file_get_contents(path, &wav, &len, NULL));
+    for (gsize i = 44; i + 2 <= len; i += 2) {
+        peak = MAX(peak, (int16_t)lduw_le_p(wav + i));
+    }
+    unlink(path);
+    rmdir(dir);
+    return peak;
+}
+
+/* both parts count in half decibels, from what the top of the volume bar writes */
+static void test_audio_volume(void)
+{
+    static const struct {
+        bool speaker;
+        uint8_t volume;
+        int peak;
+    } levels[] = {
+        { false, 0xee, 16384 }, { false, 0xda, 5181 }, { false, 0x19, 0 }, { false, 0x33, 0 },
+        /* louder than the top of the bar has no headroom left */
+        { false, 0x18, 16384 },
+        { true, 0x08, 16384 }, { true, 0xf4, 5181 }, { true, 0x19, 0 },
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(levels); i++) {
+        int peak = audio_peak(levels[i].speaker, levels[i].volume);
+
+        g_test_message("volume 0x%02x: %d", levels[i].volume, peak);
+        g_assert_cmpint(ABS(peak - levels[i].peak), <=, 2);
+    }
+}
+
+/* one command of len bytes on a dma channel, between dram and the fifo of an audio port */
+static void audio_dma(QTestState *qts, uint64_t fifo, uint32_t settings, uint32_t len)
+{
+    qtest_writel(qts, AUDIO_ENTRY, AUDIO_ENTRY + 32);
+    qtest_writel(qts, AUDIO_ENTRY + 4, 0x103);
+    qtest_writel(qts, AUDIO_ENTRY + 8, AUDIO_BUF);
+    qtest_writel(qts, AUDIO_ENTRY + 12, len);
+    qtest_writel(qts, AUDIO_ENTRY + 36, 0);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x04, settings);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x08, fifo);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH) + 0x14, AUDIO_ENTRY);
+    qtest_writel(qts, CDMA_CH(AUDIO_CH), CDMA_START);
+}
+
+static uint32_t audio_dma_done(QTestState *qts)
+{
+    return qtest_readl(qts, CDMA_CH(AUDIO_CH) + 0x10) - (uint32_t)AUDIO_BUF;
+}
+
+/* the speaker's port runs from its clock generator, or at the rate of the amplifier when that makes the clocks */
+static void test_audio_speaker_clock(void)
+{
+    static const unsigned rates[] = { 44100, 24000 };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(rates); i++) {
+        QTestState *qts = qtest_init(N42_ARGS);
+        bool master = i == 0;
+        uint32_t expected = AUDIO_LEAD_BYTES + rates[i] * 4 / 10;
+
+        qtest_writel(qts, MCA_BASE(0) + MCA_FORMAT, 16);
+        qtest_writel(qts, MCA_BASE(0) + MCA_TX_SLOTS, 3);
+        qtest_writel(qts, MCA_BASE(0) + MCA_FRAME, MCA_FRAME_STEREO | (master ? MCA_FRAME_MASTER : 0));
+        if (master) {
+            pmgr_write(qts, NCO_MCA0 + 4, 2 * 64 * rates[i]);
+            pmgr_write(qts, NCO_MCA0, 0x80000000);
+        } else {
+            amp_write(qts, AMP_CLOCK, AMP_CLOCK_MASTER);
+            amp_write(qts, AMP_RATE, 0x51);
+        }
+        qtest_writel(qts, MCA_BASE(0) + MCA_TX_CONFIG, 1);
+        audio_dma(qts, MCA_BASE(0) + MCA_TXDATA, CDMA_TO_PERIPH, 0x20000);
+        qtest_clock_step(qts, MS_TO_NS(100));
+        /* two milliseconds either way */
+        g_assert_cmpint(ABS((int)audio_dma_done(qts) - (int)expected), <=, (int)rates[i] * 4 / 500);
+        qtest_quit(qts);
+    }
+}
+
+/*
+ * ios reads its input where the progress of the transfer says the samples are, so the microphone's port has to follow
+ * the clock closely, however the host delivers. the port only records: the speaker is on another one
+ */
+static void test_audio_record_clock(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS ",audiodev=a -audiodev none,id=a");
+
+    qtest_memset(qts, AUDIO_BUF, 0xa5, 0x10000);
+    audio_dma(qts, I2S_BASE(0) + I2S_RXDATA, 0, 0x10000);
+    qtest_clock_step(qts, MS_TO_NS(20));
+    g_assert_cmpuint(audio_dma_done(qts), ==, 0);
+    qtest_writel(qts, I2S_BASE(0) + I2S_RXCOM, I2S_RUN);
+    for (int ms = 1; ms <= 200; ms++) {
+        qtest_clock_step(qts, MS_TO_NS(1));
+        g_assert_cmpint(ABS((int)audio_dma_done(qts) - ms * 44100 * 4 / 1000), <=, 2 * 44100 * 4 / 1000);
+    }
+    g_assert_cmphex(qtest_readl(qts, AUDIO_BUF), ==, 0);
+    qtest_quit(qts);
+}
+
+static void ae2_set(QTestState *qts, uint64_t reg, uint32_t v)
+{
+    qtest_writel(qts, reg, v);
+}
+
+/* each side raises the other's inputs, and sees only its own */
+static void test_ae2_doorbells(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    ae2_set(qts, AE2_HOST_BASE + AE2_RAISE, AE2_DOORBELL);
+    g_assert_cmphex(qtest_readl(qts, AE2_CORE_BASE + AE2_STATUS), ==, AE2_DOORBELL);
+    g_assert_cmphex(qtest_readl(qts, AE2_HOST_BASE + AE2_STATUS), ==, 0);
+    ae2_set(qts, AE2_CORE_BASE + AE2_CLEAR, AE2_DOORBELL);
+    g_assert_cmphex(qtest_readl(qts, AE2_CORE_BASE + AE2_STATUS), ==, 0);
+
+    for (unsigned n = 0; n < 2; n++) {
+        ae2_set(qts, AE2_CORE_BASE + AE2_RAISE, AE2_DOORBELL);
+        g_assert_false(aic_line(qts, AE2_IRQ(n)));
+        ae2_set(qts, AE2_HOST_BASE + AE2_ENABLE_SET(n), AE2_DOORBELL);
+        g_assert_true(aic_line(qts, AE2_IRQ(n)));
+        g_assert_false(aic_line(qts, AE2_IRQ(!n)));
+        ae2_set(qts, AE2_HOST_BASE + AE2_CLEAR, AE2_DOORBELL);
+        g_assert_false(aic_line(qts, AE2_IRQ(n)));
+        ae2_set(qts, AE2_HOST_BASE + AE2_ENABLE_CLR(n), AE2_DOORBELL);
+    }
+    qtest_quit(qts);
+}
+
+static void test_ae2_timer(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    ae2_set(qts, AE2_TIMER_BASE + 4, 24000);
+    ae2_set(qts, AE2_TIMER_BASE, 1);
+    qtest_clock_step(qts, MS_TO_NS(1) / 2);
+    g_assert_cmpuint(qtest_readl(qts, AE2_TIMER_BASE + 4), ==, 12000);
+    g_assert_cmphex(qtest_readl(qts, AE2_CORE_BASE + AE2_STATUS), ==, 0);
+    qtest_clock_step(qts, MS_TO_NS(1));
+    g_assert_cmpuint(qtest_readl(qts, AE2_TIMER_BASE + 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, AE2_CORE_BASE + AE2_STATUS), ==, 1);
+    ae2_set(qts, AE2_TIMER_BASE, 0);
+    g_assert_cmphex(qtest_readl(qts, AE2_CORE_BASE + AE2_STATUS), ==, 0);
+    qtest_quit(qts);
+}
+
+/* the guest picks where the firmware is; one outside dram is refused */
+static void test_ae2_start_stop(void)
+{
+    static const uint32_t firmware[] = { DRAM_BASE + 0x100000, 0, 0x7fffffff, 0xbff00001, 0xffffffff };
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    qtest_writel(qts, AE2_SRAM_BASE + AE2_SRAM_SIZE - 4, 0x12345678);
+    g_assert_cmphex(qtest_readl(qts, AE2_SRAM_BASE + AE2_SRAM_SIZE - 4), ==, 0x12345678);
+    for (unsigned i = 0; i < ARRAY_SIZE(firmware); i++) {
+        ae2_set(qts, AE2_MCS_BASE + 8, firmware[i]);
+        ae2_set(qts, AE2_MCS_BASE + 4, 1);
+        g_assert_cmphex(qtest_readl(qts, AE2_MCS_BASE + 4), ==, 1);
+        ae2_set(qts, AE2_MCS_BASE + 4, 0);
+    }
+    ae2_set(qts, AE2_MCS_BASE + 4, 1);
+    ae2_set(qts, AE2_HOST_BASE + AE2_RAISE, AE2_DOORBELL);
+    qtest_system_reset(qts);
+    g_assert_cmphex(qtest_readl(qts, AE2_MCS_BASE + 4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, AE2_CORE_BASE + AE2_STATUS), ==, 0);
+    qtest_quit(qts);
+}
+
+/* -------------------------------------------------------- touch */
+
 /* the rom mode chip answers the probe and takes a firmware larger than its buffer without harm */
 static void test_touch_download(void)
 {
@@ -1638,8 +1996,8 @@ static void test_touch_reset(void)
     touch_start_firmware(qts);
     touch_host(qts, 0x4000, 0x4000, true);
     g_assert_cmphex(touch_probe(qts), !=, TOUCH_IDLE);
-    touch_pin(qts, TOUCH_RESET, false);
-    touch_pin(qts, TOUCH_RESET, true);
+    set_pin(qts, TOUCH_RESET, false);
+    set_pin(qts, TOUCH_RESET, true);
     g_assert_cmphex(touch_probe(qts), ==, TOUCH_IDLE);
     g_assert_cmphex(touch_probe(qts), ==, TOUCH_IDLE);
     qtest_quit(qts);
@@ -2211,6 +2569,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/fmi/sequencer", test_fmi_sequencer);
     qtest_add_func("/fourscore-n42/display/handoff", test_display_handoff);
     qtest_add_func("/fourscore-n42/display/window", test_display_window);
+    qtest_add_func("/fourscore-n42/display/window-placed", test_display_window_placed);
     qtest_add_func("/fourscore-n42/display/swap", test_display_swap);
     qtest_add_func("/fourscore-n42/display/interrupts", test_display_interrupts);
     qtest_add_func("/fourscore-n42/display/mmu", test_display_mmu);
@@ -2228,6 +2587,13 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/mipi/status", test_mipi_status);
     qtest_add_func("/fourscore-n42/backlight", test_backlight);
     qtest_add_func("/fourscore-n42/display/update-completes", test_display_update_completes);
+    qtest_add_func("/fourscore-n42/audio/parts", test_audio_parts);
+    qtest_add_func("/fourscore-n42/audio/volume", test_audio_volume);
+    qtest_add_func("/fourscore-n42/audio/speaker-clock", test_audio_speaker_clock);
+    qtest_add_func("/fourscore-n42/audio/record-clock", test_audio_record_clock);
+    qtest_add_func("/fourscore-n42/ae2/doorbells", test_ae2_doorbells);
+    qtest_add_func("/fourscore-n42/ae2/timer", test_ae2_timer);
+    qtest_add_func("/fourscore-n42/ae2/start-stop", test_ae2_start_stop);
     qtest_add_func("/fourscore-n42/touch/download", test_touch_download);
     qtest_add_func("/fourscore-n42/touch/properties", test_touch_properties);
     qtest_add_func("/fourscore-n42/touch/frames", test_touch_frames);

@@ -7,9 +7,9 @@
 #ifndef HW_ARM_S5L8950_IOP_H
 #define HW_ARM_S5L8950_IOP_H
 
+#include "hw/arm/s5l8950/helper-core.h"
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
-#include "target/arm/cpu.h"
 
 #define TYPE_S5L8950_IOP "s5l8950-iop"
 OBJECT_DECLARE_SIMPLE_TYPE(S5L8950IOPState, S5L8950_IOP)
@@ -23,12 +23,7 @@ struct S5L8950IOPState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
-    ARMCPU cpu;
-    /* what the core sees: the physical map of the application cores, with its firmware at address 0 */
-    MemoryRegion space;
-    MemoryRegion sysmem_alias;
-    MemoryRegion firmware;
-    MemoryRegion *dram;
+    S5L8950HelperCore core;
     uint32_t regs[S5L8950_IOP_REGS];
 };
 

@@ -12,6 +12,7 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N90', if_true: [files(
   'mikey-cd3282.c',
   'codec-cs42l61.c',
   'lis331dlh.c',
+  'audio-stream.c',
   'i2s.c',
   'sdhci.c',
   'bcm4329.c',

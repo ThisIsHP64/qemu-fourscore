@@ -29,4 +29,7 @@ struct S5L8950PMGRState {
     QEMUTimer *wdt_timer;
 };
 
+/* the frequency clock generator n of the audio ports is set to, 0 while it is off */
+uint32_t s5l8950_pmgr_nco_hz(S5L8950PMGRState *s, unsigned n);
+
 #endif

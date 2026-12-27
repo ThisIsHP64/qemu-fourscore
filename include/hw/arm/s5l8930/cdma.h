@@ -22,7 +22,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930CDMAState, S5L8930_CDMA)
 #define S5L8930_CDMA_MAX_CHANNELS 45
 #define S5L8930_CDMA_AES_CTXS     (S5L8930_CDMA_AES_SIZE >> 12)
 #define S5L8930_CDMA_IRQ_BASE     0x30
-#define S5L8930_CDMA_MAX_PERIPHS  16
+#define S5L8930_CDMA_MAX_PERIPHS  24
 
 /*
  * a peripheral fifo the engine can stream to or from. both callbacks move up to

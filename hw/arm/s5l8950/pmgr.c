@@ -6,6 +6,8 @@
  *   0x0000 + 0x18n  plls 0 to 8: control (bit 31 enable, bit 29 locked), then the dividers, where the output
  *                   is 24 mhz * (bits 26:18 + 1) / (bits 17:9 + 1) / (bits 8:0 + 1)
  *   0x0140 to 0x02ac  clock words; bit 31 enables and bit 30 is set while a change is under way
+ *   0x02b0 + 0x10n  clock generators of the audio ports, 0 to 6: control (bit 31 set and bit 16 clear when on, bits 30
+ *                   and 9 while a change is under way), then the frequency in hz times 2, and that less 342 mhz
  *   0x1000 + 4n     power gates; bits 3:0 are the state asked for and bits 7:4 the state reached
  *   0x1204          bit 6 is a request the iop firmware makes when it starts, clear once it is done
  *   0x1210 0x1214   stop and start cores, one bit each; 0x1220 lets the started ones run
@@ -39,6 +41,12 @@
 #define PMGR_CLOCK_COUNT    91
 #define PMGR_CLOCK_END      (PMGR_CLOCK_BASE + 4 * PMGR_CLOCK_COUNT)
 #define CLOCK_BUSY          (1u << 30)
+#define PMGR_NCO_BASE       0x2b0
+#define PMGR_NCO_STRIDE     0x10
+#define PMGR_NCO_COUNT      7
+#define PMGR_NCO_FREQUENCY  0x04
+#define NCO_ENABLE          (1u << 31)
+#define NCO_OFF             (1u << 16)
 #define PMGR_GATE_BASE      0x1000
 #define PMGR_GATE_END       0x1148
 #define GATE_ON             0xff
@@ -89,6 +97,17 @@ static const uint32_t pmgr_llb_speeds[] = { 0x00600000, 0x00880000, 0x00b40000, 
 #define PMGR_FIRST_SPEED    2
 /* iboot starts the kernel with the cores in slot 2 */
 #define PMGR_BOOT_PERF      0x00200200
+
+uint32_t s5l8950_pmgr_nco_hz(S5L8950PMGRState *s, unsigned n)
+{
+    hwaddr base = PMGR_NCO_BASE + n * PMGR_NCO_STRIDE;
+
+    g_assert(n < PMGR_NCO_COUNT);
+    if ((s->regs[base / 4] & (NCO_ENABLE | NCO_OFF)) != NCO_ENABLE) {
+        return 0;
+    }
+    return s->regs[(base + PMGR_NCO_FREQUENCY) / 4] / 2;
+}
 
 static uint32_t pmgr_wdt_count(S5L8950PMGRState *s)
 {

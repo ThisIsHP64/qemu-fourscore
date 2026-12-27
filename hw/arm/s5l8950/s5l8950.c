@@ -34,6 +34,19 @@ static void s5l8950_init(Object *obj)
     object_initialize_child(obj, "aic", &s->aic, TYPE_S5L8950_AIC);
     object_initialize_child(obj, "pmgr", &s->pmgr, TYPE_S5L8950_PMGR);
     object_initialize_child(obj, "iop", &s->iop, TYPE_S5L8950_IOP);
+    object_initialize_child(obj, "ae2", &s->ae2, TYPE_S5L8950_AE2);
+    for (int i = 0; i < S5L8950_NUM_I2S; i++) {
+        g_autofree char *name = g_strdup_printf("i2s%d", i);
+
+        object_initialize_child(obj, name, &s->i2s[i], TYPE_S5L8930_I2S);
+    }
+    for (int i = 0; i < S5L8950_NUM_MCA; i++) {
+        g_autofree char *name = g_strdup_printf("mca%d", i);
+
+        object_initialize_child(obj, name, &s->mca[i], TYPE_S5L8950_MCA);
+    }
+    object_initialize_child(obj, "i2s-switch", &s->i2s_switch, TYPE_S5L8950_REGS);
+    object_initialize_child(obj, "ehci", &s->ehci, TYPE_S5L8950_EHCI);
     object_initialize_child(obj, "cdma", &s->cdma, TYPE_S5L8930_CDMA);
     object_initialize_child(obj, "fmi", &s->fmi, TYPE_S5L8950_FMI);
     object_property_add_alias(obj, "nand-drive", OBJECT(&s->fmi), "drive");
@@ -140,6 +153,57 @@ static bool s5l8950_create_input(S5L8950State *s, Error **errp)
     return fourscore_input_create(OBJECT(s), &input, errp);
 }
 
+/* comes after the iop, because the order of the cores is their number. this one does not use the interrupt controller */
+static bool s5l8950_realize_ae2(S5L8950State *s, Error **errp)
+{
+    static const hwaddr base[] = {
+        [AE2_REGION_MCS] = S5L8950_AE2_MCS_BASE,
+        [AE2_REGION_HOST_IRQ] = S5L8950_AE2_HOST_IRQ_BASE,
+        [AE2_REGION_ACS] = S5L8950_AE2_ACS_BASE,
+        [AE2_REGION_WGT] = S5L8950_AE2_WGT_BASE,
+        [AE2_REGION_SRAM] = S5L8950_AE2_SRAM_BASE,
+        [AE2_REGION_CORE_IRQ] = S5L8950_AE2_CORE_IRQ_BASE,
+        [AE2_REGION_TIMER] = S5L8950_AE2_TIMER_BASE,
+    };
+    SysBusDevice *sbd = SYS_BUS_DEVICE(&s->ae2);
+
+    object_property_set_link(OBJECT(sbd), "dram", OBJECT(s->dram), &error_abort);
+    if (!sysbus_realize(sbd, errp)) {
+        return false;
+    }
+    for (int i = 0; i < ARRAY_SIZE(base); i++) {
+        sysbus_mmio_map(sbd, i, base[i]);
+    }
+    for (int i = 0; i < ARRAY_SIZE(s->ae2.side[AE2_SIDE_HOST].out); i++) {
+        sysbus_connect_irq(sbd, i, s5l8950_irq(s, S5L8950_AE2_IRQ(i)));
+    }
+    return true;
+}
+
+static bool s5l8950_realize_audio(S5L8950State *s, Error **errp)
+{
+    /* the speaker's amplifier is on mca0. the codec on i2s0 has the earpiece, the headphones, and the microphone */
+    if (s->audiodev && (!object_property_set_str(OBJECT(&s->mca[0]), "audiodev", s->audiodev, errp) ||
+                        !object_property_set_str(OBJECT(&s->i2s[0]), "audiodev", s->audiodev, errp))) {
+        return false;
+    }
+    for (int i = 0; i < S5L8950_NUM_I2S; i++) {
+        if (!s5l8950_map(SYS_BUS_DEVICE(&s->i2s[i]), S5L8950_I2S_BASE(i), errp)) {
+            return false;
+        }
+        s5l8930_i2s_connect_cdma(&s->i2s[i], &s->cdma, S5L8950_I2S_BASE(i));
+    }
+    for (int i = 0; i < S5L8950_NUM_MCA; i++) {
+        object_property_set_link(OBJECT(&s->mca[i]), "pmgr", OBJECT(&s->pmgr), &error_abort);
+        qdev_prop_set_uint32(DEVICE(&s->mca[i]), "nco", i ? S5L8950_MCA1_NCO : S5L8950_MCA0_NCO);
+        if (!s5l8950_map(SYS_BUS_DEVICE(&s->mca[i]), S5L8950_MCA_BASE(i), errp)) {
+            return false;
+        }
+        s5l8950_mca_connect_cdma(&s->mca[i], &s->cdma, S5L8950_MCA_BASE(i));
+    }
+    return s5l8950_map_regs(&s->i2s_switch, "s5l8950-i2s-switch", S5L8950_I2S_SWITCH_BASE, errp);
+}
+
 static void s5l8950_realize(DeviceState *dev, Error **errp)
 {
     S5L8950State *s = S5L8950(dev);
@@ -183,9 +247,21 @@ static void s5l8950_realize(DeviceState *dev, Error **errp)
         return;
     }
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->aic), S5L8950_IOP_CORE,
-                       qdev_get_gpio_in(DEVICE(&s->iop.cpu), ARM_CPU_IRQ));
+                       qdev_get_gpio_in(DEVICE(&s->iop.core.cpu), ARM_CPU_IRQ));
     qdev_connect_gpio_out_named(DEVICE(&s->aic), "fiq", S5L8950_IOP_CORE,
-                                qdev_get_gpio_in(DEVICE(&s->iop.cpu), ARM_CPU_FIQ));
+                                qdev_get_gpio_in(DEVICE(&s->iop.core.cpu), ARM_CPU_FIQ));
+
+    if (!s5l8950_realize_ae2(s, errp)) {
+        return;
+    }
+
+    if (!s5l8950_realize_audio(s, errp)) {
+        return;
+    }
+    if (!s5l8950_map(SYS_BUS_DEVICE(&s->ehci), S5L8950_EHCI_BASE, errp)) {
+        return;
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->ehci), 0, s5l8950_irq(s, S5L8950_EHCI_IRQ));
 
     /* channel 0 is the engine's global page and the last channel has no interrupt line */
     qdev_prop_set_uint32(DEVICE(&s->cdma), "channels", S5L8930_CDMA_MAX_CHANNELS);
@@ -279,6 +355,7 @@ static const Property s5l8950_properties[] = {
     DEFINE_PROP_STRING("skin-layout", S5L8950State, skin_layout),
     DEFINE_PROP_UINT16("remote-port", S5L8950State, remote_port, 0),
     DEFINE_PROP_STRING("remote-token-file", S5L8950State, remote_token_file),
+    DEFINE_PROP_STRING("audiodev", S5L8950State, audiodev),
 };
 
 static void s5l8950_class_init(ObjectClass *oc, const void *data)

@@ -146,6 +146,9 @@ static const SGX543Layout sgx543_layouts[] = {
 #define SGX_RENDER_MAX_DIM      2048u
 #define SGX_RENDER_LOG_LIMIT    8
 
+/* host cpus a render leaves alone: two application cores, their helper cores, and the main loop with the sound */
+#define CPUS_FOR_THE_PHONE 4
+
 typedef enum SGX543ItemType {
     ITEM_JOB,    /* a kick for one queue */
     ITEM_SCAN,   /* a kick that may have ended a wait */
@@ -307,6 +310,17 @@ static void sgx_render_failed(S5L8950SGXState *s, const char *why)
 }
 
 /*
+ * host threads for a render when none are asked for. with one per host cpu they take turns with the phone's own cores,
+ * and ios then misses the deadlines of its sound, which stops for 0.1 s each time
+ */
+static uint32_t sgx_default_threads(void)
+{
+    uint32_t cpus = g_get_num_processors();
+
+    return cpus > 2 * CPUS_FOR_THE_PHONE ? cpus - CPUS_FOR_THE_PHONE : MAX(cpus / 2, 1);
+}
+
+/*
  * draws a render into its target surface. the job completes either way: a packet that cannot be drawn only costs
  * the picture, never the guest's stamps
  */
@@ -332,7 +346,7 @@ static void sgx_render_packet(S5L8950SGXState *s, const SGX543Channel *ch, uint3
     for (int i = 0; i < SGX_BIF_TILES; i++) {
         job.bif[i] = qatomic_read(sgx_core0(s, SGX_BIF_TILE0_REG + 4 * i));
     }
-    job.threads = s->render_threads;
+    job.threads = s->render_threads ? s->render_threads : sgx_default_threads();
     sgx_host_attach(&s->host, &job);
     if (sgx_job_frame_width(&job) > SGX_RENDER_MAX_DIM || sgx_job_frame_height(&job) > SGX_RENDER_MAX_DIM) {
         sgx_render_failed(s, "implausible frame size");
@@ -899,7 +913,7 @@ static const VMStateDescription sgx_vmstate = {
 
 static const Property sgx_properties[] = {
     DEFINE_PROP_BOOL("render", S5L8950SGXState, render, true),
-    /* host threads for the pixel stage, 0 for one per cpu */
+    /* host threads for a render, 0 to leave some cpus to the phone */
     DEFINE_PROP_UINT32("render-threads", S5L8950SGXState, render_threads, 0),
     DEFINE_PROP_BOOL("render-async", S5L8950SGXState, render_async, true),
     DEFINE_SGX_HOST_PROPERTIES(S5L8950SGXState, host),
