@@ -45,6 +45,12 @@ static void s5l8950_init(Object *obj)
 
         object_initialize_child(obj, name, &s->i2c[i], TYPE_S5L8950_I2C);
     }
+    object_initialize_child(obj, "displaypipe", &s->displaypipe, TYPE_S5L8930_DISPLAYPIPE);
+    object_property_add_alias(obj, "panel-width", OBJECT(&s->displaypipe), "panel-width");
+    object_property_add_alias(obj, "panel-height", OBJECT(&s->displaypipe), "panel-height");
+    object_initialize_child(obj, "clcd-window", &s->clcd_window, TYPE_S5L8950_REGS);
+    object_initialize_child(obj, "dsim-phy", &s->dsim_phy, TYPE_S5L8950_REGS);
+    object_initialize_child(obj, "dwi", &s->dwi, TYPE_S5L8950_REGS);
 }
 
 /*
@@ -77,6 +83,39 @@ static bool s5l8950_realize_cpus(S5L8950State *s, Error **errp)
         qdev_connect_gpio_out(cpu, GTIMER_VIRT, qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
     }
     return true;
+}
+
+static bool s5l8950_map_regs(S5L8950RegsState *regs, const char *name, hwaddr base, Error **errp)
+{
+    qdev_prop_set_string(DEVICE(regs), "name", name);
+    return s5l8950_map(SYS_BUS_DEVICE(regs), base, errp);
+}
+
+static bool s5l8950_realize_display(S5L8950State *s, Error **errp)
+{
+    SysBusDevice *pipe = SYS_BUS_DEVICE(&s->displaypipe);
+    DeviceState *dsim = qdev_new("s5l8930-dsim");
+
+    qdev_prop_set_bit(DEVICE(pipe), "s5l8950", true);
+    object_property_set_link(OBJECT(pipe), "dram", OBJECT(s->dram), &error_abort);
+    object_property_add_child(OBJECT(s), "dsim", OBJECT(dsim));
+    if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(dsim), errp)) {
+        return false;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(dsim), 0, S5L8950_DSIM_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dsim), 0, s5l8950_irq(s, S5L8950_DSIM_IRQ));
+
+    if (!s5l8950_map(pipe, S5L8950_DISPLAYPIPE_BASE, errp)) {
+        return false;
+    }
+    sysbus_mmio_map(pipe, 1, S5L8950_CLCD_BASE);
+    sysbus_connect_irq(pipe, 0, s5l8950_irq(s, S5L8950_DISPLAYPIPE_IRQ));
+    sysbus_connect_irq(pipe, 1, s5l8950_irq(s, S5L8950_CLCD_IRQ));
+
+    qdev_prop_set_uint32(DEVICE(&s->dwi), "go-registers", S5L8950_DWI_GO);
+    return s5l8950_map_regs(&s->clcd_window, "s5l8950-clcd-window", S5L8950_CLCD_WINDOW_BASE, errp) &&
+           s5l8950_map_regs(&s->dsim_phy, "s5l8950-dsim-phy", S5L8950_DSIM_PHY_BASE, errp) &&
+           s5l8950_map_regs(&s->dwi, "s5l8950-dwi", S5L8950_DWI_BASE, errp);
 }
 
 static void s5l8950_realize(DeviceState *dev, Error **errp)
@@ -159,6 +198,10 @@ static void s5l8950_realize(DeviceState *dev, Error **errp)
             return;
         }
         sysbus_connect_irq(SYS_BUS_DEVICE(&s->i2c[i]), 0, s5l8950_irq(s, S5L8950_I2C_IRQ(i)));
+    }
+
+    if (!s5l8950_realize_display(s, errp)) {
+        return;
     }
 
     pull_ups = qlist_new();

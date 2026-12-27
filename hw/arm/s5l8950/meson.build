@@ -5,6 +5,8 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N42', if_true: files(
   'fmi-ppn.c',
   'i2c.c',
   'iop.c',
+  'lm3534.c',
   'pmgr.c',
   'pmu-d1972.c',
+  'regs.c',
 ))

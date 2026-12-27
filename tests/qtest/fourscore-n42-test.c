@@ -169,6 +169,50 @@
 #define PPN_FAILED          0x41
 #define PPN_ERASED          0x49
 
+#define PANEL_WIDTH         640
+#define PANEL_HEIGHT        1136
+#define PANEL_STRIDE        (PANEL_WIDTH * 4)
+#define DP_PPM_HEADER       "P6\n640 1136\n255\n"
+/* where iboot keeps its framebuffer, and a free page for page tables */
+#define BOOT_FB             0xbf000000u
+#define DP_TABLE            0xbe000000u
+#define DP_BASE             0x3a100000ULL
+#define DP_IRQ              43
+#define DP_INT_MASK         0x1028
+#define DP_INT_STATUS       0x102c
+#define DP_FIFO_COMMIT      0x1034
+#define DP_LAYER_ENABLE     0x1038
+#define DP_FIFO_DATA        0x103c
+#define DP_FIFO_TOKEN       0x1048
+#define DP_INT_VBLANK       (1u << 0)
+#define DP_INT_FIFO_DONE    (1u << 8)
+#define DP_LAYER_A          0x100
+#define DP_WIN_A            0x4000
+#define DP_WIN_CTRL         0x40
+#define DP_WIN_ADDR         0x44
+#define DP_WIN_STRIDE       0x48
+#define DP_WIN_ORIGIN       0x4c
+#define DP_WIN_START        0x60
+#define DP_WIN_END          0x70
+#define DP_WIN_MMU          0x90
+#define DP_WIN_TABLE(n)     (0x98 + 4 * (n))
+#define CLCD_BASE           0x39200000ULL
+#define CLCD_IRQ            42
+#define CLCD_VIDCON         0x50
+#define CLCD_SIZE           0x60
+#define CLCD_INT_MASK       0x64
+#define CLCD_INT_STATUS     0x68
+#define CLCD_INT_BLANK      0x5
+#define DSIM_BASE           0x39500000ULL
+#define DSIM_STATUS         0x00
+#define DSIM_PLLCTRL        0x4c
+#define DSIM_PLL_ON         (1u << 23)
+/* pll stable, reset released, and the clock lane stopped */
+#define DSIM_READY          0x80100100u
+#define DSIM_PHY_BASE       0x3f110000ULL
+#define DWI_BASE            0x3f700000ULL
+#define BACKLIGHT_ADDR      0x63
+
 #define MS_TO_NS(ms)        ((ms) * 1000000LL)
 
 static uint32_t aic_read(QTestState *qts, uint32_t reg)
@@ -1045,6 +1089,298 @@ static void test_fmi_sequencer(void)
     qtest_quit(qts);
 }
 
+/* -------------------------------------------------------- display */
+
+static uint32_t dp_reg(QTestState *qts, uint32_t reg)
+{
+    return qtest_readl(qts, DP_BASE + reg);
+}
+
+static void dp_set(QTestState *qts, uint32_t reg, uint32_t v)
+{
+    qtest_writel(qts, DP_BASE + reg, v);
+}
+
+static uint32_t clcd_reg(QTestState *qts, uint32_t reg)
+{
+    return qtest_readl(qts, CLCD_BASE + reg);
+}
+
+static void clcd_set(QTestState *qts, uint32_t reg, uint32_t v)
+{
+    qtest_writel(qts, CLCD_BASE + reg, v);
+}
+
+/* the picture as the console shows it; also checks its size */
+static uint8_t *dp_dump(QTestState *qts)
+{
+    g_autofree char *path = NULL;
+    g_autoptr(GError) err = NULL;
+    uint8_t *ppm;
+    gsize len;
+    int fd = g_file_open_tmp("n42-screendump-XXXXXX", &path, &err);
+
+    g_assert_no_error(err);
+    close(fd);
+    g_free(qtest_hmp(qts, "screendump %s", path));
+    g_assert_true(g_file_get_contents(path, (gchar **)&ppm, &len, &err));
+    unlink(path);
+    g_assert_cmpuint(len, ==, strlen(DP_PPM_HEADER) + PANEL_WIDTH * PANEL_HEIGHT * 3);
+    g_assert_cmpint(memcmp(ppm, DP_PPM_HEADER, strlen(DP_PPM_HEADER)), ==, 0);
+    return ppm;
+}
+
+static uint32_t dp_pixel(const uint8_t *ppm, unsigned x, unsigned y)
+{
+    const uint8_t *p = ppm + strlen(DP_PPM_HEADER) + (y * PANEL_WIDTH + x) * 3;
+
+    return p[0] << 16 | p[1] << 8 | p[2];
+}
+
+static void dp_check_pixel(QTestState *qts, unsigned x, unsigned y, uint32_t rgb)
+{
+    g_autofree uint8_t *ppm = dp_dump(qts);
+
+    g_assert_cmphex(dp_pixel(ppm, x, y), ==, rgb);
+}
+
+/* a linear xrgb8888 window a over the whole panel */
+static void dp_show_window(QTestState *qts, uint32_t addr)
+{
+    dp_set(qts, DP_WIN_A + DP_WIN_ADDR, addr);
+    dp_set(qts, DP_WIN_A + DP_WIN_STRIDE, PANEL_STRIDE);
+    dp_set(qts, DP_WIN_A + DP_WIN_START, 0);
+    dp_set(qts, DP_WIN_A + DP_WIN_END, PANEL_WIDTH << 16 | PANEL_HEIGHT);
+    dp_set(qts, DP_WIN_A + DP_WIN_CTRL, 0x1001);
+    dp_set(qts, DP_LAYER_ENABLE, DP_LAYER_A);
+}
+
+/* iboot leaves the logo in window a and the panel running; the display driver does not load without it */
+static void test_display_handoff(void)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *args = NULL;
+    g_autoptr(GError) err = NULL;
+    uint8_t bundle[28 + 320] = "FSBT";
+    uint8_t *boot_args = bundle + 28;
+    int fd = g_file_open_tmp("n42-bundle-XXXXXX", &path, &err);
+    QTestState *qts;
+
+    g_assert_no_error(err);
+    stl_le_p(bundle + 4, 1);
+    stl_le_p(bundle + 8, DRAM_BASE);
+    stl_le_p(bundle + 12, DRAM_BASE + 0x1000);
+    stl_le_p(bundle + 16, 1);
+    stl_le_p(bundle + 20, DRAM_BASE + 0x1000);
+    stl_le_p(bundle + 24, 320);
+    stl_le_p(boot_args + 20, BOOT_FB);
+    stl_le_p(boot_args + 28, PANEL_STRIDE);
+    stl_le_p(boot_args + 32, PANEL_WIDTH);
+    stl_le_p(boot_args + 36, PANEL_HEIGHT);
+    stl_le_p(boot_args + 40, 32);
+    g_assert_cmpint(write(fd, bundle, sizeof(bundle)), ==, sizeof(bundle));
+    close(fd);
+
+    args = g_strdup_printf("%s,boot-bundle=%s", N42_ARGS, path);
+    qts = qtest_init(args);
+    for (unsigned pass = 0; pass < 2; pass++) {
+        g_assert_cmphex(clcd_reg(qts, CLCD_VIDCON) & 1, ==, 1);
+        g_assert_cmphex(clcd_reg(qts, CLCD_SIZE), ==, (PANEL_WIDTH - 1) << 16 | (PANEL_HEIGHT - 1));
+        g_assert_cmphex(dp_reg(qts, DP_LAYER_ENABLE), ==, DP_LAYER_A);
+        g_assert_cmphex(dp_reg(qts, DP_WIN_A + DP_WIN_ADDR), ==, BOOT_FB);
+        g_assert_cmphex(dp_reg(qts, DP_WIN_A + DP_WIN_START), ==, 0);
+        g_assert_cmphex(dp_reg(qts, DP_WIN_A + DP_WIN_END), ==, PANEL_WIDTH << 16 | PANEL_HEIGHT);
+        qtest_writel(qts, BOOT_FB + 1135 * PANEL_STRIDE + 639 * 4, 0x00102030);
+        dp_check_pixel(qts, 639, 1135, 0x102030);
+        /* the second pass sees what a restart leaves */
+        dp_set(qts, DP_LAYER_ENABLE, 0);
+        clcd_set(qts, CLCD_VIDCON, 0);
+        qtest_system_reset(qts);
+    }
+    qtest_quit(qts);
+    unlink(path);
+}
+
+static void test_display_window(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    g_autofree uint8_t *ppm = NULL;
+
+    qtest_writel(qts, BOOT_FB, 0x00112233);
+    qtest_writel(qts, BOOT_FB + 2 * PANEL_STRIDE + 3 * 4, 0x00445566);
+    dp_show_window(qts, BOOT_FB);
+    dp_check_pixel(qts, 0, 0, 0x112233);
+
+    /* a window at (1, 1100) that shows its surface from (3, 2) */
+    dp_set(qts, DP_WIN_A + DP_WIN_ORIGIN, 3 << 16 | 2);
+    dp_set(qts, DP_WIN_A + DP_WIN_START, 1 << 16 | 1100);
+    ppm = dp_dump(qts);
+    g_assert_cmphex(dp_pixel(ppm, 0, 0), ==, 0);
+    g_assert_cmphex(dp_pixel(ppm, 1, 1100), ==, 0x445566);
+    qtest_quit(qts);
+}
+
+/* a swap arrives as address and value pairs and applies at the next blank */
+static void test_display_swap(void)
+{
+    const uint32_t swap[] = {
+        0x00010000 | (DP_WIN_A + DP_WIN_ADDR), BOOT_FB + 0x800000,
+        0x00010000 | (DP_WIN_A + DP_WIN_START), 5 << 16 | 1000,
+    };
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    qtest_writel(qts, BOOT_FB, 0x00112233);
+    qtest_writel(qts, BOOT_FB + 0x800000, 0x00445566);
+    dp_show_window(qts, BOOT_FB);
+    dp_set(qts, DP_FIFO_DATA, 0xa0000000 | ARRAY_SIZE(swap) << 16 | 7);
+    for (unsigned i = 0; i < ARRAY_SIZE(swap); i++) {
+        dp_set(qts, DP_FIFO_DATA, swap[i]);
+    }
+    dp_check_pixel(qts, 0, 0, 0x112233);
+    dp_set(qts, DP_FIFO_COMMIT, 8);
+    qtest_clock_step(qts, MS_TO_NS(2000));
+    g_assert_cmphex(dp_reg(qts, DP_FIFO_TOKEN), ==, 7);
+    g_assert_cmphex(dp_reg(qts, DP_INT_STATUS) & DP_INT_FIFO_DONE, ==, DP_INT_FIFO_DONE);
+    dp_check_pixel(qts, 0, 0, 0);
+    dp_check_pixel(qts, 5, 1000, 0x445566);
+    qtest_quit(qts);
+}
+
+/* each block has a mask of its own, and neither line moves for a status bit that its mask leaves out */
+static void test_display_interrupts(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    clcd_set(qts, CLCD_VIDCON, 1);
+    qtest_clock_step(qts, MS_TO_NS(2000));
+    g_assert_cmphex(dp_reg(qts, DP_INT_STATUS), ==, DP_INT_VBLANK);
+    g_assert_cmphex(clcd_reg(qts, CLCD_INT_STATUS) & CLCD_INT_BLANK, ==, CLCD_INT_BLANK);
+    g_assert_false(aic_line(qts, DP_IRQ));
+    g_assert_false(aic_line(qts, CLCD_IRQ));
+
+    dp_set(qts, DP_INT_MASK, DP_INT_FIFO_DONE);
+    g_assert_false(aic_line(qts, DP_IRQ));
+    dp_set(qts, DP_INT_MASK, DP_INT_VBLANK);
+    g_assert_true(aic_line(qts, DP_IRQ));
+    g_assert_false(aic_line(qts, CLCD_IRQ));
+    dp_set(qts, DP_INT_STATUS, DP_INT_VBLANK);
+    g_assert_false(aic_line(qts, DP_IRQ));
+
+    clcd_set(qts, CLCD_INT_MASK, CLCD_INT_BLANK);
+    g_assert_true(aic_line(qts, CLCD_IRQ));
+    clcd_set(qts, CLCD_INT_STATUS, CLCD_INT_BLANK);
+    g_assert_false(aic_line(qts, CLCD_IRQ));
+    qtest_clock_step(qts, MS_TO_NS(20));
+    g_assert_true(aic_line(qts, CLCD_IRQ));
+    qtest_quit(qts);
+}
+
+/* the pipe follows page tables in dram, one for every 4 mb of surface */
+static void test_display_mmu(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const uint32_t rows = 0x1000 * 5;
+
+    /* the first two pages are swapped, page 5 (which starts at row 8) is not mapped, and page 10 is */
+    qtest_writel(qts, DP_TABLE, (BOOT_FB + 0x1000) | 1);
+    qtest_writel(qts, DP_TABLE + 4, BOOT_FB | 1);
+    qtest_writel(qts, DP_TABLE + 4 * 5, BOOT_FB);
+    qtest_writel(qts, DP_TABLE + 4 * 10, (BOOT_FB + 0x2000) | 1);
+    /* the page after the first table's last is the first of the second one */
+    qtest_writel(qts, DP_TABLE + 0x1000, (BOOT_FB + 0x3000) | 1);
+    qtest_writel(qts, BOOT_FB, 0x00aaaaaa);
+    qtest_writel(qts, BOOT_FB + 0x1000, 0x00bbbbbb);
+    qtest_writel(qts, BOOT_FB + 0x2000, 0x00cccccc);
+    qtest_writel(qts, BOOT_FB + 0x3000, 0x00dddddd);
+    dp_show_window(qts, 0);
+    dp_set(qts, DP_WIN_A + DP_WIN_TABLE(0), DP_TABLE);
+    dp_set(qts, DP_WIN_A + DP_WIN_TABLE(1), DP_TABLE + 0x1000);
+    dp_set(qts, DP_WIN_A + DP_WIN_MMU, 1);
+    /* one row in reach of the panel at a time, so an unmapped row cannot hide the others */
+    dp_set(qts, DP_WIN_A + DP_WIN_END, PANEL_WIDTH << 16 | 1);
+    dp_check_pixel(qts, 0, 0, 0xbbbbbb);
+    dp_set(qts, DP_WIN_A + DP_WIN_ADDR, 0x1000);
+    dp_check_pixel(qts, 0, 0, 0xaaaaaa);
+    dp_set(qts, DP_WIN_A + DP_WIN_ADDR, rows);
+    dp_check_pixel(qts, 0, 0, 0);
+    dp_set(qts, DP_WIN_A + DP_WIN_END, 64 << 16 | 1);
+    dp_set(qts, DP_WIN_A + DP_WIN_ADDR, 0xa000);
+    dp_check_pixel(qts, 0, 0, 0xcccccc);
+    dp_set(qts, DP_WIN_A + DP_WIN_ADDR, 0x400000);
+    dp_check_pixel(qts, 0, 0, 0xdddddd);
+    qtest_quit(qts);
+}
+
+/* the guest picks the tables, the pages, and the surface: whatever lies outside dram draws black */
+static void test_display_mmu_bounds(void)
+{
+    static const uint32_t bad[] = { 0, 0x3f200000, 0x7ffff000, 0xc0000000, 0xfffff000 };
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    qtest_writel(qts, BOOT_FB, 0x00aaaaaa);
+    qtest_writel(qts, DP_TABLE, BOOT_FB | 1);
+    dp_show_window(qts, 0);
+    dp_set(qts, DP_WIN_A + DP_WIN_END, 64 << 16 | 1);
+    dp_set(qts, DP_WIN_A + DP_WIN_MMU, 1);
+    for (unsigned i = 0; i < ARRAY_SIZE(bad); i++) {
+        /* a table there, then a page there, then an untranslated surface there */
+        dp_set(qts, DP_WIN_A + DP_WIN_TABLE(0), bad[i]);
+        dp_check_pixel(qts, 0, 0, 0);
+        dp_set(qts, DP_WIN_A + DP_WIN_TABLE(0), DP_TABLE + 0x1000);
+        qtest_writel(qts, DP_TABLE + 0x1000, bad[i] | 1);
+        dp_check_pixel(qts, 0, 0, 0);
+        dp_set(qts, DP_WIN_A + DP_WIN_MMU, 0);
+        dp_set(qts, DP_WIN_A + DP_WIN_ADDR, bad[i]);
+        dp_check_pixel(qts, 0, 0, 0);
+        dp_set(qts, DP_WIN_A + DP_WIN_ADDR, 0);
+        dp_set(qts, DP_WIN_A + DP_WIN_MMU, 1);
+    }
+    /* past the 64 tables, and the last address there is */
+    dp_set(qts, DP_WIN_A + DP_WIN_TABLE(0), DP_TABLE);
+    dp_check_pixel(qts, 0, 0, 0xaaaaaa);
+    dp_set(qts, DP_WIN_A + DP_WIN_ADDR, 0x10000000);
+    dp_check_pixel(qts, 0, 0, 0);
+    dp_set(qts, DP_WIN_A + DP_WIN_ADDR, 0xffffffff);
+    dp_check_pixel(qts, 0, 0, 0);
+    qtest_quit(qts);
+}
+
+/* the driver waits for the pll, the end of a reset, and the lanes in the stop state */
+static void test_mipi_status(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    qtest_writel(qts, DSIM_BASE + DSIM_PLLCTRL, DSIM_PLL_ON);
+    g_assert_cmphex(qtest_readl(qts, DSIM_BASE + DSIM_STATUS) & DSIM_READY, ==, DSIM_READY);
+    /* the settings beside the link are only stored */
+    qtest_writel(qts, DSIM_PHY_BASE + 0x10, 0x12345678);
+    g_assert_cmphex(qtest_readl(qts, DSIM_PHY_BASE + 0x10), ==, 0x12345678);
+    qtest_quit(qts);
+}
+
+static void test_backlight(void)
+{
+    static const uint32_t go[] = { 0x10, 0x20, 0x40 };
+    QTestState *qts = qtest_init(N42_ARGS);
+
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | BACKLIGHT_ADDR << 1);
+    i2c_set(qts, 0, I2C_TXFIFO, 0x10);
+    i2c_set(qts, 0, I2C_TXFIFO, TX_START | BACKLIGHT_ADDR << 1 | 1);
+    i2c_set(qts, 0, I2C_READ_COUNT, 1 << 8);
+    i2c_set(qts, 0, I2C_TXFIFO, 1 | TX_READ | TX_STOP);
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_STATUS), ==, STATUS_ENDED | STATUS_RECEIVED);
+    g_assert_cmphex(i2c_reg(qts, 0, I2C_RXFIFO), ==, 1);
+
+    /* a level is stored, and the busy bit the driver polls has cleared */
+    qtest_writel(qts, DWI_BASE + 0x44, 0xa00007ff);
+    g_assert_cmphex(qtest_readl(qts, DWI_BASE + 0x44), ==, 0xa00007ff);
+    for (unsigned i = 0; i < ARRAY_SIZE(go); i++) {
+        qtest_writel(qts, DWI_BASE + go[i], 0x71);
+        g_assert_cmphex(qtest_readl(qts, DWI_BASE + go[i]), ==, 0x70);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1084,6 +1420,14 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/ppn/boot-page", test_ppn_boot_page);
     qtest_add_func("/fourscore-n42/ppn/bad-block-table", test_ppn_bad_block_table);
     qtest_add_func("/fourscore-n42/fmi/sequencer", test_fmi_sequencer);
+    qtest_add_func("/fourscore-n42/display/handoff", test_display_handoff);
+    qtest_add_func("/fourscore-n42/display/window", test_display_window);
+    qtest_add_func("/fourscore-n42/display/swap", test_display_swap);
+    qtest_add_func("/fourscore-n42/display/interrupts", test_display_interrupts);
+    qtest_add_func("/fourscore-n42/display/mmu", test_display_mmu);
+    qtest_add_func("/fourscore-n42/display/mmu-bounds", test_display_mmu_bounds);
+    qtest_add_func("/fourscore-n42/mipi/status", test_mipi_status);
+    qtest_add_func("/fourscore-n42/backlight", test_backlight);
 
     return g_test_run();
 }

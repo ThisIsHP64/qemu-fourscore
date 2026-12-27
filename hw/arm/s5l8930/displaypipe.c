@@ -35,6 +35,17 @@
  * in. the plane sits under the windows, which then blend over it by their alpha so the player's
  * controls float above the picture.
  *
+ * the s5l8950 (iphone 5) kept this pipe and its command fifo. with the "s5l8950" property set the model follows
+ * what its ios 7.0.6 driver does differently (AppleH5PDisplayPipe and AppleH5PCLCD, kernel addresses):
+ *   +0x4c window: origin inside the source surface, x << 16 | y
+ *   +0x60 and +0x70 window: start and end corners, 14 bit fields (0x80bb0cbc)
+ *   +0x88 and +0x8c window: source to panel scale, 1.0 is 0x100000
+ *   +0x90 window: bit 0 sends the window through the pipe's own mmu (0x80bb4a78); no dart is involved
+ *   +0x98 window: physical addresses of 64 page tables, 4 mb of surface each (0x80bb3b76). a table is 1024 words,
+ *         the page address in bits 31:12 and bit 0 set when it is valid (0x80bb3d58)
+ * its interrupt lines are gated by masks, 0x1028 for the pipe and 0x64 for the clcd. the driver panics on a pipe
+ * interrupt that it did not enable (0x80bb1b70).
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -59,11 +70,29 @@
 #define WIN_START       0x50
 #define WIN_END         0x60
 #define WIN_COORD_MASK  0x7ff
-#define WIN_X(v)        (((v) >> 16) & WIN_COORD_MASK)
-#define WIN_Y(v)        ((v) & WIN_COORD_MASK)
 /* the window iboot hands over with its framebuffer */
 #define WIN_BOOT        1
 #define WIN_LINEAR      (1u << 0)
+/* s5l8950 only, see the top of the file */
+#define A6_WIN_ORIGIN       0x4c
+#define A6_WIN_START        0x60
+#define A6_WIN_END          0x70
+#define A6_WIN_COORD_MASK   0x3fff
+#define A6_WIN_SCALE_X      0x88
+#define A6_WIN_SCALE_Y      0x8c
+#define A6_WIN_SCALE_ONE    0x100000
+#define A6_WIN_MMU          0x90
+#define A6_WIN_MMU_ON       (1u << 0)
+#define A6_WIN_TABLES       0x98
+#define A6_WIN_NUM_TABLES   64
+#define A6_WIN_FLIP_Y       (1u << 1)
+#define A6_WIN_BOOT         0
+#define A6_TABLE_SHIFT      22
+#define A6_TABLE_ENTRIES    1024
+#define A6_PAGE_SHIFT       12
+#define A6_PTE_VALID        (1u << 0)
+/* stands for the video plane where a window number is expected */
+#define VIDEO_PLANE         (-1)
 /*
  * tiled surfaces are 4 kb tiles of 16 rows of 256 bytes laid side by side, so a 16 row band of the
  * surface is (bytes per row / 256) tiles; the driver demands bytes per row aligned to 256, height to
@@ -124,14 +153,81 @@ static uint32_t dp_reg(S5L8930DisplayPipeState *s, hwaddr off)
     return s->regs[off / 4];
 }
 
-/* reads a run of scanout bytes at a device address, splitting it where dart pages end */
-static bool dp_dma_read(S5L8930DisplayPipeState *s, uint32_t dva, uint8_t *buf, uint32_t len)
+static uint32_t dp_start(S5L8930DisplayPipeState *s, int n)
+{
+    return dp_reg(s, WIN_BASE(n) + (s->s5l8950 ? A6_WIN_START : WIN_START));
+}
+
+static uint32_t dp_end(S5L8930DisplayPipeState *s, int n)
+{
+    return dp_reg(s, WIN_BASE(n) + (s->s5l8950 ? A6_WIN_END : WIN_END));
+}
+
+static uint32_t dp_coord_x(S5L8930DisplayPipeState *s, uint32_t v)
+{
+    return (v >> 16) & (s->s5l8950 ? A6_WIN_COORD_MASK : WIN_COORD_MASK);
+}
+
+static uint32_t dp_coord_y(S5L8930DisplayPipeState *s, uint32_t v)
+{
+    return v & (s->s5l8950 ? A6_WIN_COORD_MASK : WIN_COORD_MASK);
+}
+
+static bool dp_in_dram(S5L8930DisplayPipeState *s, hwaddr pa, uint64_t len)
+{
+    uint64_t size = memory_region_size(s->dram);
+
+    return pa >= s->dram->addr && len <= size && pa - s->dram->addr <= size - len;
+}
+
+/* the s5l8950's own mmu. the guest writes the tables and their addresses, so only dram is ever followed */
+static bool dp_a6_translate(S5L8930DisplayPipeState *s, int n, uint32_t dva, hwaddr *pa)
+{
+    uint32_t slot = dva >> A6_TABLE_SHIFT, table, pte;
+    MemTxResult res;
+
+    if (n == VIDEO_PLANE) {
+        return false;
+    }
+    if (!(dp_reg(s, WIN_BASE(n) + A6_WIN_MMU) & A6_WIN_MMU_ON)) {
+        *pa = dva;
+        return dp_in_dram(s, dva & ~(S5L8930_DART_PAGE_SIZE - 1), S5L8930_DART_PAGE_SIZE);
+    }
+    if (slot >= A6_WIN_NUM_TABLES) {
+        return false;
+    }
+    table = dp_reg(s, WIN_BASE(n) + A6_WIN_TABLES + 4 * slot) & ~3u;
+    if (!dp_in_dram(s, table, A6_TABLE_ENTRIES * 4)) {
+        return false;
+    }
+    pte = address_space_ldl_le(&address_space_memory,
+                               table + 4 * ((dva >> A6_PAGE_SHIFT) & (A6_TABLE_ENTRIES - 1)),
+                               MEMTXATTRS_UNSPECIFIED, &res);
+    if (res != MEMTX_OK || !(pte & A6_PTE_VALID)) {
+        return false;
+    }
+    *pa = (pte & ~(S5L8930_DART_PAGE_SIZE - 1)) | (dva & (S5L8930_DART_PAGE_SIZE - 1));
+    return dp_in_dram(s, *pa & ~(hwaddr)(S5L8930_DART_PAGE_SIZE - 1), S5L8930_DART_PAGE_SIZE);
+}
+
+/* physical address behind a device address of window n or the video plane; false when nothing is mapped there */
+static bool dp_translate(S5L8930DisplayPipeState *s, int n, uint32_t dva, hwaddr *pa)
+{
+    if (s->s5l8950) {
+        return dp_a6_translate(s, n, dva, pa);
+    }
+    *pa = dva;
+    return !s->dart || s5l8930_dart_translate(s->dart, s->dart_sid, dva, pa);
+}
+
+/* reads a run of scanout bytes at a device address, splitting it where pages end */
+static bool dp_dma_read(S5L8930DisplayPipeState *s, int n, uint32_t dva, uint8_t *buf, uint32_t len)
 {
     while (len) {
         uint32_t chunk = MIN(len, S5L8930_DART_PAGE_SIZE - (dva & (S5L8930_DART_PAGE_SIZE - 1)));
-        hwaddr pa = dva;
+        hwaddr pa;
 
-        if (s->dart && !s5l8930_dart_translate(s->dart, s->dart_sid, dva, &pa)) {
+        if (!dp_translate(s, n, dva, &pa)) {
             return false;
         }
         if (address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, buf, chunk) != MEMTX_OK) {
@@ -148,17 +244,17 @@ static bool dp_dma_read(S5L8930DisplayPipeState *s, uint32_t dva, uint8_t *buf, 
  * reads the first len bytes of window row y. stride is the linear row pitch or, for a tiled window,
  * the pitch of a 16 row band
  */
-static bool dp_read_row(S5L8930DisplayPipeState *s, uint32_t addr, uint32_t stride, bool tiled,
+static bool dp_read_row(S5L8930DisplayPipeState *s, int n, uint32_t addr, uint32_t stride, bool tiled,
                         uint32_t y, uint8_t *buf, uint32_t len)
 {
     uint32_t row;
 
     if (!tiled) {
-        return dp_dma_read(s, addr + y * stride, buf, len);
+        return dp_dma_read(s, n, addr + y * stride, buf, len);
     }
     row = addr + (y / TILE_ROWS) * stride + (y % TILE_ROWS) * TILE_ROW_BYTES;
     for (uint32_t off = 0; off < len; off += TILE_ROW_BYTES) {
-        if (!dp_dma_read(s, row + (off / TILE_ROW_BYTES) * TILE_BYTES, buf + off,
+        if (!dp_dma_read(s, n, row + (off / TILE_ROW_BYTES) * TILE_BYTES, buf + off,
                          MIN(TILE_ROW_BYTES, len - off))) {
             return false;
         }
@@ -174,12 +270,12 @@ static uint32_t dp_band_bytes(uint32_t len)
 
 /*
  * fetches the leading tiles of band b of a tiled window into s->band in one read (split only where
- * dart pages end), instead of one read per 256 byte tile row
+ * pages end), instead of one read per 256 byte tile row
  */
-static bool dp_read_band(S5L8930DisplayPipeState *s, uint32_t addr, uint32_t stride, uint32_t b,
+static bool dp_read_band(S5L8930DisplayPipeState *s, int n, uint32_t addr, uint32_t stride, uint32_t b,
                          uint32_t len)
 {
-    return dp_dma_read(s, addr + b * stride, s->band, dp_band_bytes(len));
+    return dp_dma_read(s, n, addr + b * stride, s->band, dp_band_bytes(len));
 }
 
 /* gathers row r of the fetched band into the row scratch buffer */
@@ -223,8 +319,8 @@ static bool dp_draw_video(S5L8930DisplayPipeState *s, uint8_t *panel, int dst_st
     for (int i = 0; i < 9; i++) {
         m[i] = (int16_t)dp_reg(s, VID_MATRIX + 4 * i);
     }
-    dw = MIN(dw, N90_PANEL_WIDTH - MIN(dx, N90_PANEL_WIDTH));
-    dh = MIN(dh, N90_PANEL_HEIGHT - MIN(dy, N90_PANEL_HEIGHT));
+    dw = MIN(dw, s->panel_width - MIN(dx, s->panel_width));
+    dh = MIN(dh, s->panel_height - MIN(dy, s->panel_height));
     rows = g_malloc(3 * VID_MAX_WIDTH);
     row0 = rows;
     row1 = rows + VID_MAX_WIDTH;
@@ -241,19 +337,19 @@ static bool dp_draw_video(S5L8930DisplayPipeState *s, uint8_t *panel, int dst_st
         if (y0 != have0) {
             if (y0 == have1) {
                 memcpy(row0, row1, sw);
-            } else if (!dp_dma_read(s, luma + y0 * lpitch, row0, sw)) {
+            } else if (!dp_dma_read(s, VIDEO_PLANE, luma + y0 * lpitch, row0, sw)) {
                 goto unreadable;
             }
             have0 = y0;
         }
         if (y1 != have1) {
-            if (!dp_dma_read(s, luma + y1 * lpitch, row1, sw)) {
+            if (!dp_dma_read(s, VIDEO_PLANE, luma + y1 * lpitch, row1, sw)) {
                 goto unreadable;
             }
             have1 = y1;
         }
         if (cy != have_c) {
-            if (!dp_dma_read(s, chroma + cy * cpitch, crow, sw & ~1u)) {
+            if (!dp_dma_read(s, VIDEO_PLANE, chroma + cy * cpitch, crow, sw & ~1u)) {
                 goto unreadable;
             }
             have_c = cy;
@@ -282,44 +378,97 @@ unreadable:
     return true;
 }
 
+/* what an enabled window shows: the source, its pitch, and the panel area it covers */
+typedef struct WindowView {
+    uint32_t addr, stride;
+    uint32_t x, y, w, h;
+    unsigned bpp;
+    bool tiled;
+} WindowView;
+
 /*
- * draws window n into the composed panel (rows of dst_stride bytes). with blend set (the video plane
- * or a lower window is beneath) its premultiplied alpha lets that picture through. false if it is off
+ * moves the view to the window's origin inside its surface and reports what the s5l8950 can do to a window
+ * and this model cannot yet
  */
-static bool dp_draw_window(S5L8930DisplayPipeState *s, int n, uint8_t *panel, int dst_stride, bool blend)
+static void dp_a6_apply_source(S5L8930DisplayPipeState *s, int n, WindowView *v)
+{
+    hwaddr base = WIN_BASE(n);
+    uint32_t origin = dp_reg(s, base + A6_WIN_ORIGIN);
+    uint32_t ox = origin >> 16, oy = origin & 0xffff;
+    uint32_t sx = dp_reg(s, base + A6_WIN_SCALE_X), sy = dp_reg(s, base + A6_WIN_SCALE_Y);
+
+    if (v->tiled) {
+        if (ox || oy % TILE_ROWS) {
+            qemu_log_mask(LOG_UNIMP, "s5l8930-displaypipe: window %d tiled origin %u,%u\n", n, ox, oy);
+        }
+        v->addr += oy / TILE_ROWS * v->stride;
+    } else {
+        v->addr += oy * v->stride + ox * v->bpp;
+    }
+    if ((sx && sx != A6_WIN_SCALE_ONE) || (sy && sy != A6_WIN_SCALE_ONE)) {
+        qemu_log_mask(LOG_UNIMP, "s5l8930-displaypipe: window %d scaled by 0x%x, 0x%x\n", n, sx, sy);
+    }
+    if (dp_reg(s, base + WIN_CTRL) & A6_WIN_FLIP_Y) {
+        qemu_log_mask(LOG_UNIMP, "s5l8930-displaypipe: window %d is flipped\n", n);
+    }
+}
+
+/* false when the window is off, empty, or in a format the model does not know */
+static bool dp_window_view(S5L8930DisplayPipeState *s, int n, WindowView *v)
 {
     hwaddr base = WIN_BASE(n);
     uint32_t ctrl = dp_reg(s, base + WIN_CTRL);
     uint32_t fmt = (ctrl >> WIN_FMT_SHIFT) & WIN_FMT_MASK;
-    uint32_t addr = dp_reg(s, base + WIN_ADDR);
-    uint32_t stride = dp_reg(s, base + WIN_STRIDE) & ~0x3fu;
-    uint32_t start = dp_reg(s, base + WIN_START);
-    uint32_t end = dp_reg(s, base + WIN_END);
-    uint32_t x0 = WIN_X(start), y0 = WIN_Y(start);
-    uint32_t x1 = MIN(WIN_X(end), N90_PANEL_WIDTH), y1 = MIN(WIN_Y(end), N90_PANEL_HEIGHT);
-    unsigned bpp = fmt == WIN_FMT_RGB565 ? 2 : 4;
-    bool tiled = !(ctrl & WIN_LINEAR);
-    uint32_t band_rows = 0, band_y = UINT32_MAX;
-    uint8_t *dst;
-    uint32_t w, h;
+    uint32_t start = dp_start(s, n), end = dp_end(s, n);
+    uint32_t x1 = MIN(dp_coord_x(s, end), s->panel_width), y1 = MIN(dp_coord_y(s, end), s->panel_height);
 
-    if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n)) || x1 <= x0 || y1 <= y0) {
+    v->x = dp_coord_x(s, start);
+    v->y = dp_coord_y(s, start);
+    if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n)) || x1 <= v->x || y1 <= v->y) {
         return false;
     }
     if (fmt != WIN_FMT_XRGB && fmt != WIN_FMT_RGB565) {
         qemu_log_mask(LOG_UNIMP, "s5l8930-displaypipe: window %d format %u\n", n, fmt);
         return false;
     }
-    /* the source rows start at the window's own origin; only the panel position moves */
-    w = x1 - x0;
-    h = y1 - y0;
-    dst = panel + y0 * dst_stride + x0 * 4;
+    v->w = x1 - v->x;
+    v->h = y1 - v->y;
+    v->bpp = fmt == WIN_FMT_RGB565 ? 2 : 4;
+    v->tiled = !(ctrl & WIN_LINEAR);
+    v->addr = dp_reg(s, base + WIN_ADDR);
     /* a pitch too small for the row would make rows overlap; read them as packed instead */
-    if (tiled && stride < DIV_ROUND_UP(w * bpp, TILE_ROW_BYTES) * TILE_BYTES) {
-        stride = DIV_ROUND_UP(w * bpp, TILE_ROW_BYTES) * TILE_BYTES;
-    } else if (!tiled && stride < w * bpp) {
-        stride = w * bpp;
+    v->stride = MAX(dp_reg(s, base + WIN_STRIDE) & ~0x3fu,
+                    v->tiled ? dp_band_bytes(v->w * v->bpp) : v->w * v->bpp);
+    if (s->s5l8950) {
+        dp_a6_apply_source(s, n, v);
     }
+    return true;
+}
+
+/*
+ * draws window n into the composed panel (rows of dst_stride bytes). with blend set (the video plane
+ * or a lower window is beneath) its premultiplied alpha lets that picture through. false if it is off
+ */
+static bool dp_draw_window(S5L8930DisplayPipeState *s, int n, uint8_t *panel, int dst_stride, bool blend)
+{
+    WindowView v;
+    uint32_t band_rows = 0, band_y = UINT32_MAX;
+    uint32_t addr, stride, w, h;
+    unsigned bpp;
+    bool tiled;
+    uint8_t *dst;
+
+    if (!dp_window_view(s, n, &v)) {
+        return false;
+    }
+    addr = v.addr;
+    stride = v.stride;
+    w = v.w;
+    h = v.h;
+    bpp = v.bpp;
+    tiled = v.tiled;
+    /* the source rows start at the window's own origin; only the panel position moves */
+    dst = panel + v.y * dst_stride + v.x * 4;
     for (uint32_t y = 0; y < h; y++) {
         uint32_t *out = (uint32_t *)(dst + y * dst_stride);
         const uint8_t *src = s->scratch;
@@ -327,11 +476,11 @@ static bool dp_draw_window(S5L8930DisplayPipeState *s, int n, uint8_t *panel, in
         if (tiled && y / TILE_ROWS != band_y) {
             /* a band that cannot be fetched whole (unmapped tail) falls back to row by row reads */
             band_y = y / TILE_ROWS;
-            band_rows = dp_read_band(s, addr, stride, band_y, w * bpp) ? TILE_ROWS : 0;
+            band_rows = dp_read_band(s, n, addr, stride, band_y, w * bpp) ? TILE_ROWS : 0;
         }
         if (band_rows) {
             src = dp_band_row(s, y % TILE_ROWS, w * bpp);
-        } else if (!dp_read_row(s, addr, stride, tiled, y, s->scratch, w * bpp)) {
+        } else if (!dp_read_row(s, n, addr, stride, tiled, y, s->scratch, w * bpp)) {
             qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-displaypipe: window %d row %u of 0x%08x unreadable\n",
                           n, y, addr);
             return true;
@@ -452,12 +601,15 @@ static void dp_count_present(S5L8930DisplayPipeState *s)
 /* composes the panel from the video plane and the windows into s->panel */
 static void dp_compose_panel(S5L8930DisplayPipeState *s)
 {
-    int stride = N90_PANEL_WIDTH * 4;
+    int stride = s->panel_width * 4;
     bool under;
 
-    memset(s->panel, 0, (size_t)N90_PANEL_HEIGHT * stride);
+    memset(s->panel, 0, (size_t)s->panel_height * stride);
+    if (s->s5l8950 && (dp_reg(s, VID_CTRL) & VID_CTRL_ON)) {
+        qemu_log_mask(LOG_UNIMP, "s5l8930-displaypipe: the s5l8950's video plane is not drawn\n");
+    }
     /* each layer blends over whatever is already drawn beneath it, bottom up */
-    under = dp_draw_video(s, (uint8_t *)s->panel, stride);
+    under = !s->s5l8950 && dp_draw_video(s, (uint8_t *)s->panel, stride);
     for (int n = 0; n < NUM_WINDOWS; n++) {
         under |= dp_draw_window(s, n, (uint8_t *)s->panel, stride, under);
     }
@@ -472,7 +624,7 @@ static void dp_present(S5L8930DisplayPipeState *s)
     DisplaySurface *ds = qemu_console_surface(s->con);
     DisplaySurface *target;
     int stride, out_w, out_h, first = -1, last = -1;
-    int row_bytes = N90_PANEL_WIDTH * 4;
+    int row_bytes = s->panel_width * 4;
     int64_t t0 = g_get_monotonic_time();
     bool full;
 
@@ -500,9 +652,9 @@ static void dp_present(S5L8930DisplayPipeState *s)
     s->picture_changed = false;
     dp_compose_panel(s);
     stride = surface_stride(target);
-    for (int y = 0; y < N90_PANEL_HEIGHT; y++) {
+    for (int y = 0; y < (int)s->panel_height; y++) {
         uint8_t *dst = surface_data(target) + (s->screen_y + y) * stride + s->screen_x * 4;
-        const uint32_t *src = s->panel + (size_t)y * N90_PANEL_WIDTH;
+        const uint32_t *src = s->panel + (size_t)y * s->panel_width;
 
         if (full || memcmp(dst, src, row_bytes)) {
             memcpy(dst, src, row_bytes);
@@ -525,10 +677,10 @@ static void dp_present(S5L8930DisplayPipeState *s)
         }
     } else if (first >= 0) {
         if (s->rotation) {
-            dp_rotate_rect(s, target, ds, s->screen_x, s->screen_y + first, N90_PANEL_WIDTH,
+            dp_rotate_rect(s, target, ds, s->screen_x, s->screen_y + first, s->panel_width,
                            last - first + 1);
         } else {
-            qemu_console_update(s->con, s->screen_x, s->screen_y + first, N90_PANEL_WIDTH,
+            qemu_console_update(s->con, s->screen_x, s->screen_y + first, s->panel_width,
                                 last - first + 1);
         }
     } else {
@@ -538,16 +690,16 @@ static void dp_present(S5L8930DisplayPipeState *s)
 }
 
 /* adds the dram pages behind len bytes at device address dva to the run list; false when untrackable */
-static bool dp_add_span(S5L8930DisplayPipeState *s, uint32_t dva, uint64_t len)
+static bool dp_add_span(S5L8930DisplayPipeState *s, int n, uint32_t dva, uint64_t len)
 {
     hwaddr base = s->dram->addr, size = memory_region_size(s->dram);
     uint64_t end = (uint64_t)dva + len;
 
     for (uint64_t page = dva & ~(uint64_t)(S5L8930_DART_PAGE_SIZE - 1); page < end;
          page += S5L8930_DART_PAGE_SIZE) {
-        hwaddr pa = page;
+        hwaddr pa;
 
-        if (s->dart && !s5l8930_dart_translate(s->dart, s->dart_sid, page, &pa)) {
+        if (page > UINT32_MAX || !dp_translate(s, n, page, &pa)) {
             return false;
         }
         if (pa < base || pa - base >= size) {
@@ -572,40 +724,25 @@ static bool dp_collect_runs(S5L8930DisplayPipeState *s)
 {
     s->n_runs = 0;
     for (int n = 0; n < NUM_WINDOWS; n++) {
-        hwaddr base = WIN_BASE(n);
-        uint32_t ctrl = dp_reg(s, base + WIN_CTRL);
-        uint32_t fmt = (ctrl >> WIN_FMT_SHIFT) & WIN_FMT_MASK;
-        uint32_t stride = dp_reg(s, base + WIN_STRIDE) & ~0x3fu;
-        uint32_t start = dp_reg(s, base + WIN_START), end = dp_reg(s, base + WIN_END);
-        uint32_t x1 = MIN(WIN_X(end), N90_PANEL_WIDTH), y1 = MIN(WIN_Y(end), N90_PANEL_HEIGHT);
-        uint32_t w, h, bpp = fmt == WIN_FMT_RGB565 ? 2 : 4;
-        bool tiled = !(ctrl & WIN_LINEAR);
+        WindowView v;
         uint64_t len;
 
-        if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n)) || x1 <= WIN_X(start) || y1 <= WIN_Y(start)) {
+        if (!dp_window_view(s, n, &v)) {
             continue;
         }
-        /* the same extent dp_draw_window reads, with its pitch fix ups */
-        w = x1 - WIN_X(start);
-        h = y1 - WIN_Y(start);
-        if (tiled) {
-            stride = MAX(stride, dp_band_bytes(w * bpp));
-            len = (uint64_t)stride * DIV_ROUND_UP(h, TILE_ROWS);
-        } else {
-            stride = MAX(stride, w * bpp);
-            len = (uint64_t)stride * (h - 1) + w * bpp;
-        }
-        if (!dp_add_span(s, dp_reg(s, base + WIN_ADDR), len)) {
+        len = v.tiled ? (uint64_t)v.stride * DIV_ROUND_UP(v.h, TILE_ROWS)
+                      : (uint64_t)v.stride * (v.h - 1) + v.w * v.bpp;
+        if (!dp_add_span(s, n, v.addr, len)) {
             return false;
         }
     }
-    if ((dp_reg(s, VID_CTRL) & VID_CTRL_ON) && dp_reg(s, VID_LUMA) && dp_reg(s, VID_CHROMA)) {
+    if (!s->s5l8950 && (dp_reg(s, VID_CTRL) & VID_CTRL_ON) && dp_reg(s, VID_LUMA) && dp_reg(s, VID_CHROMA)) {
         uint32_t sh = VID_H(dp_reg(s, VID_SRC_SIZE));
         uint64_t lpitch = dp_reg(s, VID_LUMA_PITCH) & VID_PITCH_MASK;
         uint64_t cpitch = dp_reg(s, VID_CHROMA_PITCH) & VID_PITCH_MASK;
 
-        if (!dp_add_span(s, dp_reg(s, VID_LUMA), MAX(lpitch, VID_W(dp_reg(s, VID_SRC_SIZE))) * sh) ||
-            !dp_add_span(s, dp_reg(s, VID_CHROMA), MAX(cpitch, VID_W(dp_reg(s, VID_SRC_SIZE))) *
+        if (!dp_add_span(s, VIDEO_PLANE, dp_reg(s, VID_LUMA), MAX(lpitch, VID_W(dp_reg(s, VID_SRC_SIZE))) * sh) ||
+            !dp_add_span(s, VIDEO_PLANE, dp_reg(s, VID_CHROMA), MAX(cpitch, VID_W(dp_reg(s, VID_SRC_SIZE))) *
                          DIV_ROUND_UP(sh, 2))) {
             return false;
         }
@@ -707,9 +844,9 @@ static const GraphicHwOps dp_gfx_ops = {
 void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *pixels, int width,
                                    int height, int screen_x, int screen_y)
 {
-    assert(width >= N90_PANEL_WIDTH && height >= N90_PANEL_HEIGHT);
-    assert(screen_x >= 0 && screen_x + N90_PANEL_WIDTH <= width);
-    assert(screen_y >= 0 && screen_y + N90_PANEL_HEIGHT <= height);
+    assert(width >= (int)s->panel_width && height >= (int)s->panel_height);
+    assert(screen_x >= 0 && screen_x + (int)s->panel_width <= width);
+    assert(screen_y >= 0 && screen_y + (int)s->panel_height <= height);
     s->frame = pixels;
     s->frame_width = width;
     s->frame_height = height;
@@ -730,6 +867,8 @@ void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *p
  * is write one to clear. bit 0 is the vertical blank.
  */
 #define DP_INT_STATUS     0x102c
+/* the s5l8950's line follows this mask */
+#define DP_INT_MASK       0x1028
 #define DP_INT_VBLANK     (1u << 0)
 
 /*
@@ -750,10 +889,21 @@ void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *p
 #define DP_INT_FIFO_DONE  (1u << 8)
 #define DP_FIFO_OP_WRITE  1
 
+/* s5l8950: clcd interrupt mask and write one to clear status. the driver waits for bits 0 and 2 (0x80e60b20) */
+#define A6_CLCD_INT_MASK   0x64
+#define A6_CLCD_INT_STATUS 0x68
+#define A6_CLCD_INT_BLANK  ((1u << 0) | (1u << 2))
+
 static void dp_update_irq(S5L8930DisplayPipeState *s)
 {
     bool level = s->regs[DP_INT_STATUS / 4] != 0;
 
+    if (s->s5l8950) {
+        qemu_set_irq(s->irq[0], (s->regs[DP_INT_STATUS / 4] & s->regs[DP_INT_MASK / 4]) != 0);
+        qemu_set_irq(s->irq[1], (s->clcd_regs[A6_CLCD_INT_STATUS / 4] &
+                                 s->clcd_regs[A6_CLCD_INT_MASK / 4]) != 0);
+        return;
+    }
     for (int i = 0; i < 2; i++) {
         if (s->vblank_lines & (1u << i)) {
             qemu_set_irq(s->irq[i], level);
@@ -832,6 +982,9 @@ static void dp_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
     }
     s->regs[offset / 4] = value;
     s->picture_changed = true;
+    if (offset == DP_INT_MASK) {
+        dp_update_irq(s);
+    }
 }
 
 static const MemoryRegionOps dp_ops = {
@@ -875,8 +1028,17 @@ static uint64_t clcd_read(void *opaque, hwaddr offset, unsigned size)
 
 static void clcd_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
 {
+    S5L8930DisplayPipeState *s = opaque;
+
     dp_trace("clcd", true, offset, value);
-    S5L8930_DISPLAYPIPE(opaque)->clcd_regs[offset / 4] = value;
+    if (s->s5l8950 && offset == A6_CLCD_INT_STATUS) {
+        s->clcd_regs[offset / 4] &= ~value;
+    } else {
+        s->clcd_regs[offset / 4] = value;
+    }
+    if (s->s5l8950) {
+        dp_update_irq(s);
+    }
 }
 
 static const MemoryRegionOps clcd_ops = {
@@ -894,6 +1056,9 @@ static void dp_vblank_tick(void *opaque)
     S5L8930DisplayPipeState *s = opaque;
 
     s->regs[DP_INT_STATUS / 4] |= DP_INT_VBLANK;
+    if (s->s5l8950 && (s->clcd_regs[CLCD_VIDCON / 4] & CLCD_VIDCON_EN)) {
+        s->clcd_regs[A6_CLCD_INT_STATUS / 4] |= A6_CLCD_INT_BLANK;
+    }
     if (s->fifo_commit) {
         /* the packet latches on the blank, so completion shows up together with the blank bit: the ios isr
          * acknowledges only the bit it enabled and leaves this one for its work handler to read */
@@ -919,20 +1084,21 @@ static void dp_vblank_tick(void *opaque)
 
 static void dp_apply_boot_fb(S5L8930DisplayPipeState *s)
 {
-    hwaddr base = WIN_BASE(WIN_BOOT);
+    int n = s->s5l8950 ? A6_WIN_BOOT : WIN_BOOT;
+    hwaddr base = WIN_BASE(n);
 
     if (!s->boot_fb_stride) {
         return;
     }
     s->regs[(base + WIN_ADDR) / 4] = s->boot_fb_addr;
     s->regs[(base + WIN_STRIDE) / 4] = s->boot_fb_stride;
-    s->regs[(base + WIN_START) / 4] = 0;
-    s->regs[(base + WIN_END) / 4] = (s->boot_fb_width << 16) | s->boot_fb_height;
+    s->regs[(base + (s->s5l8950 ? A6_WIN_START : WIN_START)) / 4] = 0;
+    s->regs[(base + (s->s5l8950 ? A6_WIN_END : WIN_END)) / 4] = (s->boot_fb_width << 16) | s->boot_fb_height;
     s->regs[(base + WIN_CTRL) / 4] = WIN_LINEAR | (WIN_FMT_XRGB << WIN_FMT_SHIFT);
-    s->regs[DP_LAYER_ENABLE / 4] |= DP_LAYER_WIN(WIN_BOOT);
+    s->regs[DP_LAYER_ENABLE / 4] |= DP_LAYER_WIN(n);
     if (s->clcd_handoff) {
         s->clcd_regs[CLCD_VIDCON / 4] |= CLCD_VIDCON_EN;
-        s->clcd_regs[CLCD_VIDTCON2 / 4] = ((N90_PANEL_WIDTH - 1) << 16) | (N90_PANEL_HEIGHT - 1);
+        s->clcd_regs[CLCD_VIDTCON2 / 4] = ((s->panel_width - 1) << 16) | (s->panel_height - 1);
     }
 }
 
@@ -966,13 +1132,22 @@ static void dp_realize(DeviceState *dev, Error **errp)
 {
     S5L8930DisplayPipeState *s = S5L8930_DISPLAYPIPE(dev);
 
-    s->scratch = g_malloc(N90_PANEL_WIDTH * 4);
-    s->band = g_malloc(dp_band_bytes(N90_PANEL_WIDTH * 4));
-    s->panel = g_new0(uint32_t, (size_t)N90_PANEL_WIDTH * N90_PANEL_HEIGHT);
+    if (!s->panel_width || !s->panel_height || s->panel_width > S5L8930_DISPLAYPIPE_MAX_SIDE ||
+        s->panel_height > S5L8930_DISPLAYPIPE_MAX_SIDE) {
+        error_setg(errp, "s5l8930-displaypipe: panel size %ux%u", s->panel_width, s->panel_height);
+        return;
+    }
+    if (s->s5l8950 && !s->dram) {
+        error_setg(errp, "s5l8930-displaypipe: the s5l8950's pipe needs the dram link");
+        return;
+    }
+    s->scratch = g_malloc(s->panel_width * 4);
+    s->band = g_malloc(dp_band_bytes(s->panel_width * 4));
+    s->panel = g_new0(uint32_t, (size_t)s->panel_width * s->panel_height);
     if (!s->frame_width) {
         /* until a device frame is set the console is just the panel */
-        s->frame_width = N90_PANEL_WIDTH;
-        s->frame_height = N90_PANEL_HEIGHT;
+        s->frame_width = s->panel_width;
+        s->frame_height = s->panel_height;
     }
     if (s->dram && s->vblank_present) {
         /* display writes to dram are logged so an unchanged picture is not composed again */
@@ -1024,21 +1199,19 @@ static char *dp_get_scanout(Object *obj, Error **errp)
         uint32_t ctrl = dp_reg(s, base + WIN_CTRL);
         uint32_t addr = dp_reg(s, base + WIN_ADDR);
         uint32_t stride = dp_reg(s, base + WIN_STRIDE) & ~0x3fu;
-        uint32_t end = dp_reg(s, base + WIN_END);
+        uint32_t end = dp_end(s, n), end_y = dp_coord_y(s, end);
         bool tiled = !(ctrl & WIN_LINEAR);
-        uint32_t len = tiled ? stride * DIV_ROUND_UP(WIN_Y(end), TILE_ROWS) : stride * WIN_Y(end);
+        uint32_t len = tiled ? stride * DIV_ROUND_UP(end_y, TILE_ROWS) : stride * end_y;
         hwaddr run_start = 0, run_end = 0, pa;
 
         if (!(dp_reg(s, DP_LAYER_ENABLE) & DP_LAYER_WIN(n))) {
             continue;
         }
         g_string_append_printf(out, "win%d dva 0x%08x stride 0x%x size %ux%u fmt %u%s pa", n, addr,
-                               stride, WIN_X(end), WIN_Y(end),
+                               stride, dp_coord_x(s, end), end_y,
                                (ctrl >> WIN_FMT_SHIFT) & WIN_FMT_MASK, tiled ? " tiled" : "");
         for (uint32_t off = 0; off < len; off += 0x1000 - ((addr + off) & 0xfff)) {
-            if (!s->dart) {
-                pa = addr + off;
-            } else if (!s5l8930_dart_translate(s->dart, s->dart_sid, addr + off, &pa)) {
+            if (!dp_translate(s, n, addr + off, &pa)) {
                 break;
             }
             if (pa != run_end) {
@@ -1090,6 +1263,9 @@ static void dp_init(Object *obj)
 }
 
 static const Property dp_properties[] = {
+    DEFINE_PROP_UINT32("panel-width", S5L8930DisplayPipeState, panel_width, N90_PANEL_WIDTH),
+    DEFINE_PROP_UINT32("panel-height", S5L8930DisplayPipeState, panel_height, N90_PANEL_HEIGHT),
+    DEFINE_PROP_BOOL("s5l8950", S5L8930DisplayPipeState, s5l8950, false),
     DEFINE_PROP_UINT32("vblank-hz", S5L8930DisplayPipeState, vblank_hz, 60),
     DEFINE_PROP_UINT32("vblank-lines", S5L8930DisplayPipeState, vblank_lines, 3),
     DEFINE_PROP_BOOL("clcd-handoff", S5L8930DisplayPipeState, clcd_handoff, true),

@@ -14,9 +14,11 @@
 #include "qemu/units.h"
 #include "hw/arm/fourscore-bundle.h"
 #include "hw/arm/machines-qom.h"
+#include "hw/arm/s5l8950/lm3534.h"
 #include "hw/arm/s5l8950/pmu-d1972.h"
 #include "hw/arm/s5l8950/s5l8950.h"
 #include "hw/core/boards.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/i2c/i2c.h"
 #include "system/block-backend.h"
@@ -30,6 +32,7 @@
 #define N42_PANEL_HEIGHT    1136
 
 #define N42_PMU_ADDR        0x74
+#define N42_BACKLIGHT_ADDR  0x63
 /* soc gpio pins, port * 8 + pin: the interrupt of the pmu, and the line that feeds its watchdog */
 #define N42_PIN_PMU_IRQ     6
 #define N42_PIN_KEEPACT     19
@@ -88,19 +91,26 @@ static void fourscore_n42_init(MachineState *machine)
     if (dinfo) {
         qdev_prop_set_drive_err(DEVICE(m->soc), "nand-drive", blk_by_legacy_dinfo(dinfo), &error_fatal);
     }
+    qdev_prop_set_uint32(DEVICE(m->soc), "panel-width", N42_PANEL_WIDTH);
+    qdev_prop_set_uint32(DEVICE(m->soc), "panel-height", N42_PANEL_HEIGHT);
     qdev_realize(DEVICE(m->soc), NULL, &error_fatal);
     n42_connect_pmu(m->soc);
+    i2c_slave_create_simple(m->soc->i2c[0].bus, TYPE_LM3534, N42_BACKLIGHT_ADDR);
 
-    /* qtest drives registers directly and never executes guest code */
-    if (qtest_enabled()) {
-        return;
-    }
     if (!m->boot_bundle) {
+        /* qtest drives registers directly and never executes guest code */
+        if (qtest_enabled()) {
+            return;
+        }
         error_report("fourscore-n42: pass boot-bundle=<file>");
         exit(EXIT_FAILURE);
     }
     fourscore_bundle_load(m->boot_bundle, S5L8950_DRAM_BASE, N42_DRAM_SIZE, N42_PANEL_WIDTH,
                           N42_PANEL_HEIGHT, &m->bundle, &error_fatal);
+    if (m->bundle.fb_width) {
+        s5l8930_displaypipe_set_boot_fb(&m->soc->displaypipe, m->bundle.fb_base, m->bundle.fb_width,
+                                        m->bundle.fb_height, m->bundle.fb_stride);
+    }
     qemu_register_reset(n42_cpu_reset, m);
 }
 

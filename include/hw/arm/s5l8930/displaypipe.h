@@ -31,7 +31,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930DisplayPipeState, S5L8930_DISPLAYPIPE)
 /* physically contiguous pieces of the scanout tracked for writes; more pieces than this just compose */
 #define S5L8930_DISPLAYPIPE_MAX_RUNS 64
 
-/* the iphone 4 retina panel */
+/* the largest panel side accepted, what the corner fields of the s5l8930 can name */
+#define S5L8930_DISPLAYPIPE_MAX_SIDE 2047
+
+/* the iphone 4 retina panel, the default size */
 #define N90_PANEL_WIDTH   640
 #define N90_PANEL_HEIGHT  960
 
@@ -41,6 +44,9 @@ struct S5L8930DisplayPipeState {
     MemoryRegion iomem;
     MemoryRegion clcd_iomem;
     QemuConsole *con;
+    uint32_t panel_width, panel_height;
+    /* the iphone 5's version of the pipe, see the top of displaypipe.c */
+    bool s5l8950;
     /* line 0 is the pipe interrupt (42), line 1 the clcd one (41) */
     qemu_irq irq[2];
     QEMUTimer *vblank_timer;
@@ -136,7 +142,7 @@ void s5l8930_displaypipe_set_panel_notify(S5L8930DisplayPipeState *s, void (*fn)
                                           void *opaque);
 
 /*
- * the panel as last composed: upright, N90_PANEL_WIDTH x N90_PANEL_HEIGHT xrgb8888. rotation gets
+ * the panel as last composed: upright, panel_width x panel_height xrgb8888. rotation gets
  * the clockwise turn the window shows it at. only valid while the bql is held
  */
 const uint32_t *s5l8930_displaypipe_panel(S5L8930DisplayPipeState *s, uint32_t *rotation);

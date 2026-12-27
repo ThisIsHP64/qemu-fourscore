@@ -9,6 +9,7 @@
 
 #include "hw/core/qdev.h"
 #include "hw/arm/s5l8930/cdma.h"
+#include "hw/arm/s5l8930/displaypipe.h"
 #include "hw/arm/s5l8930/iotrace.h"
 #include "hw/arm/s5l8930/spi.h"
 #include "hw/arm/s5l8950/aic.h"
@@ -16,6 +17,7 @@
 #include "hw/arm/s5l8950/i2c.h"
 #include "hw/arm/s5l8950/iop.h"
 #include "hw/arm/s5l8950/pmgr.h"
+#include "hw/arm/s5l8950/regs.h"
 #include "qom/object.h"
 #include "target/arm/cpu.h"
 
@@ -65,6 +67,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8950State, S5L8950)
 #define S5L8950_GPIO_IRQ        119
 #define S5L8950_GPIO_GROUPS     8
 
+/* the panel's timing block (clcd), a dither window beside it, and the pipe that composes and scans out */
+#define S5L8950_CLCD_BASE       0x39200000
+#define S5L8950_CLCD_IRQ        42
+#define S5L8950_CLCD_WINDOW_BASE 0x39300000
+#define S5L8950_DISPLAYPIPE_BASE 0x3a100000
+#define S5L8950_DISPLAYPIPE_IRQ 43
+
+#define S5L8950_DSIM_BASE       0x39500000
+#define S5L8950_DSIM_IRQ        41
+#define S5L8950_DSIM_PHY_BASE   0x3f110000
+
+/* carries backlight levels. its transfers start with bit 0 of the words at 0x10, 0x20, and 0x40 */
+#define S5L8950_DWI_BASE        0x3f700000
+#define S5L8950_DWI_GO          ((1u << (0x10 / 4)) | (1u << (0x20 / 4)) | (1u << (0x40 / 4)))
+
 struct S5L8950State {
     DeviceState parent_obj;
 
@@ -77,6 +94,10 @@ struct S5L8950State {
     S5L8950FMIState fmi;
     S5L8930SPIState spi[S5L8950_NUM_SPI];
     S5L8950I2CState i2c[S5L8950_NUM_I2C];
+    S5L8930DisplayPipeState displaypipe;
+    S5L8950RegsState clcd_window;
+    S5L8950RegsState dsim_phy;
+    S5L8950RegsState dwi;
     DeviceState *gpio;
 
     MemoryRegion *dram;

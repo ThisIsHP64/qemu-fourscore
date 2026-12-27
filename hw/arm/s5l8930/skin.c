@@ -190,12 +190,12 @@ void fourscore_skin_remote_touch(FourscoreSkinState *s, bool touching, int x, in
             return;
         }
         s->remote_touching = true;
-        multitouch_n1_move(s->touch, skin_remote_axis(x, N90_PANEL_WIDTH),
-                           skin_remote_axis(y, N90_PANEL_HEIGHT));
+        multitouch_n1_move(s->touch, skin_remote_axis(x, s->display->panel_width),
+                           skin_remote_axis(y, s->display->panel_height));
         multitouch_n1_press(s->touch, true);
     } else {
-        multitouch_n1_move(s->touch, skin_remote_axis(x, N90_PANEL_WIDTH),
-                           skin_remote_axis(y, N90_PANEL_HEIGHT));
+        multitouch_n1_move(s->touch, skin_remote_axis(x, s->display->panel_width),
+                           skin_remote_axis(y, s->display->panel_height));
     }
     multitouch_n1_sync(s->touch);
 }
@@ -327,12 +327,17 @@ static void skin_realize(DeviceState *dev, Error **errp)
 {
     FourscoreSkinState *s = FOURSCORE_SKIN(dev);
 
+    if (!s->display) {
+        error_setg(errp, "fourscore-skin: display link must be set");
+        return;
+    }
     if (s->layout_path && *s->layout_path) {
-        if (!skin_layout_load(&s->layout, s->layout_path, N90_PANEL_WIDTH, N90_PANEL_HEIGHT, errp)) {
+        if (!skin_layout_load(&s->layout, s->layout_path, s->display->panel_width,
+                              s->display->panel_height, errp)) {
             return;
         }
     } else {
-        skin_layout_bare(&s->layout, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+        skin_layout_bare(&s->layout, s->display->panel_width, s->display->panel_height);
     }
     s->handler = qemu_input_handler_register(dev, &skin_input_handler);
     /* the frame starts upright; this also hands the pose to the display and accelerometer */

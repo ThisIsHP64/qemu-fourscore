@@ -45,7 +45,6 @@
 #define REMOTE_HANDSHAKE_MS 5000
 /* a page that stops reading is dropped instead of queueing pictures without end */
 #define REMOTE_OUT_LIMIT (8 * 1024 * 1024)
-#define REMOTE_PANEL_PIXELS ((size_t)N90_PANEL_WIDTH * N90_PANEL_HEIGHT)
 /* websocket close codes that tell the page why it was let go, so it stops retrying */
 #define REMOTE_CLOSE_BAD_CODE 4001
 #define REMOTE_CLOSE_REPLACED 4002
@@ -310,7 +309,7 @@ static RemoteAction client_message(RemoteClient *c, const uint8_t *p, size_t len
     FourscoreRemoteState *s = c->s;
     RemoteMsg m;
 
-    if (!remote_msg_parse(p, len, N90_PANEL_WIDTH, N90_PANEL_HEIGHT, &m)) {
+    if (!remote_msg_parse(p, len, s->display->panel_width, s->display->panel_height, &m)) {
         return RA_CLOSE;
     }
     switch (m.type) {
@@ -486,8 +485,14 @@ static void remote_jpeg_quiet(j_common_ptr cinfo)
 {
 }
 
+static size_t remote_panel_pixels(FourscoreRemoteState *s)
+{
+    return (size_t)s->display->panel_width * s->display->panel_height;
+}
+
 /* one picture message: websocket header, picture header and the jpeg; NULL when encoding failed */
-static GByteArray *remote_encode(const uint32_t *pixels, uint32_t rotation, int quality)
+static GByteArray *remote_encode(const uint32_t *pixels, uint32_t width, uint32_t height, uint32_t rotation,
+                                 int quality)
 {
     struct jpeg_compress_struct cinfo;
     RemoteJpegError err;
@@ -507,8 +512,8 @@ static GByteArray *remote_encode(const uint32_t *pixels, uint32_t rotation, int 
     }
     jpeg_create_compress(&cinfo);
     jpeg_mem_dest(&cinfo, &jpeg, &jpeg_len);
-    cinfo.image_width = N90_PANEL_WIDTH;
-    cinfo.image_height = N90_PANEL_HEIGHT;
+    cinfo.image_width = width;
+    cinfo.image_height = height;
     /* the panel is xrgb8888 words, which little endian memory holds as b, g, r, x */
     cinfo.input_components = 4;
     cinfo.in_color_space = JCS_EXT_BGRX;
@@ -517,14 +522,14 @@ static GByteArray *remote_encode(const uint32_t *pixels, uint32_t rotation, int 
     cinfo.dct_method = JDCT_IFAST;
     jpeg_start_compress(&cinfo, TRUE);
     while (cinfo.next_scanline < cinfo.image_height) {
-        JSAMPROW row = (JSAMPROW)(pixels + (size_t)cinfo.next_scanline * N90_PANEL_WIDTH);
+        JSAMPROW row = (JSAMPROW)(pixels + (size_t)cinfo.next_scanline * width);
 
         jpeg_write_scanlines(&cinfo, &row, 1);
     }
     jpeg_finish_compress(&cinfo);
     jpeg_destroy_compress(&cinfo);
 
-    remote_frame_header(head, rotation, N90_PANEL_WIDTH, N90_PANEL_HEIGHT);
+    remote_frame_header(head, rotation, width, height);
     ws_len = remote_ws_frame_header(ws, REMOTE_WS_OP_BINARY, sizeof(head) + jpeg_len);
     out = g_byte_array_sized_new(ws_len + sizeof(head) + jpeg_len);
     g_byte_array_append(out, ws, ws_len);
@@ -555,7 +560,8 @@ static void *remote_worker(void *opaque)
         qemu_mutex_unlock(&s->lock);
 
         /* job_pixels is left alone by the main loop while encoding is set */
-        out = remote_encode(s->job_pixels, rotation, s->quality);
+        out = remote_encode(s->job_pixels, s->display->panel_width, s->display->panel_height, rotation,
+                            s->quality);
 
         qemu_mutex_lock(&s->lock);
         s->encoding = false;
@@ -622,7 +628,7 @@ static void remote_try_send(FourscoreRemoteState *s)
         qemu_mutex_unlock(&s->lock);
         return;
     }
-    memcpy(s->job_pixels, panel, REMOTE_PANEL_PIXELS * sizeof(uint32_t));
+    memcpy(s->job_pixels, panel, remote_panel_pixels(s) * sizeof(uint32_t));
     s->job_rotation = rotation;
     s->job_gen = s->controller_gen;
     s->job_ready = true;
@@ -723,7 +729,7 @@ static void remote_realize(DeviceState *dev, Error **errp)
     qio_net_listener_set_client_func(s->listener, remote_accept, s, NULL);
 
     QLIST_INIT(&s->clients);
-    s->job_pixels = g_new0(uint32_t, REMOTE_PANEL_PIXELS);
+    s->job_pixels = g_new0(uint32_t, remote_panel_pixels(s));
     qemu_mutex_init(&s->lock);
     qemu_cond_init(&s->cond);
     s->done_bh = qemu_bh_new(remote_done, s);
