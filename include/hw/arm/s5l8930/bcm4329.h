@@ -8,8 +8,7 @@
 #define HW_ARM_S5L8930_BCM4329_H
 
 #include "hw/core/qdev.h"
-#include "net/net.h"
-#include "qemu/timer.h"
+#include "hw/arm/s5l8930/bcm-wlan-fw.h"
 #include "qom/object.h"
 
 #define TYPE_BCM4329 "bcm4329-sdio"
@@ -20,55 +19,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(BCM4329State, BCM4329)
 #define BCM4329_NUM_CORES  5
 #define BCM4329_CORE_WORDS (0x1000 / 4)
 #define BCM4329_CIS_SIZE   0x100
-/* the firmware's event bitmap (event_msgs iovar) covers events 0..127 */
-#define BCM4329_EVENT_MASK_LEN 16
-#define BCM4329_SSID_MAX   32
-
-/* where the emulated firmware's scan and join state machines stand */
-typedef enum BCM4329ScanState {
-    BCM4329_SCAN_IDLE,
-    BCM4329_SCAN_RUNNING,
-    BCM4329_SCAN_DONE,
-} BCM4329ScanState;
-
-typedef enum BCM4329LinkState {
-    BCM4329_LINK_DOWN,
-    BCM4329_LINK_JOINING,
-    BCM4329_LINK_UP,
-} BCM4329LinkState;
-
 struct BCM4329State {
     DeviceState parent_obj;
 
     qemu_irq card_irq;
-    MACAddr mac;
-    bool debug;
-    /* the one open access point the firmware sees while a netdev backs it */
-    char *ap_ssid;
-    /* iso 3166 code in the access point's 802.11d country element */
-    char *ap_country;
-    uint8_t ap_channel;
-
-    /* ethernet frames to and from the host side network backend */
-    NICState *nic;
-    NICConf conf;
-    QEMUBH *rx_flush_bh;
-
-    /* firmware state */
-    uint8_t event_mask[BCM4329_EVENT_MASK_LEN];
-    bool event_mask_set;
-    uint32_t infra;
-    uint32_t auth;
-    uint32_t wsec;
-    uint32_t wpa_auth;
-    uint32_t pm;
-    uint32_t scan_state;
-    uint32_t link_state;
-    /* the ssid the host last asked to join, kept for the failure path and get_ssid */
-    uint8_t join_ssid[BCM4329_SSID_MAX];
-    uint32_t join_ssid_len;
-    QEMUTimer *scan_timer;
-    QEMUTimer *join_timer;
+    BCMWLANFw fw;
 
     /* function 0: cccr bytes and the three function basic register blocks */
     uint8_t cccr[0x100];

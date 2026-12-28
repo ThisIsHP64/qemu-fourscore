@@ -2527,6 +2527,647 @@ static void test_sgx_bad_input(void)
     qtest_quit(qts);
 }
 
+/*
+ * wi-fi chip: usb transfers through the ehci's async schedule, with one queue head at address 0
+ */
+#define EHCI_CMD            (EHCI_BASE + 0x10)
+#define EHCI_ASYNC          (EHCI_BASE + 0x28)
+#define EHCI_CONFIGFLAG     (EHCI_BASE + 0x50)
+#define EHCI_PORTSC         (EHCI_BASE + 0x54 + 4 * 3)
+#define EHCI_CMD_RUN        0x1
+#define EHCI_CMD_ASYNC      0x20
+#define PORT_CONNECT        0x1
+#define PORT_ENABLED        0x4
+#define PORT_RESET          0x100
+#define PORT_POWER          0x1000
+#define USB_QH              (DRAM_BASE + 0x100000)
+#define USB_QTD(n)          (DRAM_BASE + 0x100100 + 0x40 * (n))
+#define USB_BUF(n)          (DRAM_BASE + 0x110000 + 0x4000 * (n))
+#define USB_BUF_SIZE        0x4000
+#define QTD_ACTIVE          0x80
+#define QTD_HALTED          0x40
+#define PID_OUT             0
+#define PID_IN              1
+#define PID_SETUP           2
+#define USB_STALL           (-1)
+#define USB_NAK             (-2)
+
+#define PIN_WLAN_READY      54
+#define PIN_WLAN_READY_IN   57
+#define PIN_WLAN_WAKE       200
+#define PMU_WLAN_RESET      0x72
+#define WLAN_EP_INTR        1
+#define WLAN_EP_IN          2
+#define WLAN_EP_OUT         3
+#define WLAN_VENDOR_IN      0xc1
+#define WLAN_CLASS_OUT      0x21
+#define WLAN_CLASS_IN       0xa1
+#define WLAN_FRAME_MAX      2048
+#define WLAN_CTL            0
+#define WLAN_INTR           1
+#define WLAN_DATA           2
+#define WLAN_NIC_ARGS       N42_ARGS " -net nic,model=bcm4334-usb,netdev=n0 -netdev socket,id=n0,fd=%d"
+#define WLC_SET_SSID        26
+#define WLC_GET_VAR         262
+#define WLC_SET_VAR         263
+#define EVT_ESCAN           69
+#define EVT_HDR             (4 + 14 + 10)
+#define EVT_MSG             48
+#define WLAN_SETTLE_NS      MS_TO_NS(500)
+
+static const uint8_t wlan_bssid[6] = { 0x02, 0x46, 0x53, 0x43, 0x00, 0xfe };
+static const uint8_t wlan_mac[6] = { 0x02, 0x46, 0x53, 0x43, 0x00, 0x01 };
+
+static void usb_qtd(QTestState *qts, unsigned n, bool last, unsigned pid, uint32_t buf, uint32_t len)
+{
+    uint32_t w[8] = {
+        last ? 1 : (uint32_t)USB_QTD(n + 1), 1, QTD_ACTIVE | pid << 8 | 3 << 10 | len << 16, buf,
+    };
+
+    for (int i = 1; i < 5; i++) {
+        w[3 + i] = (buf & ~0xfffu) + i * 0x1000;
+    }
+    for (int i = 0; i < 8; i++) {
+        qtest_writel(qts, USB_QTD(n) + 4 * i, w[i]);
+    }
+}
+
+/* runs the queued transfers. returns the bytes that transfer n did not move, or USB_STALL or USB_NAK */
+static int usb_run(QTestState *qts, unsigned ep, unsigned count, unsigned n)
+{
+    uint32_t max = ep == 0 || ep == WLAN_EP_INTR ? 64 : 512;
+    uint32_t token = 0;
+    int result = USB_NAK;
+
+    qtest_writel(qts, USB_QH, (uint32_t)USB_QH | 2);
+    qtest_writel(qts, USB_QH + 4, ep << 8 | 2 << 12 | 1 << 14 | 1 << 15 | max << 16);
+    qtest_writel(qts, USB_QH + 8, 1u << 30);
+    qtest_writel(qts, USB_QH + 12, 0);
+    qtest_writel(qts, USB_QH + 16, USB_QTD(0));
+    qtest_writel(qts, USB_QH + 20, 1);
+    qtest_writel(qts, USB_QH + 24, 0);
+    qtest_writel(qts, EHCI_ASYNC, USB_QH);
+    qtest_writel(qts, EHCI_CMD, EHCI_CMD_RUN | EHCI_CMD_ASYNC);
+    for (int i = 0; i < 20 && result == USB_NAK; i++) {
+        qtest_clock_step(qts, MS_TO_NS(1));
+        for (unsigned q = 0; q < count; q++) {
+            token = qtest_readl(qts, USB_QTD(q) + 8);
+            if (token & QTD_HALTED) {
+                result = USB_STALL;
+            }
+        }
+        if (result == USB_NAK && !(token & QTD_ACTIVE)) {
+            result = qtest_readl(qts, USB_QTD(n) + 8) >> 16 & 0x7fff;
+        }
+    }
+    qtest_writel(qts, EHCI_CMD, EHCI_CMD_RUN);
+    qtest_clock_step(qts, MS_TO_NS(2));
+    return result;
+}
+
+/* returns the length of the data stage, or an error */
+static int usb_control(QTestState *qts, uint8_t type, uint8_t request, uint16_t value, uint16_t index, void *data,
+                       uint16_t len)
+{
+    uint8_t setup[8] = { type, request };
+    bool in = type & 0x80;
+    unsigned n = 0;
+    int left;
+
+    stw_le_p(setup + 2, value);
+    stw_le_p(setup + 4, index);
+    stw_le_p(setup + 6, len);
+    qtest_memwrite(qts, USB_BUF(0), setup, sizeof(setup));
+    usb_qtd(qts, n++, false, PID_SETUP, USB_BUF(0), sizeof(setup));
+    if (len) {
+        if (!in) {
+            qtest_memwrite(qts, USB_BUF(1), data, len);
+        }
+        usb_qtd(qts, n++, false, in ? PID_IN : PID_OUT, USB_BUF(1), len);
+    }
+    usb_qtd(qts, n++, true, in ? PID_OUT : PID_IN, USB_BUF(2), 0);
+    left = usb_run(qts, 0, n, len ? 1 : 0);
+    if (left < 0) {
+        return left;
+    }
+    if (in && len) {
+        qtest_memread(qts, USB_BUF(1), data, len - left);
+    }
+    return len - left;
+}
+
+static int usb_in(QTestState *qts, unsigned ep, void *data, uint32_t size)
+{
+    int left;
+
+    usb_qtd(qts, 0, true, PID_IN, USB_BUF(1), size);
+    left = usb_run(qts, ep, 1, 0);
+    if (left < 0) {
+        return left;
+    }
+    qtest_memread(qts, USB_BUF(1), data, size - left);
+    return size - left;
+}
+
+static void usb_out(QTestState *qts, unsigned ep, const void *data, uint32_t len)
+{
+    qtest_memwrite(qts, USB_BUF(1), data, len);
+    usb_qtd(qts, 0, true, PID_OUT, USB_BUF(1), len);
+    g_assert_cmpint(usb_run(qts, ep, 1, 0), ==, 0);
+}
+
+static bool wlan_ready(QTestState *qts)
+{
+    return qtest_readl(qts, GPIO_PIN(PIN_WLAN_READY_IN)) & 1;
+}
+
+static bool wlan_attached(QTestState *qts)
+{
+    return qtest_readl(qts, EHCI_PORTSC) & PORT_CONNECT;
+}
+
+static void wlan_lines(QTestState *qts, bool reset, bool ready)
+{
+    pmu_write(qts, PMU_WLAN_RESET, reset ? 0 : 2);
+    qtest_writel(qts, GPIO_PIN(PIN_WLAN_READY), ready ? PIN_OUTPUT_HIGH : PIN_OUTPUT_LOW);
+    qtest_clock_step(qts, MS_TO_NS(5));
+}
+
+/* raises the host's ready line and brings the chip to the configured state */
+static void wlan_attach(QTestState *qts)
+{
+    qtest_writel(qts, EHCI_CMD, EHCI_CMD_RUN);
+    qtest_writel(qts, EHCI_CONFIGFLAG, 1);
+    wlan_lines(qts, false, true);
+    g_assert_true(wlan_ready(qts));
+    g_assert_true(wlan_attached(qts));
+    qtest_writel(qts, EHCI_PORTSC, PORT_POWER | PORT_RESET);
+    qtest_clock_step(qts, MS_TO_NS(50));
+    qtest_writel(qts, EHCI_PORTSC, PORT_POWER);
+    qtest_clock_step(qts, MS_TO_NS(5));
+    g_assert_cmphex(qtest_readl(qts, EHCI_PORTSC) & PORT_ENABLED, ==, PORT_ENABLED);
+    g_assert_cmpint(usb_control(qts, 0x00, 9, 1, 0, NULL, 0), ==, 0);
+}
+
+/* the same from a reset, after which the chip runs its boot loader */
+static void wlan_connect(QTestState *qts)
+{
+    wlan_lines(qts, true, false);
+    wlan_attach(qts);
+}
+
+/* one of the boot loader's two word replies */
+static uint32_t wlan_loader(QTestState *qts, uint8_t request, uint32_t *second)
+{
+    uint8_t reply[8];
+
+    g_assert_cmpint(usb_control(qts, WLAN_VENDOR_IN, request, 1, 0, reply, sizeof(reply)), ==, sizeof(reply));
+    *second = ldl_le_p(reply + 4);
+    return ldl_le_p(reply);
+}
+
+static void wlan_image(uint8_t *image, uint32_t len)
+{
+    memset(image, 0x5a, len);
+    memcpy(image, "HDR0", 4);
+    stl_le_p(image + 4, len);
+}
+
+static void wlan_boot(QTestState *qts)
+{
+    uint8_t image[2000];
+    uint32_t v;
+
+    wlan_connect(qts);
+    wlan_image(image, sizeof(image));
+    usb_out(qts, WLAN_EP_OUT, image, sizeof(image));
+    wlan_loader(qts, 2, &v);
+    g_assert_cmphex(wlan_loader(qts, 5, &v), ==, 0xa123);
+    g_assert_cmpuint(v, ==, 1);
+}
+
+static uint16_t wlan_sum(const uint8_t *hdr)
+{
+    uint32_t sum = 0;
+
+    for (int i = 0; i < 16; i += 2) {
+        sum += i == 2 ? 0 : lduw_le_p(hdr + i);
+    }
+    return ~(sum + (sum >> 16));
+}
+
+static size_t wlan_frame(uint8_t *f, unsigned chan, const void *payload, size_t len)
+{
+    memset(f, 0, 16);
+    stw_le_p(f, 0x8001 | chan << 12);
+    stw_le_p(f + 4, 16 + len);
+    stw_le_p(f + 2, wlan_sum(f));
+    memcpy(f + 16, payload, len);
+    return 16 + len;
+}
+
+/* checks the bus header; the payload follows it */
+static size_t wlan_unframe(const uint8_t *f, int got, unsigned chan)
+{
+    g_assert_cmpint(got, >=, 16);
+    g_assert_cmphex(lduw_le_p(f), ==, 0x8001 | chan << 12);
+    g_assert_cmphex(lduw_le_p(f + 2), ==, wlan_sum(f));
+    g_assert_cmpuint(lduw_le_p(f + 4), ==, got);
+    return got - 16;
+}
+
+/*
+ * one control message and its answer. returns the status, and the data in out. a set gives its length in the high half,
+ * and the olen bytes of a get must have room for what it sends
+ */
+static int32_t wlan_ioctl(QTestState *qts, uint32_t cmd, bool set, const void *in, size_t inlen, void *out,
+                          size_t olen)
+{
+    uint8_t msg[16 + 512] = { 0 };
+    uint8_t f[WLAN_FRAME_MAX];
+    size_t len;
+
+    g_assert_cmpuint(inlen, <=, 512);
+    stl_le_p(msg, cmd);
+    stw_le_p(msg + 4, olen);
+    stw_le_p(msg + 6, set ? inlen : 0);
+    stl_le_p(msg + 8, (set ? 2 : 0) | 9u << 16);
+    memcpy(msg + 16, in, inlen);
+    len = wlan_frame(f, WLAN_CTL, msg, 16 + inlen);
+    g_assert_cmpint(usb_control(qts, WLAN_CLASS_OUT, 0, 0, 0, f, len), ==, len);
+
+    g_assert_cmpuint(wlan_unframe(f, usb_in(qts, WLAN_EP_INTR, f, 64), WLAN_INTR), ==, 8);
+    g_assert_cmphex(lduw_le_p(f + 16), ==, 0x01a1);
+
+    len = wlan_unframe(f, usb_control(qts, WLAN_CLASS_IN, 0, 0, 0, f, 0x7fc), WLAN_CTL);
+    g_assert_cmpuint(len, ==, 16 + olen);
+    g_assert_cmpuint(ldl_le_p(f + 16), ==, cmd);
+    g_assert_cmpuint(ldl_le_p(f + 24) >> 16, ==, 9);
+    if (olen) {
+        memcpy(out, f + 32, olen);
+    }
+    return ldl_le_p(f + 28);
+}
+
+static int32_t wlan_set_var(QTestState *qts, const char *name, const void *val, size_t len)
+{
+    uint8_t buf[512];
+    size_t n = strlen(name) + 1;
+
+    memcpy(buf, name, n);
+    memcpy(buf + n, val, len);
+    return wlan_ioctl(qts, WLC_SET_VAR, true, buf, n + len, NULL, 0);
+}
+
+/* the next event, its framing checked. returns the event message, which ends in a zero ethertype after its data */
+static const uint8_t *wlan_event(QTestState *qts, uint8_t *f, uint32_t type, uint32_t status)
+{
+    size_t len = wlan_unframe(f, usb_in(qts, WLAN_EP_IN, f, WLAN_FRAME_MAX), WLAN_DATA);
+    const uint8_t *p = f + 16, *msg = p + EVT_HDR;
+
+    g_assert_cmpuint(len, >=, EVT_HDR + EVT_MSG + 2);
+    g_assert_cmphex(p[0] >> 4, ==, 2);
+    g_assert_cmphex(lduw_be_p(p + 4 + 12), ==, 0x886c);
+    g_assert_cmpuint(ldl_be_p(msg + 4), ==, type);
+    g_assert_cmpuint(ldl_be_p(msg + 8), ==, status);
+    g_assert_cmpuint(len, ==, EVT_HDR + EVT_MSG + ldl_be_p(msg + 20) + 2);
+    g_assert_cmphex(lduw_be_p(p + len - 2), ==, 0);
+    return msg;
+}
+
+static void wlan_escan(QTestState *qts, uint16_t action, uint16_t id)
+{
+    uint8_t params[80] = { 1 };
+
+    stw_le_p(params + 4, action);
+    stw_le_p(params + 6, id);
+    g_assert_cmpint(wlan_set_var(qts, "escan", params, sizeof(params)), ==, 0);
+}
+
+static void wlan_join(QTestState *qts)
+{
+    uint8_t ssid[36] = { 9 };
+
+    memcpy(ssid + 4, "Fourscore", 9);
+    g_assert_cmpint(wlan_ioctl(qts, WLC_SET_SSID, true, ssid, sizeof(ssid), NULL, 0), ==, 0);
+    qtest_clock_step(qts, WLAN_SETTLE_NS);
+}
+
+static QTestState *wlan_start(int *net)
+{
+    QTestState *qts;
+    int sv[2];
+
+    g_assert_cmpint(socketpair(PF_UNIX, SOCK_STREAM, 0, sv), ==, 0);
+    qts = qtest_initf(WLAN_NIC_ARGS, sv[1]);
+    close(sv[1]);
+    *net = sv[0];
+    wlan_boot(qts);
+    return qts;
+}
+
+/* the chip is on the bus only while it is out of reset and both sides are ready */
+static void test_wlan_lines(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS " -nic none");
+
+    g_assert_false(wlan_ready(qts));
+    g_assert_false(wlan_attached(qts));
+    wlan_lines(qts, true, true);
+    g_assert_false(wlan_ready(qts));
+    wlan_lines(qts, false, false);
+    g_assert_false(wlan_ready(qts));
+    wlan_connect(qts);
+    wlan_lines(qts, false, false);
+    g_assert_false(wlan_ready(qts));
+    g_assert_false(wlan_attached(qts));
+    wlan_connect(qts);
+    qtest_system_reset(qts);
+    g_assert_false(wlan_ready(qts));
+    g_assert_false(wlan_attached(qts));
+    qtest_quit(qts);
+}
+
+static uint32_t wlan_otp(QTestState *qts, uint32_t offset)
+{
+    uint8_t reply[16];
+
+    g_assert_cmpint(usb_control(qts, WLAN_VENDOR_IN, 0x11, 0x0800 + offset, 0x1800, reply, 16), ==, 16);
+    g_assert_cmphex(ldl_le_p(reply), ==, 0x11);
+    g_assert_cmphex(ldl_le_p(reply + 4), ==, 0x18000800 + offset);
+    return ldl_le_p(reply + 12);
+}
+
+/* the strings that name the module, which the driver picks its firmware by */
+static void test_wlan_otp(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS " -nic none");
+    uint8_t otp[0x200];
+    uint32_t first, end;
+
+    wlan_connect(qts);
+    first = wlan_otp(qts, 0x38) >> 3;
+    end = wlan_otp(qts, 0x3a) >> 3;
+    g_assert_cmpuint(first, <, end);
+    g_assert_cmpuint(end, <=, sizeof(otp));
+    for (uint32_t i = first; i < end; i += 2) {
+        stw_le_p(otp + i, wlan_otp(qts, i));
+    }
+    g_assert_cmphex(otp[first], ==, 0x15);
+    g_assert_cmpuint(first + 2 + otp[first + 1], <, end);
+    g_assert_cmpstr((char *)otp + first + 4, ==, "s=B2");
+    g_assert_cmpstr((char *)otp + first + 9, ==, "P=N41 V=u");
+    /* past the end of the memory */
+    g_assert_cmphex(wlan_otp(qts, 0x1ff), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_wlan_download(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS " -nic none");
+    uint8_t image[3000];
+    uint32_t v;
+
+    wlan_connect(qts);
+    g_assert_cmphex(wlan_loader(qts, 5, &v), ==, 0x4334);
+    g_assert_cmpuint(v, ==, 3);
+    g_assert_cmpuint(wlan_loader(qts, 0, &v), ==, 0);
+    /* nothing to start yet */
+    wlan_loader(qts, 2, &v);
+    g_assert_cmphex(wlan_loader(qts, 5, &v), ==, 0x4334);
+
+    memset(image, 0, sizeof(image));
+    usb_out(qts, WLAN_EP_OUT, image, 1500);
+    g_assert_cmpuint(wlan_loader(qts, 0, &v), ==, 2);
+
+    wlan_connect(qts);
+    wlan_image(image, sizeof(image));
+    usb_out(qts, WLAN_EP_OUT, image, 1500);
+    g_assert_cmpuint(wlan_loader(qts, 0, &v), ==, 1);
+    g_assert_cmpuint(v, ==, 1500);
+    usb_out(qts, WLAN_EP_OUT, image + 1500, 1500);
+    g_assert_cmpuint(wlan_loader(qts, 0, &v), ==, 4);
+    g_assert_cmpuint(v, ==, 3000);
+    wlan_loader(qts, 2, &v);
+    g_assert_cmphex(wlan_loader(qts, 5, &v), ==, 0xa123);
+
+    /* a length no chip could hold */
+    wlan_connect(qts);
+    stl_le_p(image + 4, 0xffffffff);
+    usb_out(qts, WLAN_EP_OUT, image, 1500);
+    g_assert_cmpuint(wlan_loader(qts, 0, &v), ==, 2);
+    qtest_quit(qts);
+}
+
+static void test_wlan_control(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS " -nic none");
+    uint8_t out[128], f[WLAN_FRAME_MAX], v[4] = { 1 };
+
+    wlan_boot(qts);
+    /* no question, no answer */
+    g_assert_cmpint(usb_control(qts, WLAN_CLASS_IN, 0, 0, 0, f, 0x7fc), ==, USB_STALL);
+    g_assert_cmpint(usb_in(qts, WLAN_EP_INTR, f, 64), ==, USB_NAK);
+
+    g_assert_cmpint(wlan_ioctl(qts, WLC_GET_VAR, false, "ver", 4, out, sizeof(out)), ==, 0);
+    out[sizeof(out) - 1] = 0;
+    g_assert_nonnull(strstr((char *)out, "BCM4334"));
+    g_assert_cmpint(wlan_ioctl(qts, WLC_GET_VAR, false, "cur_etheraddr", 14, out, 32), ==, 0);
+    g_assert_cmpmem(out, 6, wlan_mac, 6);
+    /* the driver sends without credits once this fails */
+    g_assert_cmpint(wlan_set_var(qts, "tlv", v, sizeof(v)), ==, -23);
+    qtest_quit(qts);
+}
+
+static void test_wlan_scan(void)
+{
+    uint8_t f[WLAN_FRAME_MAX];
+    const uint8_t *data;
+    int net;
+    QTestState *qts = wlan_start(&net);
+
+    wlan_escan(qts, 1, 0x1234);
+    qtest_clock_step(qts, WLAN_SETTLE_NS);
+    data = wlan_event(qts, f, EVT_ESCAN, 8) + EVT_MSG;
+    g_assert_cmpuint(ldl_le_p(data), ==, ldl_be_p(data - EVT_MSG + 20));
+    g_assert_cmpuint(ldl_le_p(data + 4), ==, 109);
+    g_assert_cmphex(lduw_le_p(data + 8), ==, 0x1234);
+    g_assert_cmpuint(lduw_le_p(data + 10), ==, 1);
+    g_assert_cmpuint(ldl_le_p(data), ==, 12 + ldl_le_p(data + 12 + 4));
+    g_assert_cmpmem(data + 12 + 8, 6, wlan_bssid, 6);
+    g_assert_cmpmem(data + 12 + 19, 9, "Fourscore", 9);
+    data = wlan_event(qts, f, EVT_ESCAN, 0) + EVT_MSG;
+    g_assert_cmphex(lduw_le_p(data + 8), ==, 0x1234);
+    g_assert_cmpuint(lduw_le_p(data + 10), ==, 0);
+
+    /* an abort ends a running scan at once, and only a running one */
+    wlan_escan(qts, 1, 7);
+    wlan_escan(qts, 3, 7);
+    wlan_event(qts, f, EVT_ESCAN, 4);
+    wlan_escan(qts, 3, 7);
+    qtest_clock_step(qts, WLAN_SETTLE_NS);
+    g_assert_cmpint(usb_in(qts, WLAN_EP_IN, f, sizeof(f)), ==, USB_NAK);
+    qtest_quit(qts);
+    close(net);
+}
+
+/* ios stops the usb host while nothing moves, and the chip has to ask for it */
+static void test_wlan_wake(void)
+{
+    const unsigned group = PIN_WLAN_WAKE / 32;
+    const uint32_t bit = 1u << PIN_WLAN_WAKE % 32;
+    uint8_t f[WLAN_FRAME_MAX];
+    int net;
+    QTestState *qts = wlan_start(&net);
+
+    qtest_writel(qts, GPIO_PIN(PIN_WLAN_WAKE), PIN_EDGE_IRQ);
+    qtest_writel(qts, GPIO_UNMASK(group), bit);
+    wlan_escan(qts, 1, 1);
+    /* the answer to the command may have asked already, because this host is slow */
+    qtest_writel(qts, GPIO_STATUS(group), bit);
+    qtest_clock_step(qts, MS_TO_NS(5));
+    g_assert_cmphex(qtest_readl(qts, GPIO_STATUS(group)), ==, 0);
+    qtest_clock_step(qts, WLAN_SETTLE_NS);
+    g_assert_cmphex(qtest_readl(qts, GPIO_STATUS(group)), ==, bit);
+    g_assert_cmphex(qtest_readl(qts, GPIO_PIN(PIN_WLAN_WAKE)) & 1, ==, 1);
+    g_assert_true(aic_line(qts, GPIO_IRQ));
+    qtest_writel(qts, GPIO_STATUS(group), bit);
+
+    /* one of two events read: the line drops, and rises again once the bus has been quiet */
+    wlan_event(qts, f, EVT_ESCAN, 8);
+    g_assert_cmphex(qtest_readl(qts, GPIO_STATUS(group)), ==, bit);
+    qtest_clock_step(qts, MS_TO_NS(5));
+    g_assert_cmphex(qtest_readl(qts, GPIO_PIN(PIN_WLAN_WAKE)) & 1, ==, 1);
+    wlan_event(qts, f, EVT_ESCAN, 0);
+    qtest_clock_step(qts, MS_TO_NS(50));
+    g_assert_cmphex(qtest_readl(qts, GPIO_PIN(PIN_WLAN_WAKE)) & 1, ==, 0);
+
+    /* a chip that is off the bus does not ask */
+    wlan_escan(qts, 1, 2);
+    wlan_lines(qts, false, false);
+    qtest_clock_step(qts, WLAN_SETTLE_NS);
+    g_assert_cmphex(qtest_readl(qts, GPIO_PIN(PIN_WLAN_WAKE)) & 1, ==, 0);
+    qtest_quit(qts);
+    close(net);
+}
+
+/* a frame from the network, which arrives some time after the write */
+static size_t wlan_receive(QTestState *qts, int net, const uint8_t *pkt, uint32_t len, uint8_t *f)
+{
+    uint32_t be = htonl(len);
+    int got = USB_NAK;
+
+    g_assert_cmpint(write(net, &be, 4), ==, 4);
+    g_assert_cmpint(write(net, pkt, len), ==, len);
+    for (int i = 0; i < 100 && got == USB_NAK; i++) {
+        got = usb_in(qts, WLAN_EP_IN, f, WLAN_FRAME_MAX);
+        g_usleep(1000);
+    }
+    return wlan_unframe(f, got, WLAN_DATA);
+}
+
+static void test_wlan_join_and_data(void)
+{
+    /* the second frame fills its usb packets to the end */
+    static const uint32_t sizes[] = { 64, 1024 - 16 - 4 };
+    uint8_t f[WLAN_FRAME_MAX], pkt[1024], wire[1024], bdc[4 + 4 + 1024];
+    const uint8_t *msg;
+    uint32_t be;
+    int net;
+    QTestState *qts = wlan_start(&net);
+
+    wlan_join(qts);
+    wlan_event(qts, f, 3, 0);
+    wlan_event(qts, f, 7, 0);
+    msg = wlan_event(qts, f, 16, 0);
+    g_assert_cmphex(lduw_be_p(msg + 2) & 1, ==, 1);
+    wlan_event(qts, f, 0, 0);
+
+    for (size_t i = 0; i < ARRAY_SIZE(sizes); i++) {
+        for (size_t j = 0; j < sizes[i]; j++) {
+            pkt[j] = j * 7 + i;
+        }
+        memcpy(pkt, wlan_bssid, 6);
+        memcpy(pkt + 6, wlan_mac, 6);
+        /* one word of signalling before the frame */
+        memset(bdc, 0, 8);
+        bdc[0] = 0x20;
+        bdc[3] = 1;
+        memcpy(bdc + 8, pkt, sizes[i]);
+        usb_out(qts, WLAN_EP_OUT, f, wlan_frame(f, WLAN_DATA, bdc, 8 + sizes[i]));
+        g_assert_cmpint(recv(net, &be, 4, MSG_WAITALL), ==, 4);
+        g_assert_cmpuint(ntohl(be), ==, sizes[i]);
+        g_assert_cmpint(recv(net, wire, sizes[i], MSG_WAITALL), ==, sizes[i]);
+        g_assert_cmpmem(wire, sizes[i], pkt, sizes[i]);
+
+        memcpy(pkt, wlan_mac, 6);
+        memcpy(pkt + 6, wlan_bssid, 6);
+        g_assert_cmpuint(wlan_receive(qts, net, pkt, sizes[i], f), ==, 4 + sizes[i]);
+        g_assert_cmpmem(f + 16 + 4, sizes[i], pkt, sizes[i]);
+    }
+
+    /* off the bus and back: the connection is kept, and so is the running firmware */
+    wlan_lines(qts, false, false);
+    wlan_attach(qts);
+    g_assert_cmphex(wlan_loader(qts, 5, &be), ==, 0xa123);
+    g_assert_cmpuint(wlan_receive(qts, net, pkt, 64, f), ==, 4 + 64);
+    qtest_quit(qts);
+    close(net);
+}
+
+/* damaged messages must be refused or ignored, and the chip must still answer afterwards */
+static void test_wlan_bad_input(void)
+{
+    uint8_t f[WLAN_FRAME_MAX], msg[256], out[32];
+    g_autoptr(GRand) rnd = g_rand_new_with_seed(4334);
+    size_t len;
+    int net;
+    QTestState *qts = wlan_start(&net);
+
+    wlan_join(qts);
+    memset(msg, 0, sizeof(msg));
+    /* too short for a bus header, and a length past the end */
+    g_assert_cmpint(usb_control(qts, WLAN_CLASS_OUT, 0, 0, 0, msg, 8), ==, USB_STALL);
+    len = wlan_frame(f, WLAN_CTL, msg, 32);
+    stw_le_p(f + 4, 0xffff);
+    stw_le_p(f + 2, wlan_sum(f));
+    g_assert_cmpint(usb_control(qts, WLAN_CLASS_OUT, 0, 0, 0, f, len), ==, USB_STALL);
+    usb_out(qts, WLAN_EP_OUT, f, len);
+    f[2] ^= 1;
+    g_assert_cmpint(usb_control(qts, WLAN_CLASS_OUT, 0, 0, 0, f, len), ==, USB_STALL);
+    /* a signalling area longer than the frame, and an escan without its parameters */
+    msg[3] = 0xff;
+    usb_out(qts, WLAN_EP_OUT, f, wlan_frame(f, WLAN_DATA, msg, 64));
+    g_assert_cmpint(wlan_set_var(qts, "escan", msg, 3), ==, 0);
+
+    for (int i = 0; i < 400; i++) {
+        static const char *const names[] = { "escan", "join", "event_msgs", "iscan", "iscanresults", "ver" };
+        const char *name = names[g_rand_int_range(rnd, 0, ARRAY_SIZE(names))];
+        size_t n = g_rand_int_range(rnd, 0, sizeof(msg) + 1);
+
+        for (size_t j = 0; j < sizeof(msg); j++) {
+            msg[j] = g_rand_int(rnd);
+        }
+        if (i % 4) {
+            stl_le_p(msg, i % 2 ? WLC_SET_VAR : g_rand_int_range(rnd, 0, 300));
+            stl_le_p(msg + 8, g_rand_int(rnd) & 2);
+            strcpy((char *)msg + 16, name);
+        }
+        if (i % 8 == 0) {
+            usb_out(qts, WLAN_EP_OUT, f, wlan_frame(f, WLAN_DATA, msg, n));
+        } else {
+            len = wlan_frame(f, WLAN_CTL, msg, n);
+            usb_control(qts, WLAN_CLASS_OUT, 0, 0, 0, f, len);
+        }
+        usb_control(qts, WLAN_CLASS_IN, 0, 0, 0, f, 0x7fc);
+    }
+    wlan_boot(qts);
+    g_assert_cmpint(wlan_ioctl(qts, WLC_GET_VAR, false, "cur_etheraddr", 14, out, 32), ==, 0);
+    g_assert_cmpmem(out, 6, wlan_mac, 6);
+    qtest_quit(qts);
+    close(net);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -2594,6 +3235,14 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/ae2/doorbells", test_ae2_doorbells);
     qtest_add_func("/fourscore-n42/ae2/timer", test_ae2_timer);
     qtest_add_func("/fourscore-n42/ae2/start-stop", test_ae2_start_stop);
+    qtest_add_func("/fourscore-n42/wlan/lines", test_wlan_lines);
+    qtest_add_func("/fourscore-n42/wlan/otp", test_wlan_otp);
+    qtest_add_func("/fourscore-n42/wlan/download", test_wlan_download);
+    qtest_add_func("/fourscore-n42/wlan/control", test_wlan_control);
+    qtest_add_func("/fourscore-n42/wlan/scan", test_wlan_scan);
+    qtest_add_func("/fourscore-n42/wlan/wake", test_wlan_wake);
+    qtest_add_func("/fourscore-n42/wlan/join-and-data", test_wlan_join_and_data);
+    qtest_add_func("/fourscore-n42/wlan/bad-input", test_wlan_bad_input);
     qtest_add_func("/fourscore-n42/touch/download", test_touch_download);
     qtest_add_func("/fourscore-n42/touch/properties", test_touch_properties);
     qtest_add_func("/fourscore-n42/touch/frames", test_touch_frames);

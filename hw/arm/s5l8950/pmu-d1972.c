@@ -12,7 +12,7 @@
  *   0x49 0x4a     adc result, low nibble and high byte; bit 7 of the first one marks it invalid
  *   0x5a 0x5b     junction temperature reading at 26 degrees, high byte and low nibble
  *   0x64 to 0x67  seconds counter
- *   0x68 to 0x73  configuration of the twelve gpios
+ *   0x68 to 0x73  the twelve gpios, bit 1 is the level of an output
  *   0x99          watchdog: bit 0 arms it, bit 2 lets the keepact line feed it
  *   0xa5 to 0xa8  clock offset the kernel keeps, added to the counter
  * registers without behaviour store what is written. every access is logged under -d unimp.
@@ -58,6 +58,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(D1972PMUState, D1972_PMU)
 #define D1972_TJUNC_TRIM     0x5a
 #define D1972_RTC_COUNT      0x64
 #define D1972_RTC_COUNT_LEN  4
+#define D1972_GPIO_FIRST     0x68
+#define D1972_GPIO_HIGH      (1u << 1)
 #define D1972_WATCHDOG       0x99
 #define D1972_WATCHDOG_ARM   (1u << 0)
 #define D1972_WATCHDOG_FEED  (1u << 2)
@@ -89,6 +91,7 @@ struct D1972PMUState {
     /* whether a usb cable supplies power */
     bool vbus;
     qemu_irq irq;
+    qemu_irq gpio[D1972_NUM_GPIOS];
     QEMUTimer *watchdog;
     /* unix seconds minus rtc_clock seconds, fixed at realize like pl031 */
     int64_t tick_offset;
@@ -243,6 +246,9 @@ static int d1972_send(I2CSlave *i2c, uint8_t data)
     case D1972_WATCHDOG:
         d1972_set_watchdog(s, data);
         break;
+    case D1972_GPIO_FIRST ... D1972_GPIO_FIRST + D1972_NUM_GPIOS - 1:
+        qemu_set_irq(s->gpio[reg - D1972_GPIO_FIRST], !!(data & D1972_GPIO_HIGH));
+        break;
     default:
         break;
     }
@@ -284,6 +290,7 @@ static void d1972_init(Object *obj)
 
     qdev_init_gpio_out_named(DEVICE(obj), &s->irq, "irq", 1);
     qdev_init_gpio_in_named(DEVICE(obj), d1972_keepact, "keepact", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), s->gpio, "gpio", D1972_NUM_GPIOS);
     s->watchdog = timer_new_ms(QEMU_CLOCK_VIRTUAL, d1972_watchdog_expired, s);
 }
 

@@ -15,6 +15,7 @@
 #include "qemu/units.h"
 #include "hw/arm/fourscore-bundle.h"
 #include "hw/arm/machines-qom.h"
+#include "hw/arm/s5l8950/bcm4334.h"
 #include "hw/arm/s5l8950/lm3534.h"
 #include "hw/arm/s5l8950/pmu-d1972.h"
 #include "hw/arm/s5l8950/s5l8950.h"
@@ -23,6 +24,8 @@
 #include "hw/core/qdev-properties-system.h"
 #include "hw/i2c/i2c.h"
 #include "hw/ssi/ssi.h"
+#include "hw/usb/usb.h"
+#include "net/net.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
 #include "system/qtest.h"
@@ -42,6 +45,13 @@
 #define N42_PIN_PMU_IRQ     6
 #define N42_PIN_KEEPACT     19
 #define N42_PIN_CODEC_CS    87
+/* the ready lines of the wi-fi chip, and the one it wakes the host with */
+#define N42_PIN_WLAN_HOST_READY   54
+#define N42_PIN_WLAN_DEVICE_READY 57
+#define N42_PIN_WLAN_REMOTE_WAKE  200
+#define N42_WLAN_USB_PORT   "4"
+/* the pmu gpio that holds the wi-fi chip in reset while low */
+#define N42_PMU_GPIO_WLAN_RESET   10
 
 #define TYPE_FOURSCORE_N42_MACHINE MACHINE_TYPE_NAME("fourscore-n42")
 OBJECT_DECLARE_SIMPLE_TYPE(FourscoreN42MachineState, FOURSCORE_N42_MACHINE)
@@ -71,7 +81,7 @@ static void n42_cpu_reset(void *opaque)
     cpu_set_pc(CPU(&m->soc->cpu[0]), m->bundle.entry);
 }
 
-static void n42_connect_pmu(S5L8950State *soc)
+static DeviceState *n42_connect_pmu(S5L8950State *soc)
 {
     DeviceState *pmu = DEVICE(i2c_slave_create_simple(soc->i2c[0].bus, TYPE_D1972_PMU, N42_PMU_ADDR));
 
@@ -79,6 +89,7 @@ static void n42_connect_pmu(S5L8950State *soc)
                                 qdev_get_gpio_in_named(soc->gpio, "pin", N42_PIN_PMU_IRQ));
     qdev_connect_gpio_out_named(soc->gpio, "pin-out", N42_PIN_KEEPACT,
                                 qdev_get_gpio_in_named(pmu, "keepact", 0));
+    return pmu;
 }
 
 static void n42_connect_audio(S5L8950State *soc)
@@ -94,10 +105,36 @@ static void n42_connect_audio(S5L8950State *soc)
     i2c_slave_realize_and_unref(amp, soc->i2c[0].bus, &error_fatal);
 }
 
+static void n42_connect_wlan(S5L8950State *soc, DeviceState *pmu)
+{
+    USBDevice *usb = USB_DEVICE(qdev_new(TYPE_BCM4334));
+    DeviceState *wlan = DEVICE(usb);
+    NICInfo *nd = qemu_find_nic_info(TYPE_BCM4334, true, NULL);
+
+    /* the chip keeps its own mac, because the device tree already told the driver which one it has */
+    if (nd) {
+        if (nd->netdev) {
+            qdev_prop_set_netdev(wlan, "netdev", nd->netdev);
+        }
+        nd->instantiated = 1;
+    }
+    qdev_prop_set_string(wlan, "port", N42_WLAN_USB_PORT);
+    usb_realize_and_unref(usb, &SYS_BUS_EHCI(&soc->ehci)->ehci.bus, &error_fatal);
+    qdev_connect_gpio_out_named(pmu, "gpio", N42_PMU_GPIO_WLAN_RESET,
+                                qdev_get_gpio_in_named(wlan, BCM4334_RESET, 0));
+    qdev_connect_gpio_out_named(soc->gpio, "pin-out", N42_PIN_WLAN_HOST_READY,
+                                qdev_get_gpio_in_named(wlan, BCM4334_HOST_READY, 0));
+    qdev_connect_gpio_out_named(wlan, BCM4334_DEVICE_READY, 0,
+                                qdev_get_gpio_in_named(soc->gpio, "line", N42_PIN_WLAN_DEVICE_READY));
+    qdev_connect_gpio_out_named(wlan, BCM4334_REMOTE_WAKE, 0,
+                                qdev_get_gpio_in_named(soc->gpio, "line", N42_PIN_WLAN_REMOTE_WAKE));
+}
+
 static void fourscore_n42_init(MachineState *machine)
 {
     FourscoreN42MachineState *m = FOURSCORE_N42_MACHINE(machine);
     DriveInfo *dinfo;
+    DeviceState *pmu;
 
     if (machine->ram_size != N42_DRAM_SIZE) {
         error_report("fourscore-n42: the a6 has exactly 1024 MiB of dram");
@@ -130,10 +167,11 @@ static void fourscore_n42_init(MachineState *machine)
         qdev_prop_set_string(DEVICE(m->soc), "audiodev", machine->audiodev);
     }
     qdev_realize(DEVICE(m->soc), NULL, &error_fatal);
-    n42_connect_pmu(m->soc);
+    pmu = n42_connect_pmu(m->soc);
     i2c_slave_create_simple(m->soc->i2c[0].bus, TYPE_LM3534, N42_BACKLIGHT_ADDR);
     i2c_slave_create_simple(m->soc->i2c[0].bus, TYPE_THS7383, N42_TRISTAR_ADDR);
     n42_connect_audio(m->soc);
+    n42_connect_wlan(m->soc, pmu);
 
     if (!m->boot_bundle) {
         /* qtest drives registers directly and never executes guest code */

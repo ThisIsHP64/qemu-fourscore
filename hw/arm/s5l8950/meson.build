@@ -4,6 +4,7 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N42', if_true: files(
   'ae2.c',
   'aic.c',
   'amp-cs35l19.c',
+  'bcm4334.c',
   'codec-cs42l65.c',
   'ehci.c',
   'fmi-ppn.c',

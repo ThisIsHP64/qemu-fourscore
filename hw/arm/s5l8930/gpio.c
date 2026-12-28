@@ -333,6 +333,21 @@ static void gpio_set_ic_pin(void *opaque, int n, int level)
     gpio_ic_update(s);
 }
 
+/*
+ * the same for a chip whose line the guest also reads: the pin follows it, and a pin set to both edges latches the
+ * falling one too
+ */
+static void gpio_set_line(void *opaque, int n, int level)
+{
+    S5L8930GPIOState *s = opaque;
+
+    if (!level && s->level[n] && (s->regs[n] & PIN_TYPE_MASK) == PIN_TYPE_BOTH) {
+        s->ic_latched[n / 32] |= 1u << (n % 32);
+    }
+    s->level[n] = !!level;
+    gpio_set_ic_pin(s, n, level);
+}
+
 static void gpio_release_boot_buttons(void *opaque)
 {
     S5L8930GPIOState *s = opaque;
@@ -383,6 +398,7 @@ static void gpio_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), gpio_set_button, "button", GPIO_NUM_BUTTONS);
     qdev_init_gpio_in_named(DEVICE(obj), gpio_set_ic_pin, "pin", GPIO_IC_PINS);
+    qdev_init_gpio_in_named(DEVICE(obj), gpio_set_line, "line", GPIO_IC_PINS);
     qdev_init_gpio_out_named(DEVICE(obj), s->pin_out, "pin-out", GPIO_OUT_PINS);
     s->release_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, gpio_release_boot_buttons, s);
 }

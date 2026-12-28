@@ -24,7 +24,7 @@
  *   the same id. frames for the host are announced by the sdio device core's
  *   intstatus frame indication bit, which raises the function 1 interrupt.
  *   what travels inside the frames (ioctls, events, ethernet data) is the
- *   emulated firmware's business, in bcm4329-fw.c.
+ *   emulated firmware's business, in bcm-wlan-fw.c.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -41,7 +41,6 @@
 #include "migration/vmstate.h"
 #include "hw/arm/s5l8930/bcm4329.h"
 #include "hw/arm/s5l8930/sdio-card.h"
-#include "bcm4329-fw.h"
 
 /* cccr */
 #define CCCR_REV        0x00
@@ -159,7 +158,7 @@ static int bcm_core_at(uint32_t addr)
 }
 
 #define DPRINTF(s, fmt, ...) do {                     \
-        if ((s)->debug) {                             \
+        if ((s)->fw.debug) {                             \
             qemu_log("bcm4329: " fmt, ## __VA_ARGS__); \
         }                                             \
     } while (0)
@@ -432,7 +431,7 @@ static void bcm_bp_access(BCM4329State *s, uint32_t addr, uint8_t *buf, size_t l
                     mask |= 0xffu << (shift + i * 8);
                 }
                 bcm_core_write(s, core, off, v, mask);
-                if (s->debug && n == 4) {
+                if (s->fw.debug && n == 4) {
                     DPRINTF(s, "bp write 0x%08x = 0x%08x\n", addr, v);
                 }
             } else {
@@ -441,7 +440,7 @@ static void bcm_bp_access(BCM4329State *s, uint32_t addr, uint8_t *buf, size_t l
                 for (size_t i = 0; i < n; i++) {
                     buf[i] = v >> (shift + i * 8);
                 }
-                if (s->debug && n == 4) {
+                if (s->fw.debug && n == 4) {
                     DPRINTF(s, "bp read  0x%08x = 0x%08x\n", addr, v);
                 }
             }
@@ -545,8 +544,9 @@ static void bcm_f1_access(BCM4329State *s, uint32_t addr, uint8_t *buf, size_t l
 
 /* function 2: sdpcm */
 
-void bcm4329_queue_frame(BCM4329State *s, uint8_t chan, const uint8_t *payload, size_t len)
+static void bcm_queue_frame(void *opaque, uint8_t chan, const uint8_t *payload, size_t len)
 {
+    BCM4329State *s = opaque;
     GByteArray *f = g_byte_array_sized_new(SDPCM_HDR + len);
     uint8_t hdr[SDPCM_HDR] = { 0 };
     uint16_t total = SDPCM_HDR + len;
@@ -588,11 +588,11 @@ static void bcm_f2_write(BCM4329State *s, const uint8_t *buf, size_t len)
         return;
     }
     switch (chan) {
-    case SDPCM_CHAN_CTRL:
-        bcm4329_fw_ioctl(s, buf + doff, flen - doff);
+    case BCM_WLAN_CHAN_CTRL:
+        bcm_wlan_fw_ioctl(&s->fw, buf + doff, flen - doff);
         break;
-    case SDPCM_CHAN_DATA:
-        bcm4329_fw_tx_data(s, buf + doff, flen - doff);
+    case BCM_WLAN_CHAN_DATA:
+        bcm_wlan_fw_tx_data(&s->fw, buf + doff, flen - doff);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "bcm4329: f2 frame on channel %u\n", chan);
@@ -620,7 +620,7 @@ static void bcm_f2_read(BCM4329State *s, uint8_t *buf, size_t len)
     if (s->rx_pos >= f->len) {
         g_byte_array_unref(g_queue_pop_head(&s->rx_frames));
         s->rx_pos = 0;
-        bcm4329_fw_rx_drained(s);
+        bcm_wlan_fw_rx_drained(&s->fw);
     }
 }
 
@@ -765,7 +765,7 @@ static void bcm_reset_state(BCM4329State *s)
     s->host_seq = 0;
     s->rx_pos = 0;
     g_queue_clear_full(&s->rx_frames, bcm_free_frame);
-    bcm4329_fw_reset(s);
+    bcm_wlan_fw_reset(&s->fw);
     bcm_update_irq(s);
 }
 
@@ -777,28 +777,35 @@ static void bcm_reset_hold(Object *obj, ResetType type)
     bcm_reset_state(s);
 }
 
+static unsigned bcm_pending_frames(void *opaque)
+{
+    BCM4329State *s = opaque;
+
+    return g_queue_get_length(&s->rx_frames);
+}
+
+static const BCMWLANOps bcm_fw_ops = {
+    .name = "bcm4329",
+    .version = "wl0: Fourscore BCM4329 model version 4.218.248.0\n",
+    .send = bcm_queue_frame,
+    .pending = bcm_pending_frames,
+};
+
 static void bcm_realize(DeviceState *dev, Error **errp)
 {
     BCM4329State *s = BCM4329(dev);
-    static const uint8_t zero[6];
 
-    /* a locally administered default keeps the guest away from any real vendor's range */
-    if (!memcmp(s->mac.a, zero, sizeof(zero))) {
-        static const uint8_t def[6] = { 0x02, 0x46, 0x53, 0x43, 0x00, 0x01 };
-
-        memcpy(s->mac.a, def, sizeof(def));
-    }
     bcm_build_cis(s->cis);
     s->ram = g_malloc0(BCM4329_RAM_SIZE);
     g_queue_init(&s->rx_frames);
-    bcm4329_fw_realize(s, errp);
+    bcm_wlan_fw_realize(&s->fw, dev, &bcm_fw_ops, s, errp);
 }
 
 static void bcm_unrealize(DeviceState *dev)
 {
     BCM4329State *s = BCM4329(dev);
 
-    bcm4329_fw_unrealize(s);
+    bcm_wlan_fw_unrealize(&s->fw);
     g_queue_clear_full(&s->rx_frames, bcm_free_frame);
     g_free(s->ram);
     s->ram = NULL;
@@ -814,8 +821,8 @@ static void bcm_init(Object *obj)
 /* queued frames are transient replies and packets and are not migrated */
 static const VMStateDescription bcm_vmstate = {
     .name = TYPE_BCM4329,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(cccr, BCM4329State, 0x100),
         VMSTATE_UINT8_2DARRAY(fbr, BCM4329State, 3, 0x100),
@@ -832,31 +839,13 @@ static const VMStateDescription bcm_vmstate = {
         VMSTATE_BOOL(xfer_incr, BCM4329State),
         VMSTATE_UINT8(tx_seq, BCM4329State),
         VMSTATE_UINT8(host_seq, BCM4329State),
-        VMSTATE_UINT8_ARRAY(event_mask, BCM4329State, BCM4329_EVENT_MASK_LEN),
-        VMSTATE_BOOL(event_mask_set, BCM4329State),
-        VMSTATE_UINT32(infra, BCM4329State),
-        VMSTATE_UINT32(auth, BCM4329State),
-        VMSTATE_UINT32(wsec, BCM4329State),
-        VMSTATE_UINT32(wpa_auth, BCM4329State),
-        VMSTATE_UINT32(pm, BCM4329State),
-        VMSTATE_UINT32(scan_state, BCM4329State),
-        VMSTATE_UINT32(link_state, BCM4329State),
-        VMSTATE_UINT8_ARRAY(join_ssid, BCM4329State, BCM4329_SSID_MAX),
-        VMSTATE_UINT32(join_ssid_len, BCM4329State),
-        VMSTATE_TIMER_PTR(scan_timer, BCM4329State),
-        VMSTATE_TIMER_PTR(join_timer, BCM4329State),
+        VMSTATE_STRUCT(fw, BCM4329State, 1, vmstate_bcm_wlan_fw, BCMWLANFw),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const Property bcm_properties[] = {
-    DEFINE_PROP_MACADDR("mac", BCM4329State, mac),
-    DEFINE_PROP_NETDEV("netdev", BCM4329State, conf.peers),
-    DEFINE_PROP_STRING("ap-ssid", BCM4329State, ap_ssid),
-    DEFINE_PROP_STRING("ap-country", BCM4329State, ap_country),
-    DEFINE_PROP_UINT8("ap-channel", BCM4329State, ap_channel, 6),
-    /* logs backplane register accesses, ioctls and the boot */
-    DEFINE_PROP_BOOL("debug", BCM4329State, debug, false),
+    DEFINE_BCM_WLAN_PROPERTIES(BCM4329State, fw),
 };
 
 static void bcm_class_init(ObjectClass *klass, const void *data)

@@ -1,5 +1,5 @@
 /*
- * fourscore bcm4329 wi-fi chip, emulated dongle firmware
+ * fourscore broadcom wi-fi chips, emulated dongle firmware
  *
  * the host driver (AppleBCMWLANCore, ios 5.1.1) talks to the firmware through
  * bcdc ioctls on sdpcm channel 0, receives firmware events on channel 1 and
@@ -17,8 +17,19 @@
 #include "qemu/bswap.h"
 #include "qemu/cutils.h"
 #include "qemu/main-loop.h"
-#include "hw/arm/s5l8930/bcm4329.h"
-#include "bcm4329-fw.h"
+#include "qemu/log.h"
+#include "hw/arm/s5l8930/bcm-wlan-fw.h"
+
+/* the access point's name unless the ap-ssid property gives another */
+#define DEFAULT_SSID "Fourscore"
+/* the access point advertises this country, which setup assistant offers first */
+#define DEFAULT_COUNTRY "US"
+
+#define BCM_DPRINTF(s, fmt, ...) do {                                \
+        if ((s)->debug) {                                            \
+            qemu_log("%s: " fmt, (s)->ops->name, ## __VA_ARGS__);     \
+        }                                                            \
+    } while (0)
 
 /* bcdc control header: cmd, len, flags (request id in 31:16), status */
 #define BCDC_HDR        16
@@ -63,6 +74,8 @@
 #define WLC_IOCTL_VER   1
 #define WLC_BAND_2G     2
 
+#define BCME_UNSUPPORTED     (-23)
+
 /* firmware events and their status codes */
 #define WLC_E_SET_SSID       0
 #define WLC_E_AUTH           3
@@ -70,8 +83,11 @@
 #define WLC_E_DISASSOC       11
 #define WLC_E_LINK           16
 #define WLC_E_SCAN_COMPLETE  26
+#define WLC_E_ESCAN_RESULT   69
 #define WLC_E_STATUS_SUCCESS     0
 #define WLC_E_STATUS_NO_NETWORKS 3
+#define WLC_E_STATUS_ABORT       4
+#define WLC_E_STATUS_PARTIAL     8
 #define WLC_EVENT_MSG_LINK   0x01
 #define WLC_E_LINK_BCN_LOSS  1
 #define WLC_E_LINK_DISASSOC  2
@@ -83,6 +99,8 @@
 #define BCMILCP_SUBTYPE_VENDOR_LONG 0x8001
 #define BCMILCP_BCM_SUBTYPE_EVENT   1
 #define WL_EVENT_MSG_LEN 48
+/* a zero ethertype ends every event, and the iPhone 5 driver drops events without it */
+#define EVENT_TRAILER         2
 #define WL_EVENT_MSG_VER 1
 
 /* wl_bss_info version 109: 128 fixed bytes, the driver wants ie_offset > 123 */
@@ -92,6 +110,10 @@
 /* wl_scan_results: buflen, version, count, then bss infos */
 #define WL_SCAN_RESULTS_HDR 12
 #define WL_SCAN_RESULTS_SUCCESS 0
+/* wl_escan_params: version, action, sync id. wl_escan_result: buflen, version, sync id, count, then bss infos */
+#define WL_ESCAN_PARAMS_MIN   8
+#define WL_ESCAN_ACTION_ABORT 3
+#define WL_ESCAN_RESULT_HDR   12
 
 /* chanspec for a 20 mhz 2.4 ghz channel with no sideband */
 #define CHANSPEC_2G_20(ch) (0x2b00 | (ch))
@@ -124,39 +146,40 @@ static const uint8_t ap_rates[] = {
 static const uint8_t ap_bssid[6] = AP_BSSID_INIT;
 static const uint8_t brcm_oui[3] = { 0x00, 0x10, 0x18 };
 
-static bool fw_has_backend(BCM4329State *s)
+static bool fw_has_backend(BCMWLANFw *s)
 {
     return s->nic && qemu_get_queue(s->nic)->peer;
 }
 
 /* the access point is on the air only while there is a network to bridge it to */
-static bool fw_ap_visible(BCM4329State *s)
+static bool fw_ap_visible(BCMWLANFw *s)
 {
     return fw_has_backend(s) && !qemu_get_queue(s->nic)->link_down;
 }
 
-static size_t fw_ap_ssid_len(BCM4329State *s)
+static size_t fw_ap_ssid_len(BCMWLANFw *s)
 {
-    return MIN(strlen(s->ap_ssid), BCM4329_SSID_MAX);
+    return MIN(strlen(s->ap_ssid), BCM_WLAN_SSID_MAX);
 }
 
 /* events */
 
-static bool fw_event_enabled(BCM4329State *s, uint32_t type)
+static bool fw_event_enabled(BCMWLANFw *s, uint32_t type)
 {
     if (!s->event_mask_set) {
         return true;
     }
-    if (type / 8 >= BCM4329_EVENT_MASK_LEN) {
+    if (type / 8 >= BCM_WLAN_EVENT_MASK_LEN) {
         return false;
     }
     return s->event_mask[type / 8] & (1u << (type % 8));
 }
 
-static void fw_send_event(BCM4329State *s, uint32_t type, uint32_t status, uint32_t reason,
-                          uint16_t flags, const uint8_t *addr)
+static void fw_send_event_data(BCMWLANFw *s, uint32_t type, uint32_t status, uint32_t reason,
+                               uint16_t flags, const uint8_t *addr, const uint8_t *data, size_t len)
 {
-    uint8_t f[BDC_HDR + ETH_HDR + BCMETH_HDR + WL_EVENT_MSG_LEN] = { 0 };
+    size_t size = BDC_HDR + ETH_HDR + BCMETH_HDR + WL_EVENT_MSG_LEN + len + EVENT_TRAILER;
+    g_autofree uint8_t *f = g_malloc0(size);
     uint8_t *p = f;
 
     if (!fw_event_enabled(s, type)) {
@@ -172,7 +195,7 @@ static void fw_send_event(BCM4329State *s, uint32_t type, uint32_t status, uint3
     p += ETH_HDR;
     stw_be_p(p, BCMILCP_SUBTYPE_VENDOR_LONG);
     /* the length counts what follows the length field itself */
-    stw_be_p(p + 2, BCMETH_HDR - 4 + WL_EVENT_MSG_LEN);
+    stw_be_p(p + 2, BCMETH_HDR - 4 + WL_EVENT_MSG_LEN + len);
     memcpy(p + 5, brcm_oui, sizeof(brcm_oui));
     stw_be_p(p + 8, BCMILCP_BCM_SUBTYPE_EVENT);
     p += BCMETH_HDR;
@@ -181,11 +204,21 @@ static void fw_send_event(BCM4329State *s, uint32_t type, uint32_t status, uint3
     stl_be_p(p + 4, type);
     stl_be_p(p + 8, status);
     stl_be_p(p + 12, reason);
-    /* auth type 0 (open system) at +16, no event data at +20 */
+    /* auth type 0 (open system) at +16 */
+    stl_be_p(p + 20, len);
     if (addr) {
         memcpy(p + 24, addr, 6);
     }
-    bcm4329_queue_frame(s, SDPCM_CHAN_EVT, f, sizeof(f));
+    if (len) {
+        memcpy(p + WL_EVENT_MSG_LEN, data, len);
+    }
+    s->ops->send(s->opaque, BCM_WLAN_CHAN_EVT, f, size);
+}
+
+static void fw_send_event(BCMWLANFw *s, uint32_t type, uint32_t status, uint32_t reason,
+                          uint16_t flags, const uint8_t *addr)
+{
+    fw_send_event_data(s, type, status, reason, flags, addr, NULL, 0);
 }
 
 /* bss description */
@@ -199,7 +232,7 @@ static size_t fw_put_ie(uint8_t *p, uint8_t id, const uint8_t *body, uint8_t len
 }
 
 /* writes the access point's wl_bss_info (little endian) to out, which holds WL_BSS_MAX bytes */
-static size_t fw_build_bss_info(BCM4329State *s, uint8_t *out)
+static size_t fw_build_bss_info(BCMWLANFw *s, uint8_t *out)
 {
     size_t ssid_len = fw_ap_ssid_len(s);
     uint8_t *ie = out + WL_BSS_INFO_FIXED;
@@ -251,7 +284,7 @@ static size_t fw_build_bss_info(BCM4329State *s, uint8_t *out)
  * bytes; the driver rejects buflen beyond what the reply carries, so a reply too
  * small for the bss reports none
  */
-static uint32_t fw_build_scan_results(BCM4329State *s, uint8_t *out, uint32_t cap)
+static uint32_t fw_build_scan_results(BCMWLANFw *s, uint8_t *out, uint32_t cap)
 {
     uint8_t bss[WL_BSS_MAX];
     size_t bss_len = 0;
@@ -260,7 +293,7 @@ static uint32_t fw_build_scan_results(BCM4329State *s, uint8_t *out, uint32_t ca
     if (cap < WL_SCAN_RESULTS_HDR) {
         return 0;
     }
-    if (fw_ap_visible(s) && s->scan_state == BCM4329_SCAN_DONE) {
+    if (fw_ap_visible(s) && s->scan_state == BCM_WLAN_SCAN_DONE) {
         bss_len = fw_build_bss_info(s, bss);
         if (WL_SCAN_RESULTS_HDR + bss_len <= cap) {
             memcpy(out + WL_SCAN_RESULTS_HDR, bss, bss_len);
@@ -277,36 +310,77 @@ static uint32_t fw_build_scan_results(BCM4329State *s, uint8_t *out, uint32_t ca
 
 /* scan */
 
-static void fw_start_scan(BCM4329State *s)
+static void fw_start_scan(BCMWLANFw *s)
 {
-    s->scan_state = BCM4329_SCAN_RUNNING;
+    s->scan_state = BCM_WLAN_SCAN_RUNNING;
+    s->escan = false;
     timer_mod(s->scan_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + SCAN_TIME_MS);
+}
+
+/* one event of an escan: a network, or the end of the scan with none */
+static void fw_send_escan_result(BCMWLANFw *s, uint32_t status, bool with_bss)
+{
+    uint8_t r[WL_ESCAN_RESULT_HDR + WL_BSS_MAX];
+    size_t bss_len = with_bss ? fw_build_bss_info(s, r + WL_ESCAN_RESULT_HDR) : 0;
+
+    stl_le_p(r, WL_ESCAN_RESULT_HDR + bss_len);
+    stl_le_p(r + 4, WL_BSS_INFO_VER);
+    stw_le_p(r + 8, s->escan_id);
+    stw_le_p(r + 10, with_bss);
+    fw_send_event_data(s, WLC_E_ESCAN_RESULT, status, 0, 0, with_bss ? ap_bssid : NULL, r,
+                       WL_ESCAN_RESULT_HDR + bss_len);
+}
+
+static void fw_escan(BCMWLANFw *s, const uint8_t *params, size_t len)
+{
+    if (len < WL_ESCAN_PARAMS_MIN) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: escan with %zu bytes of parameters\n", s->ops->name, len);
+        return;
+    }
+    if (lduw_le_p(params + 4) == WL_ESCAN_ACTION_ABORT) {
+        if (s->escan && s->scan_state == BCM_WLAN_SCAN_RUNNING) {
+            timer_del(s->scan_timer);
+            s->scan_state = BCM_WLAN_SCAN_IDLE;
+            fw_send_escan_result(s, WLC_E_STATUS_ABORT, false);
+        }
+        return;
+    }
+    s->escan_id = lduw_le_p(params + 6);
+    fw_start_scan(s);
+    s->escan = true;
 }
 
 static void fw_scan_done(void *opaque)
 {
-    BCM4329State *s = opaque;
+    BCMWLANFw *s = opaque;
 
-    s->scan_state = BCM4329_SCAN_DONE;
+    s->scan_state = BCM_WLAN_SCAN_DONE;
+    if (s->escan) {
+        if (fw_ap_visible(s)) {
+            fw_send_escan_result(s, WLC_E_STATUS_PARTIAL, true);
+        }
+        fw_send_escan_result(s, WLC_E_STATUS_SUCCESS, false);
+        return;
+    }
     fw_send_event(s, WLC_E_SCAN_COMPLETE, WLC_E_STATUS_SUCCESS, 0, 0, NULL);
 }
 
 /* join */
 
-static void fw_link_down(BCM4329State *s, uint32_t reason)
+static void fw_link_down(BCMWLANFw *s, uint32_t reason)
 {
-    bool was_up = s->link_state == BCM4329_LINK_UP;
+    bool was_up = s->link_state == BCM_WLAN_LINK_UP;
 
     timer_del(s->join_timer);
-    s->link_state = BCM4329_LINK_DOWN;
+    s->link_state = BCM_WLAN_LINK_DOWN;
     if (was_up) {
         fw_send_event(s, WLC_E_LINK, WLC_E_STATUS_SUCCESS, reason, 0, ap_bssid);
     }
 }
 
-static void fw_start_join(BCM4329State *s, const uint8_t *ssid, uint32_t len)
+static void fw_start_join(BCMWLANFw *s, const uint8_t *ssid, uint32_t len)
 {
-    len = MIN(len, BCM4329_SSID_MAX);
+    len = MIN(len, BCM_WLAN_SSID_MAX);
     if (!len) {
         /* an empty ssid is the host's way of leaving the network */
         fw_link_down(s, WLC_E_LINK_DISASSOC);
@@ -314,26 +388,26 @@ static void fw_start_join(BCM4329State *s, const uint8_t *ssid, uint32_t len)
     }
     memcpy(s->join_ssid, ssid, len);
     s->join_ssid_len = len;
-    s->link_state = BCM4329_LINK_JOINING;
+    s->link_state = BCM_WLAN_LINK_JOINING;
     timer_mod(s->join_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + JOIN_TIME_MS);
 }
 
 static void fw_join_done(void *opaque)
 {
-    BCM4329State *s = opaque;
+    BCMWLANFw *s = opaque;
     bool match = fw_ap_visible(s) && s->join_ssid_len == fw_ap_ssid_len(s) &&
                  !memcmp(s->join_ssid, s->ap_ssid, s->join_ssid_len);
 
-    if (s->link_state != BCM4329_LINK_JOINING) {
+    if (s->link_state != BCM_WLAN_LINK_JOINING) {
         return;
     }
     if (!match) {
-        s->link_state = BCM4329_LINK_DOWN;
+        s->link_state = BCM_WLAN_LINK_DOWN;
         fw_send_event(s, WLC_E_SET_SSID, WLC_E_STATUS_NO_NETWORKS, 0, 0, NULL);
         return;
     }
     /* the order an open system association reports in: auth, assoc, link up, then the join result */
-    s->link_state = BCM4329_LINK_UP;
+    s->link_state = BCM_WLAN_LINK_UP;
     fw_send_event(s, WLC_E_AUTH, WLC_E_STATUS_SUCCESS, 0, 0, ap_bssid);
     fw_send_event(s, WLC_E_ASSOC, WLC_E_STATUS_SUCCESS, 0, 0, ap_bssid);
     fw_send_event(s, WLC_E_LINK, WLC_E_STATUS_SUCCESS, 0, WLC_EVENT_MSG_LINK, ap_bssid);
@@ -343,9 +417,9 @@ static void fw_join_done(void *opaque)
 
 /* ioctls */
 
-static bool fw_linked(BCM4329State *s)
+static bool fw_linked(BCMWLANFw *s)
 {
-    return s->link_state == BCM4329_LINK_UP;
+    return s->link_state == BCM_WLAN_LINK_UP;
 }
 
 static void fw_put_u32(uint8_t *data, uint32_t olen, uint32_t v)
@@ -355,9 +429,9 @@ static void fw_put_u32(uint8_t *data, uint32_t olen, uint32_t v)
     }
 }
 
-static void fw_get_ssid(BCM4329State *s, uint8_t *data, uint32_t olen)
+static void fw_get_ssid(BCMWLANFw *s, uint8_t *data, uint32_t olen)
 {
-    uint8_t ssid[4 + BCM4329_SSID_MAX] = { 0 };
+    uint8_t ssid[4 + BCM_WLAN_SSID_MAX] = { 0 };
 
     if (fw_linked(s)) {
         stl_le_p(ssid, s->join_ssid_len);
@@ -366,7 +440,7 @@ static void fw_get_ssid(BCM4329State *s, uint8_t *data, uint32_t olen)
     memcpy(data, ssid, MIN(olen, sizeof(ssid)));
 }
 
-static void fw_get_bss_info(BCM4329State *s, uint8_t *data, uint32_t olen)
+static void fw_get_bss_info(BCMWLANFw *s, uint8_t *data, uint32_t olen)
 {
     uint8_t bss[WL_BSS_MAX];
     size_t len;
@@ -380,7 +454,7 @@ static void fw_get_bss_info(BCM4329State *s, uint8_t *data, uint32_t olen)
     memcpy(data + 4, bss, MIN(len, olen - 4));
 }
 
-static void fw_get_channel(BCM4329State *s, uint8_t *data, uint32_t olen)
+static void fw_get_channel(BCMWLANFw *s, uint8_t *data, uint32_t olen)
 {
     uint32_t ch = fw_linked(s) ? s->ap_channel : 0;
 
@@ -393,13 +467,13 @@ static void fw_get_channel(BCM4329State *s, uint8_t *data, uint32_t olen)
 }
 
 /* an iovar get: the request carries the name (and its parameters), the reply overwrites them */
-static int32_t fw_iovar_get(BCM4329State *s, const char *name, uint8_t *out, uint32_t len)
+static int32_t fw_iovar_get(BCMWLANFw *s, const char *name, uint8_t *out, uint32_t len)
 {
     memset(out, 0, len);
     if (!strcmp(name, "cur_etheraddr")) {
         memcpy(out, s->mac.a, MIN(len, 6));
     } else if (!strcmp(name, "ver")) {
-        pstrcpy((char *)out, len, BCM4329_FW_VERSION);
+        pstrcpy((char *)out, len, s->ops->version);
     } else if (!strcmp(name, "event_msgs")) {
         memcpy(out, s->event_mask, MIN(len, sizeof(s->event_mask)));
     } else if (!strcmp(name, "chanspec")) {
@@ -419,35 +493,42 @@ static int32_t fw_iovar_get(BCM4329State *s, const char *name, uint8_t *out, uin
             fw_build_scan_results(s, out + 4, len - 4);
         }
     } else {
-        qemu_log_mask(LOG_UNIMP, "bcm4329: iovar get '%s' answered with zeros\n", name);
+        qemu_log_mask(LOG_UNIMP, "%s: iovar get '%s' answered with zeros\n", s->ops->name, name);
     }
     return 0;
 }
 
-static void fw_iovar_set(BCM4329State *s, const char *name, const uint8_t *val, size_t len)
+/* returns the bcme status */
+static int32_t fw_iovar_set(BCMWLANFw *s, const char *name, const uint8_t *val, size_t len)
 {
     if (!strcmp(name, "event_msgs")) {
         memcpy(s->event_mask, val, MIN(len, sizeof(s->event_mask)));
         s->event_mask_set = true;
     } else if (!strcmp(name, "iscan")) {
         fw_start_scan(s);
+    } else if (!strcmp(name, "escan")) {
+        fw_escan(s, val, len);
     } else if (!strcmp(name, "join")) {
         /* wl_extjoin_params starts with the wlc_ssid (length word, 32 bytes) */
         if (len >= 4) {
             fw_start_join(s, val + 4, MIN(ldl_le_p(val), len - 4));
         }
+    } else if (!strcmp(name, "tlv")) {
+        /* the host would wait for credits from a radio queue this model does not have */
+        return BCME_UNSUPPORTED;
     }
+    return 0;
 }
 
 /* an ioctl set: returns the bcme status */
-static int32_t fw_ioctl_set(BCM4329State *s, uint32_t cmd, const uint8_t *in, size_t inlen)
+static int32_t fw_ioctl_set(BCMWLANFw *s, uint32_t cmd, const uint8_t *in, size_t inlen)
 {
     uint32_t v = inlen >= 4 ? ldl_le_p(in) : 0;
 
     switch (cmd) {
     case WLC_DOWN:
         fw_link_down(s, WLC_E_LINK_DISASSOC);
-        s->scan_state = BCM4329_SCAN_IDLE;
+        s->scan_state = BCM_WLAN_SCAN_IDLE;
         timer_del(s->scan_timer);
         break;
     case WLC_SET_INFRA:
@@ -486,7 +567,7 @@ static int32_t fw_ioctl_set(BCM4329State *s, uint32_t cmd, const uint8_t *in, si
 }
 
 /* an ioctl get: data holds the request's input on entry and the reply on return */
-static int32_t fw_ioctl_get(BCM4329State *s, uint32_t cmd, uint8_t *data, uint32_t olen)
+static int32_t fw_ioctl_get(BCMWLANFw *s, uint32_t cmd, uint8_t *data, uint32_t olen)
 {
     switch (cmd) {
     case WLC_GET_MAGIC:
@@ -551,7 +632,7 @@ static int32_t fw_ioctl_get(BCM4329State *s, uint32_t cmd, uint8_t *data, uint32
     return 0;
 }
 
-void bcm4329_fw_ioctl(BCM4329State *s, const uint8_t *msg, size_t len)
+void bcm_wlan_fw_ioctl(BCMWLANFw *s, const uint8_t *msg, size_t len)
 {
     uint32_t cmd, olen, flags;
     g_autofree uint8_t *resp = NULL;
@@ -561,17 +642,18 @@ void bcm4329_fw_ioctl(BCM4329State *s, const uint8_t *msg, size_t len)
     int32_t status;
 
     if (len < BCDC_HDR) {
-        qemu_log_mask(LOG_GUEST_ERROR, "bcm4329: short bcdc message (%zu bytes)\n", len);
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: short bcdc message (%zu bytes)\n", s->ops->name, len);
         return;
     }
     cmd = ldl_le_p(msg);
-    olen = MIN(ldl_le_p(msg + 4) & 0xffff, BCDC_MAX_LEN);
+    /* the reply's length is in the low half; the bcm4334's driver gives that of a set in the high half */
+    olen = MIN(lduw_le_p(msg + 4), BCDC_MAX_LEN);
     flags = ldl_le_p(msg + 8);
-    inlen = MIN(len - BCDC_HDR, (size_t)olen);
+    inlen = MIN(len - BCDC_HDR, (size_t)MAX(olen, lduw_le_p(msg + 6)));
     resp = g_malloc0(BCDC_HDR + olen);
     data = resp + BCDC_HDR;
     /* the request data doubles as the input of a get (an iovar name, for example) */
-    memcpy(data, in, inlen);
+    memcpy(data, in, MIN(inlen, (size_t)olen));
 
     if (cmd == WLC_GET_VAR || cmd == WLC_SET_VAR) {
         g_autofree char *name = g_strndup((const char *)in, inlen);
@@ -581,12 +663,11 @@ void bcm4329_fw_ioctl(BCM4329State *s, const uint8_t *msg, size_t len)
             BCM_DPRINTF(s, "ioctl get_var '%s' len %u\n", name, olen);
             status = fw_iovar_get(s, name, data, olen);
         } else {
-            BCM_DPRINTF(s, "ioctl set_var '%s' len %u\n", name, olen);
-            fw_iovar_set(s, name, in + MIN(name_len, inlen), inlen - MIN(name_len, inlen));
-            status = 0;
+            BCM_DPRINTF(s, "ioctl set_var '%s' len %zu\n", name, inlen);
+            status = fw_iovar_set(s, name, in + MIN(name_len, inlen), inlen - MIN(name_len, inlen));
         }
     } else if (flags & BCDC_FLAG_SET) {
-        BCM_DPRINTF(s, "ioctl %u set len %u\n", cmd, olen);
+        BCM_DPRINTF(s, "ioctl %u set len %zu\n", cmd, inlen);
         status = fw_ioctl_set(s, cmd, in, inlen);
     } else {
         BCM_DPRINTF(s, "ioctl %u get len %u\n", cmd, olen);
@@ -596,23 +677,23 @@ void bcm4329_fw_ioctl(BCM4329State *s, const uint8_t *msg, size_t len)
     stl_le_p(resp + 4, olen);
     stl_le_p(resp + 8, (flags & ~BCDC_FLAG_ERROR) | (status ? BCDC_FLAG_ERROR : 0));
     stl_le_p(resp + 12, status);
-    bcm4329_queue_frame(s, SDPCM_CHAN_CTRL, resp, BCDC_HDR + olen);
+    s->ops->send(s->opaque, BCM_WLAN_CHAN_CTRL, resp, BCDC_HDR + olen);
 }
 
 /* data path */
 
-void bcm4329_fw_tx_data(BCM4329State *s, const uint8_t *bdc, size_t len)
+void bcm_wlan_fw_tx_data(BCMWLANFw *s, const uint8_t *bdc, size_t len)
 {
     size_t off;
 
     if (len < BDC_HDR) {
-        qemu_log_mask(LOG_GUEST_ERROR, "bcm4329: data frame of %zu bytes has no bdc header\n", len);
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: data frame of %zu bytes has no bdc header\n", s->ops->name, len);
         return;
     }
     /* the data offset skips the signalling tlvs that may follow the header */
     off = BDC_HDR + 4 * (size_t)bdc[3];
     if (off + ETH_HDR > len) {
-        qemu_log_mask(LOG_GUEST_ERROR, "bcm4329: data frame of %zu bytes, data offset %zu\n",
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: data frame of %zu bytes, data offset %zu\n", s->ops->name,
                       len, off);
         return;
     }
@@ -625,14 +706,14 @@ void bcm4329_fw_tx_data(BCM4329State *s, const uint8_t *bdc, size_t len)
 
 static bool fw_can_receive(NetClientState *nc)
 {
-    BCM4329State *s = qemu_get_nic_opaque(nc);
+    BCMWLANFw *s = qemu_get_nic_opaque(nc);
 
-    return fw_linked(s) && g_queue_get_length(&s->rx_frames) < RX_QUEUE_LIMIT;
+    return fw_linked(s) && s->ops->pending(s->opaque) < RX_QUEUE_LIMIT;
 }
 
 static ssize_t fw_receive(NetClientState *nc, const uint8_t *buf, size_t size)
 {
-    BCM4329State *s = qemu_get_nic_opaque(nc);
+    BCMWLANFw *s = qemu_get_nic_opaque(nc);
     g_autofree uint8_t *f = NULL;
 
     if (!fw_linked(s)) {
@@ -640,24 +721,24 @@ static ssize_t fw_receive(NetClientState *nc, const uint8_t *buf, size_t size)
         return size;
     }
     if (size > RX_FRAME_MAX) {
-        qemu_log_mask(LOG_GUEST_ERROR, "bcm4329: dropped oversized frame of %zu bytes from the backend\n",
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: dropped oversized frame of %zu bytes from the backend\n", s->ops->name,
                       size);
         return size;
     }
-    if (g_queue_get_length(&s->rx_frames) >= RX_QUEUE_LIMIT) {
+    if (s->ops->pending(s->opaque) >= RX_QUEUE_LIMIT) {
         /* the backend keeps the packet and retries once the host drains the queue */
         return 0;
     }
     f = g_malloc0(BDC_HDR + size);
     f[0] = BDC_PROTO_VER << 4;
     memcpy(f + BDC_HDR, buf, size);
-    bcm4329_queue_frame(s, SDPCM_CHAN_DATA, f, BDC_HDR + size);
+    s->ops->send(s->opaque, BCM_WLAN_CHAN_DATA, f, BDC_HDR + size);
     return size;
 }
 
 static void fw_link_status_changed(NetClientState *nc)
 {
-    BCM4329State *s = qemu_get_nic_opaque(nc);
+    BCMWLANFw *s = qemu_get_nic_opaque(nc);
 
     /* a backend that goes away looks like the access point vanishing */
     if (nc->link_down && fw_linked(s)) {
@@ -675,44 +756,52 @@ static NetClientInfo fw_net_info = {
 
 static void fw_rx_flush(void *opaque)
 {
-    BCM4329State *s = opaque;
+    BCMWLANFw *s = opaque;
 
     if (s->nic) {
         qemu_flush_queued_packets(qemu_get_queue(s->nic));
     }
 }
 
-void bcm4329_fw_rx_drained(BCM4329State *s)
+void bcm_wlan_fw_rx_drained(BCMWLANFw *s)
 {
     /* deferred, so the backend never re-enters the frame queue while the host reads it */
-    if (g_queue_get_length(&s->rx_frames) < RX_QUEUE_LIMIT) {
+    if (s->ops->pending(s->opaque) < RX_QUEUE_LIMIT) {
         qemu_bh_schedule(s->rx_flush_bh);
     }
 }
 
 /* lifecycle */
 
-void bcm4329_fw_realize(BCM4329State *s, Error **errp)
+void bcm_wlan_fw_realize(BCMWLANFw *s, DeviceState *dev, const BCMWLANOps *ops, void *opaque, Error **errp)
 {
-    DeviceState *dev = DEVICE(s);
+    static const uint8_t zero[6];
 
-    if (!s->ap_ssid) {
-        s->ap_ssid = g_strdup(BCM4329_DEFAULT_SSID);
+    s->ops = ops;
+    s->opaque = opaque;
+    if (!memcmp(s->mac.a, zero, sizeof(zero))) {
+        /* a locally administered default keeps the guest away from any real vendor's range */
+        static const uint8_t def[6] = { 0x02, 0x46, 0x53, 0x43, 0x00, 0x01 };
+
+        memcpy(s->mac.a, def, sizeof(def));
     }
-    if (!s->ap_ssid[0] || strlen(s->ap_ssid) > BCM4329_SSID_MAX) {
-        error_setg(errp, "bcm4329: ap-ssid must be 1 to %d bytes", BCM4329_SSID_MAX);
+    if (!s->ap_ssid) {
+        s->ap_ssid = g_strdup(DEFAULT_SSID);
+    }
+    if (!s->ap_ssid[0] || strlen(s->ap_ssid) > BCM_WLAN_SSID_MAX) {
+        error_setg(errp, "%s: ap-ssid must be 1 to %d bytes", s->ops->name, BCM_WLAN_SSID_MAX);
         return;
     }
     if (!s->ap_country) {
-        s->ap_country = g_strdup(BCM4329_DEFAULT_COUNTRY);
+        s->ap_country = g_strdup(DEFAULT_COUNTRY);
     }
     if (strlen(s->ap_country) != 2 || !g_ascii_isupper(s->ap_country[0]) ||
         !g_ascii_isupper(s->ap_country[1])) {
-        error_setg(errp, "bcm4329: ap-country must be a two letter upper case iso 3166 code");
+        error_setg(errp, "%s: ap-country must be a two letter upper case iso 3166 code", s->ops->name);
         return;
     }
     if (s->ap_channel < 1 || s->ap_channel > NUM_2G_CHANNELS) {
-        error_setg(errp, "bcm4329: ap-channel must be 1 to %d", NUM_2G_CHANNELS);
+        error_setg(errp, "%s: ap-channel must be 1 to %d", s->ops->name, NUM_2G_CHANNELS);
         return;
     }
     s->scan_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, fw_scan_done, s);
@@ -724,12 +813,12 @@ void bcm4329_fw_realize(BCM4329State *s, Error **errp)
     }
     /* the nic keeps the chip's own address, which the device tree reports to the driver too */
     s->conf.macaddr = s->mac;
-    s->nic = qemu_new_nic(&fw_net_info, &s->conf, object_get_typename(OBJECT(s)), dev->id,
+    s->nic = qemu_new_nic(&fw_net_info, &s->conf, object_get_typename(OBJECT(dev)), dev->id,
                           &dev->mem_reentrancy_guard, s);
     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->mac.a);
 }
 
-void bcm4329_fw_unrealize(BCM4329State *s)
+void bcm_wlan_fw_unrealize(BCMWLANFw *s)
 {
     if (s->nic) {
         qemu_del_nic(s->nic);
@@ -740,7 +829,7 @@ void bcm4329_fw_unrealize(BCM4329State *s)
     g_clear_pointer(&s->join_timer, timer_free);
 }
 
-void bcm4329_fw_reset(BCM4329State *s)
+void bcm_wlan_fw_reset(BCMWLANFw *s)
 {
     if (s->scan_timer) {
         timer_del(s->scan_timer);
@@ -753,8 +842,34 @@ void bcm4329_fw_reset(BCM4329State *s)
     s->wsec = 0;
     s->wpa_auth = 0;
     s->pm = 0;
-    s->scan_state = BCM4329_SCAN_IDLE;
-    s->link_state = BCM4329_LINK_DOWN;
+    s->scan_state = BCM_WLAN_SCAN_IDLE;
+    s->escan = false;
+    s->escan_id = 0;
+    s->link_state = BCM_WLAN_LINK_DOWN;
     memset(s->join_ssid, 0, sizeof(s->join_ssid));
     s->join_ssid_len = 0;
 }
+
+const VMStateDescription vmstate_bcm_wlan_fw = {
+    .name = "bcm-wlan-fw",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(event_mask, BCMWLANFw, BCM_WLAN_EVENT_MASK_LEN),
+        VMSTATE_BOOL(event_mask_set, BCMWLANFw),
+        VMSTATE_UINT32(infra, BCMWLANFw),
+        VMSTATE_UINT32(auth, BCMWLANFw),
+        VMSTATE_UINT32(wsec, BCMWLANFw),
+        VMSTATE_UINT32(wpa_auth, BCMWLANFw),
+        VMSTATE_UINT32(pm, BCMWLANFw),
+        VMSTATE_UINT32(scan_state, BCMWLANFw),
+        VMSTATE_BOOL(escan, BCMWLANFw),
+        VMSTATE_UINT16(escan_id, BCMWLANFw),
+        VMSTATE_UINT32(link_state, BCMWLANFw),
+        VMSTATE_UINT8_ARRAY(join_ssid, BCMWLANFw, BCM_WLAN_SSID_MAX),
+        VMSTATE_UINT32(join_ssid_len, BCMWLANFw),
+        VMSTATE_TIMER_PTR(scan_timer, BCMWLANFw),
+        VMSTATE_TIMER_PTR(join_timer, BCMWLANFw),
+        VMSTATE_END_OF_LIST()
+    }
+};
