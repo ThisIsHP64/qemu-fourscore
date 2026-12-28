@@ -461,8 +461,9 @@ bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats 
         stats->gpu_us -= stats->gpu_us ? load.us : 0;
     }
     err = fb.load_error;
-    if (!err && down == 1 && fb.dirty_y1 <= fb.dirty_y0) {
+    if (!err && !fb.pixels && !fb.drawn) {
         /* nothing was drawn, so nothing was loaded, but a target that is not there is still worth a report */
+        fb.dirty_y0 = fb.dirty_y1 = 0;
         uint32_t *row = malloc((size_t)tw * sizeof(*row));
 
         err = row ? load_target(&load, row, 0, 1) : "out of memory";
