@@ -475,11 +475,21 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
 
 void HELPER(sev)(CPUARMState *env)
 {
-    CPUState *cs = env_cpu(env);
+    CPUState *cs;
+
     CPU_FOREACH(cs) {
-        ARMCPU *target_cpu = ARM_CPU(cs);
-        target_cpu->env.event_register = true;
-        if (!qemu_cpu_is_self(cs)) {
+        qatomic_set(&ARM_CPU(cs)->env.event_register, true);
+    }
+    /* pairs with the barrier in arm_sleep_for_event */
+    smp_mb();
+    /*
+     * a guest may send an event with every lock it releases, and a kick costs the target a trip through its main loop,
+     * so only the cores that wait for one get it
+     */
+    CPU_FOREACH(cs) {
+        if (!qemu_cpu_is_self(cs) && qatomic_read(&ARM_CPU(cs)->env.halt_reason) == HALT_WFE) {
+            /* without the lock the kick could fall between the core's last look at the event and its wait */
+            BQL_LOCK_GUARD();
             qemu_cpu_kick(cs);
         }
     }
@@ -574,6 +584,13 @@ static int64_t gt_calc_next_event_stream(CPUARMState *env)
 
     return next_time;
 }
+
+/* either the core sees an event sent from here on when it looks for work, or helper_sev sees that the core sleeps */
+static void arm_sleep_for_event(CPUARMState *env)
+{
+    qatomic_set(&env->halt_reason, HALT_WFE);
+    smp_mb();
+}
 #endif
 
 void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
@@ -635,7 +652,7 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
         }
     }
 
-    env->halt_reason = HALT_WFE;
+    arm_sleep_for_event(env);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
     cpu_loop_exit(cs);
@@ -730,7 +747,7 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
         }
     }
 
-    env->halt_reason = HALT_WFE;
+    arm_sleep_for_event(env);
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
     cpu_loop_exit(cs);
