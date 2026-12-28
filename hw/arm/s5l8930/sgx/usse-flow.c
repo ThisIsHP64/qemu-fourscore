@@ -8,6 +8,8 @@
 #endif
 
 #define STEP_LIMIT 65536
+/* a table that holds nearly every program, and one for the largest that fits */
+#define VISIT_SMALL 512
 #define VISIT_SLOTS 8192
 
 bool usse_insn_is_end(uint64_t w)
@@ -83,30 +85,34 @@ static uint32_t absolute_target(uint32_t code_base, uint64_t w)
     return code_base + LO(w, 0, 17) * 8;
 }
 
+typedef struct VisitSlot {
+    uint64_t word;
+    uint32_t addr;
+    bool used;
+} VisitSlot;
+
 typedef struct Visit {
-    uint32_t addr[VISIT_SLOTS];
-    uint64_t word[VISIT_SLOTS];
-    bool used[VISIT_SLOTS];
-    uint32_t count;
+    uint32_t count, limit, slots;
+    VisitSlot slot[];
 } Visit;
 
 static bool visit_add(Visit *v, uint32_t addr, uint64_t word, bool *was_new)
 {
-    uint32_t h = (addr >> 3) * 2654435761u % VISIT_SLOTS;
+    uint32_t h = (addr >> 3) * 2654435761u % v->slots;
 
-    for (uint32_t i = 0; i < VISIT_SLOTS; i++, h = (h + 1) % VISIT_SLOTS) {
-        if (!v->used[h]) {
-            if (v->count >= USSE_MAX_INSNS) {
+    for (uint32_t i = 0; i < v->slots; i++, h = (h + 1) % v->slots) {
+        VisitSlot *slot = &v->slot[h];
+
+        if (!slot->used) {
+            if (v->count >= v->limit) {
                 return false;
             }
-            v->used[h] = true;
-            v->addr[h] = addr;
-            v->word[h] = word;
+            *slot = (VisitSlot){ .word = word, .addr = addr, .used = true };
             v->count++;
             *was_new = true;
             return true;
         }
-        if (v->addr[h] == addr) {
+        if (slot->addr == addr) {
             *was_new = false;
             return true;
         }
@@ -127,10 +133,10 @@ static bool quad_aware(bool usse2, uint64_t w)
     return op == 0x1c || (usse2 ? usse2_is_deriv(w) : op == 0x04);
 }
 
-USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, bool usse2, uint32_t code_base,
-                             uint32_t entry_va, uint32_t phase_va)
+static USSEStatus program_walk(USSEProgram *prog, const SGXMem *mem, bool usse2, uint32_t code_base,
+                               uint32_t entry_va, uint32_t phase_va, uint32_t slots, bool *full)
 {
-    Visit *v = calloc(1, sizeof(*v));
+    Visit *v = calloc(1, sizeof(*v) + slots * sizeof(v->slot[0]));
     uint32_t *work = malloc(USSE_MAX_INSNS * sizeof(uint32_t)), nwork = 0;
     uint32_t lo = entry_va, hi = entry_va;
     USSEStatus status = USSE_OK;
@@ -142,6 +148,8 @@ USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, bool usse2, u
         free(work);
         return USSE_ERR_FETCH;
     }
+    v->slots = slots;
+    v->limit = slots / 2;
     work[nwork++] = entry_va;
     if (phase_va) {
         work[nwork++] = phase_va;
@@ -158,6 +166,7 @@ USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, bool usse2, u
                 goto out;
             }
             if (!visit_add(v, addr, w, &fresh)) {
+                *full = true;
                 status = USSE_ERR_FETCH;
                 goto out;
             }
@@ -214,17 +223,28 @@ USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, bool usse2, u
     memset(prog->insn, 0, prog->count * sizeof(prog->insn[0]));
     prog->quad_ops = false;
     prog->mem_stores = false;
-    for (uint32_t i = 0; i < VISIT_SLOTS; i++) {
-        if (v->used[i]) {
-            prog->insn[(v->addr[i] - lo) / 8] = v->word[i];
-            prog->quad_ops |= quad_aware(usse2, v->word[i]);
-            prog->mem_stores |= (v->word[i] >> 59) == 0x1e;
+    for (uint32_t i = 0; i < slots; i++) {
+        const VisitSlot *slot = &v->slot[i];
+
+        if (slot->used) {
+            prog->insn[(slot->addr - lo) / 8] = slot->word;
+            prog->quad_ops |= quad_aware(usse2, slot->word);
+            prog->mem_stores |= (slot->word >> 59) == 0x1e;
         }
     }
 out:
     free(v);
     free(work);
     return status;
+}
+
+USSEStatus usse_program_load(USSEProgram *prog, const SGXMem *mem, bool usse2, uint32_t code_base,
+                             uint32_t entry_va, uint32_t phase_va)
+{
+    bool full = false;
+    USSEStatus status = program_walk(prog, mem, usse2, code_base, entry_va, phase_va, VISIT_SMALL, &full);
+
+    return full ? program_walk(prog, mem, usse2, code_base, entry_va, phase_va, VISIT_SLOTS, &full) : status;
 }
 
 bool usse_program_uses_code_base(const USSEProgram *prog)

@@ -373,6 +373,9 @@ static void split_texel(uint32_t format, uint32_t v, uint32_t c[4])
 
 enum { LANE_0 = 4, LANE_1 = 5 };
 
+/* a stored 32 bit texel at any alignment */
+typedef uint32_t __attribute__((aligned(1), may_alias)) Texel32;
+
 static uint32_t swizzle_texel(const SGXTexture *t, uint32_t v)
 {
     uint32_t c[6], out = 0;
@@ -392,22 +395,33 @@ static bool read_bytes(const SGXMem *mem, uint32_t addr, void *buf, size_t len)
 }
 
 /*
- * a linear texture with a stride wider than its rows reads each row on its own: the padding need not be mapped.
+ * a linear texture with a stride wider than its rows reads each row on its own: the padding need not be mapped. the
+ * rows land to_stride bytes apart.
  * a tiled swap buffer sampled through the bif has a 1024 texel stride over a 640 texel image, and only the
  * pages under the image are mapped in each band
  */
-static bool read_rows(const SGXMem *mem, uint32_t addr, uint8_t *buf, size_t stride, size_t row, uint32_t h)
+static bool read_rows(const SGXMem *mem, uint32_t addr, uint8_t *buf, size_t stride, size_t to_stride, size_t row,
+                      uint32_t h)
 {
     if (row == stride) {
         return read_bytes(mem, addr, buf, stride * h);
     }
-    memset(buf, 0, stride * (h - 1) + row);
+    if (to_stride != row) {
+        memset(buf, 0, to_stride * (h - 1) + row);
+    }
     for (uint32_t y = 0; y < h; y++) {
-        if (!read_bytes(mem, addr + (uint32_t)(y * stride), buf + y * stride, row)) {
+        if (!read_bytes(mem, addr + (uint32_t)(y * stride), buf + y * to_stride, row)) {
             return false;
         }
     }
     return true;
+}
+
+/* the row length in texels of a linear level as read_level returns it: 32 bit texels lose the stride's padding, a pair
+ * of smaller ones may share chroma across it */
+static uint32_t raw_pitch(const SGXTexture *t, uint32_t w)
+{
+    return texel_bytes(t->format) == 4 ? w : t->pitch;
 }
 
 /* reads the stored bytes of one face's level of size w x h at addr into a new buffer (*raw, *len) */
@@ -429,11 +443,12 @@ static bool read_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, ui
 
             bytes = ((size_t)sgx_block_index(across * SGX_BLOCK_PIXELS - 1, h - 1, t->pitch) + 1) * bpp;
         } else {
-            bytes = (size_t)t->pitch * bpp * (h - 1) + (size_t)w * bpp;
+            bytes = (size_t)raw_pitch(t, w) * bpp * (h - 1) + (size_t)w * bpp;
         }
     }
     raw = malloc(bytes);
-    if (!raw || !(t->layout == TEXLAYOUT_LINEAR ? read_rows(mem, addr, raw, (size_t)t->pitch * bpp, (size_t)w * bpp, h)
+    if (!raw || !(t->layout == TEXLAYOUT_LINEAR ? read_rows(mem, addr, raw, (size_t)t->pitch * bpp,
+                                                            (size_t)raw_pitch(t, w) * bpp, (size_t)w * bpp, h)
                                                 : read_bytes(mem, addr, raw, bytes))) {
         snprintf(err, errlen, "texture at %#x (%zu bytes) unmapped", addr, bytes);
         free(raw);
@@ -444,6 +459,43 @@ static bool read_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, ui
     return true;
 }
 
+/*
+ * n consecutive 32 bit texels: every output byte is one of the texel's bytes, 0 or 255. render targets come back as
+ * such textures in each step of a blur, so they decode in bulk
+ */
+__attribute__((optimize("O3")))
+static void swizzle_words(const SGXTexture *t, const uint8_t *from, uint32_t *to, uint32_t n)
+{
+    uint32_t shift[4], keep[4], set = 0;
+
+    for (int i = 0; i < 4; i++) {
+        keep[i] = t->lane[i] < 4 ? 0xffu : 0;
+        shift[i] = t->lane[i] < 4 ? 8u * t->lane[i] : 0;
+        set |= t->lane[i] == LANE_1 ? 0xffu << (8 * i) : 0;
+    }
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t v = ((const Texel32 *)from)[k];
+
+        to[k] = set | (v >> shift[0] & keep[0]) | (v >> shift[1] & keep[1]) << 8 | (v >> shift[2] & keep[2]) << 16 |
+                (v >> shift[3] & keep[3]) << 24;
+    }
+}
+
+/* a linear or blocked image of 32 bit texels a row or a block's row at a time */
+static void decode_words(const SGXTexture *t, const uint8_t *raw, uint32_t w, uint32_t h, uint32_t *out)
+{
+    bool linear = t->layout == TEXLAYOUT_LINEAR;
+
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0, n; x < w; x += n) {
+            size_t idx = linear ? (size_t)y * raw_pitch(t, w) : sgx_block_index(x, y, t->pitch);
+
+            n = linear || w - x < SGX_BLOCK_PIXELS ? w - x : SGX_BLOCK_PIXELS;
+            swizzle_words(t, raw + idx * 4, out + (size_t)y * w + x, n);
+        }
+    }
+}
+
 /* decodes one face's level of size w x h from the bytes read_level returned */
 static void decode_texels(const SGXTexture *t, const uint8_t *raw, uint32_t w, uint32_t h, uint32_t *out)
 {
@@ -451,6 +503,9 @@ static void decode_texels(const SGXTexture *t, const uint8_t *raw, uint32_t w, u
 
     if (t->format == TEXFMT_PVRTC2 || t->format == TEXFMT_PVRTC4) {
         sgx_tex_decode_pvrtc(raw, w, h, t->format == TEXFMT_PVRTC2, out);
+    } else if (t->rgba && (t->format == TEXFMT_BGRA8888 || t->format == TEXFMT_RGBA8888) &&
+               (t->layout == TEXLAYOUT_LINEAR || t->layout == TEXLAYOUT_SURFACE)) {
+        decode_words(t, raw, w, h, out);
     } else if (block_format(t->format)) {
         /* dxt and etc1 blocks, 4 x 4 texels, in the twiddled order of the block grid */
         uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, bsize = t->format == TEXFMT_DXT1 || t->format == TEXFMT_ETC1 ? 8 : 16;
@@ -482,7 +537,7 @@ static void decode_texels(const SGXTexture *t, const uint8_t *raw, uint32_t w, u
                 uint32_t v = 0;
 
                 if (t->layout == TEXLAYOUT_LINEAR) {
-                    idx = (size_t)y * t->pitch + x;
+                    idx = (size_t)y * raw_pitch(t, w) + x;
                 } else if (t->layout == TEXLAYOUT_SURFACE) {
                     idx = sgx_block_index(x, y, t->pitch);
                 } else {

@@ -129,6 +129,54 @@ static uint32_t pixel_threads(const Renderer *r)
     return threads > MAX_THREADS ? MAX_THREADS : threads;
 }
 
+bool render_frame_pixels(Renderer *r)
+{
+    SGXFrame *fb = r->fb;
+
+    if (fb->pixels) {
+        return true;
+    }
+    fb->pixels = malloc((size_t)fb->width * fb->height * sizeof(*fb->pixels));
+    if (!fb->pixels) {
+        fb->load_error = "out of memory";
+    } else {
+        fb->load_error = fb->load(fb->opaque, fb->pixels, fb->dirty_y0, fb->dirty_y1);
+    }
+    if (fb->load_error) {
+        free(fb->pixels);
+        fb->pixels = NULL;
+        return false;
+    }
+    return true;
+}
+
+bool render_isp_state(Renderer *r)
+{
+    size_t npix = (size_t)r->fb->width * r->fb->height;
+
+    if (r->depth) {
+        return true;
+    }
+    r->mask = malloc(npix);
+    r->stencil = calloc(npix, 1);
+    r->depth = malloc(npix * sizeof(*r->depth));
+    if (!r->mask || !r->stencil || !r->depth) {
+        free(r->mask);
+        free(r->stencil);
+        free(r->depth);
+        r->mask = r->stencil = NULL;
+        r->depth = NULL;
+        note_error(r, "out of memory for the depth and stencil state");
+        return false;
+    }
+    /* every tile starts at the background depth and stencil 0 unless the zls loads what a render stored */
+    memset(r->mask, 1, npix);
+    for (size_t i = 0; i < npix; i++) {
+        r->depth[i] = r->job->zls.bg_depth;
+    }
+    return true;
+}
+
 /* draws rows y0 to y1 (whole bands) on the cpu threads: setups when given, else every primitive */
 static void cpu_pixel_stage(Renderer *r, const PrimSetup *setups, uint32_t nsetups, uint32_t y0, uint32_t y1)
 {
@@ -137,6 +185,9 @@ static void cpu_pixel_stage(Renderer *r, const PrimSetup *setups, uint32_t nsetu
     pthread_t tid[MAX_THREADS];
     bool started[MAX_THREADS] = { false };
 
+    if (!render_frame_pixels(r) || !render_isp_state(r)) {
+        return;
+    }
     for (uint32_t t = 0; t < threads; t++) {
         /* a frame whose height is no multiple of the band keeps its last, partial band */
         workers[t] = (Worker){ .r = r, .next_band = &next, .first_band = y0 / SGX_TILE_ROWS,
@@ -207,6 +258,9 @@ static void zls_load(Renderer *r)
     const SGXZls *z = &r->job->zls;
     uint32_t w = r->fb->width, h = r->fb->height, n = zls_padded_pixels(w, h);
 
+    if (!(z->ctl & (SGX_ZLS_DEPTH_LOAD | SGX_ZLS_STENCIL_LOAD)) || !render_isp_state(r)) {
+        return;
+    }
     if (z->depth && (z->ctl & SGX_ZLS_DEPTH_LOAD)) {
         float *buf = malloc((size_t)n * sizeof(*buf));
 
@@ -236,7 +290,7 @@ static void zls_store(Renderer *r)
     const SGXZls *z = &r->job->zls;
     uint32_t w = r->fb->width, h = r->fb->height, n = zls_padded_pixels(w, h);
 
-    if (!z->ctl || !z->depth) {
+    if (!z->ctl || !z->depth || !render_isp_state(r)) {
         return;
     }
     float *buf = malloc((size_t)n * sizeof(*buf));
@@ -281,7 +335,6 @@ static void free_renderer(Renderer *r)
 bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SGXRenderStats *stats)
 {
     Renderer *r = calloc(1, sizeof(*r));
-    size_t npix = (size_t)fb->width * fb->height;
     uint64_t t0, t1, t2, t3;
     bool ended;
 
@@ -300,18 +353,10 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
     sgx_tex_cache_init(&r->tex, mem, job->core, job->texstore);
     r->vcache_slot = malloc(MAX_INDEX * sizeof(*r->vcache_slot));
     r->vcache_stamp = calloc(MAX_INDEX, sizeof(*r->vcache_stamp));
-    r->mask = malloc(npix);
-    r->depth = malloc(npix * sizeof(*r->depth));
-    r->stencil = calloc(npix, 1);
-    if (!r->vcache_slot || !r->vcache_stamp || !r->mask || !r->depth || !r->stencil) {
+    if (!r->vcache_slot || !r->vcache_stamp) {
         free_renderer(r);
         free(r);
         return false;
-    }
-    memset(r->mask, 1, npix);
-    /* every tile starts at the background depth and stencil 0 unless the zls loads what a render stored */
-    for (size_t i = 0; i < npix; i++) {
-        r->depth[i] = job->zls.bg_depth;
     }
     t0 = now_us();
     zls_load(r);
@@ -350,34 +395,59 @@ static void downscale_rows(const SGXFrame *fb, uint32_t *out, uint32_t w, uint32
     }
 }
 
+typedef struct TargetLoad {
+    const SGXRenderJob *job;
+    const SGXMem *mem;
+    uint32_t width, height;
+    uint64_t us;
+} TargetLoad;
+
+static const char *load_target(void *opaque, uint32_t *pixels, uint32_t y0, uint32_t y1)
+{
+    TargetLoad *l = opaque;
+    uint64_t start = now_us();
+    const char *why;
+
+    sgx_pbe_surface_load(l->mem, l->job->pbe, l->width, l->height, y0, y1, pixels, &why);
+    l->us += now_us() - start;
+    return why;
+}
+
 bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats *stats, bool *ended,
                      const char **why)
 {
     uint32_t tw = sgx_job_width(job), th = sgx_job_height(job), down = sgx_job_downscale(job);
-    SGXFrame fb = { .width = sgx_job_frame_width(job), .height = sgx_job_frame_height(job) };
+    TargetLoad load = { .job = job, .width = tw, .height = th };
+    SGXFrame fb = { .width = sgx_job_frame_width(job), .height = sgx_job_frame_height(job), .load = load_target,
+                    .opaque = &load };
     uint32_t *target = NULL;
     const char *err = NULL;
     bool ok = false;
+    SGXPbeTarget layout;
     SGXBifMem bif;
-    uint64_t io = 0, start;
+    uint64_t start;
 
     /* every gpu access goes through the bif, which tiles the swap chain's range */
     mem = sgx_bif_mem_init(&bif, mem, job->bif);
+    load.mem = mem;
     memset(stats, 0, sizeof(*stats));
     *ended = false;
-    fb.pixels = malloc((size_t)fb.width * fb.height * sizeof(uint32_t));
-    target = down > 1 ? malloc((size_t)tw * th * sizeof(uint32_t)) : fb.pixels;
-    if (!fb.pixels || !target) {
-        err = "out of memory";
+    err = sgx_pbe_decode(job->pbe, &layout);
+    if (err) {
         goto out;
     }
     /* the tiles start as the target's previous contents, which partial draws rely on */
-    start = now_us();
-    if (!sgx_pbe_surface_load(mem, job->pbe, tw, th, 0, th, target, &err)) {
-        goto out;
-    }
-    io = now_us() - start;
     if (down > 1) {
+        fb.pixels = malloc((size_t)fb.width * fb.height * sizeof(uint32_t));
+        target = malloc((size_t)tw * th * sizeof(uint32_t));
+        if (!fb.pixels || !target) {
+            err = "out of memory";
+            goto out;
+        }
+        err = load_target(&load, target, 0, th);
+        if (err) {
+            goto out;
+        }
         for (uint32_t y = 0; y < fb.height; y++) {
             for (uint32_t x = 0; x < fb.width; x++) {
                 fb.pixels[(size_t)y * fb.width + x] = target[(size_t)(y / down) * tw + x / down];
@@ -385,22 +455,37 @@ bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats 
         }
     }
     *ended = sgx_render_run(job, mem, &fb, stats);
+    if (down == 1) {
+        /* the load ran inside the pixel stage */
+        stats->pixel_us -= load.us;
+        stats->gpu_us -= stats->gpu_us ? load.us : 0;
+    }
+    err = fb.load_error;
+    if (!err && down == 1 && fb.dirty_y1 <= fb.dirty_y0) {
+        /* nothing was drawn, so nothing was loaded, but a target that is not there is still worth a report */
+        uint32_t *row = malloc((size_t)tw * sizeof(*row));
+
+        err = row ? load_target(&load, row, 0, 1) : "out of memory";
+        free(row);
+    }
+    if (err) {
+        goto out;
+    }
     ok = true;
     if (fb.dirty_y1 > fb.dirty_y0) {
         uint32_t y0 = fb.dirty_y0 / down, y1 = (fb.dirty_y1 + down - 1) / down;
+        const uint32_t *rows = down > 1 ? target : (fb.drawn ? fb.drawn : fb.pixels);
 
         if (down > 1) {
             downscale_rows(&fb, target, tw, y0, y1 < th ? y1 : th);
         }
         start = now_us();
-        ok = sgx_pbe_surface_store(mem, job->pbe, tw, th, y0, y1 < th ? y1 : th, target, &err);
-        io += now_us() - start;
+        ok = sgx_pbe_surface_store(mem, job->pbe, tw, th, y0, y1 < th ? y1 : th, rows, &err);
+        load.us += now_us() - start;
     }
-    stats->io_us += io;
 out:
-    if (target != fb.pixels) {
-        free(target);
-    }
+    stats->io_us += load.us;
+    free(target);
     free(fb.pixels);
     if (why) {
         *why = err;

@@ -863,6 +863,43 @@ static bool mem_read(void *opaque, uint32_t dva, void *buf, size_t len)
     return true;
 }
 
+typedef struct LongProgram {
+    uint32_t count;
+} LongProgram;
+
+/* nops at 0x1000, the last with the end flag */
+static bool long_read(void *opaque, uint32_t dva, void *buf, size_t len)
+{
+    const LongProgram *l = opaque;
+    uint32_t i = (dva - 0x1000) / 8;
+    uint64_t w = i + 1 == l->count ? 0xf804014000000000ull : 0xf800014000000000ull;
+
+    if (dva < 0x1000 || i >= l->count || len != 8) {
+        return false;
+    }
+    memcpy(buf, &w, 8);
+    return true;
+}
+
+/* programs on both sides of the size of the small walk table, and one too long for either */
+static void test_program_load_long(void)
+{
+    const uint32_t counts[] = { 1, 255, 256, 257, 1000, USSE_MAX_INSNS };
+    USSEProgram *prog = g_new(USSEProgram, 1);
+    LongProgram l;
+    SGXMem mem = { .opaque = &l, .read = long_read };
+
+    for (size_t i = 0; i < ARRAY_SIZE(counts); i++) {
+        l.count = counts[i];
+        g_assert_cmpint(usse_program_load(prog, &mem, true, 0x1000, 0x1000, 0), ==, USSE_OK);
+        g_assert_cmpuint(prog->count, ==, counts[i]);
+        g_assert_cmphex(prog->insn[counts[i] - 1], ==, 0xf804014000000000ull);
+    }
+    l.count = USSE_MAX_INSNS + 1;
+    g_assert_cmpint(usse_program_load(prog, &mem, true, 0x1000, 0x1000, 0), ==, USSE_ERR_FETCH);
+    g_free(prog);
+}
+
 static void test_program_load_stops_at_end(void)
 {
     static const uint64_t code[2] = { W(0xa0000000, 0x28851001), W(0xa0000000, 0x28851001) };
@@ -1086,6 +1123,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse/derivative", test_derivative);
     g_test_add_func("/sgx/usse/unsupported", test_unsupported_is_reported);
     g_test_add_func("/sgx/usse/program-load", test_program_load_stops_at_end);
+    g_test_add_func("/sgx/usse/program-load-long", test_program_load_long);
     g_test_add_func("/sgx/usse/end-of-tile-emit-log", test_end_of_tile_emit_log);
     g_test_add_func("/sgx/usse/pck-end", test_pck_end);
     g_test_add_func("/sgx/usse/doutu-second-phase", test_doutu_second_phase);

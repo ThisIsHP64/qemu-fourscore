@@ -1095,6 +1095,7 @@ static const MemoryRegionOps clcd_ops = {
 static void dp_vblank_tick(void *opaque)
 {
     S5L8930DisplayPipeState *s = opaque;
+    int64_t period = NANOSECONDS_PER_SECOND / s->vblank_hz, now;
 
     s->regs[DP_INT_STATUS / 4] |= DP_INT_VBLANK;
     if (s->s5l8950 && (s->clcd_regs[CLCD_VIDCON / 4] & CLCD_VIDCON_EN)) {
@@ -1119,8 +1120,16 @@ static void dp_vblank_tick(void *opaque)
         }
     }
     qemu_irq_pulse(s->vblank_out);
-    timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              NANOSECONDS_PER_SECOND / s->vblank_hz);
+    /*
+     * counted from this blank's due time, since the work above and the wait for the timer would otherwise stretch every
+     * period. after a pause the blanks missed are dropped
+     */
+    s->vblank_due += period;
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (s->vblank_due <= now) {
+        s->vblank_due = now + period;
+    }
+    timer_mod(s->vblank_timer, s->vblank_due);
 }
 
 static void dp_apply_boot_fb(S5L8930DisplayPipeState *s)
@@ -1204,7 +1213,8 @@ static void dp_realize(DeviceState *dev, Error **errp)
     qemu_console_resize(s->con, s->frame_width, s->frame_height);
     if (s->vblank_hz) {
         s->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dp_vblank_tick, s);
-        timer_mod(s->vblank_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND);
+        s->vblank_due = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND;
+        timer_mod(s->vblank_timer, s->vblank_due);
     }
 }
 

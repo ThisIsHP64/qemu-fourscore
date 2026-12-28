@@ -1106,6 +1106,49 @@ static void test_synth_execute_downscale(void)
     syn_free(s);
 }
 
+/*
+ * a job loads only the rows it draws, and draws without a common tile may run at once. so: what it does not cover keeps
+ * the target's old pixels, and where rectangles overlap the later one is on top
+ */
+static void test_synth_execute_partial(void)
+{
+    Synth *s = syn_new();
+    SGXRenderStats stats;
+    SGXMem mem = { .opaque = s, .read = syn_read, .write = syn_write };
+    SGXRenderJob job = { .vdm_start = SYN_VDM, .pbe = { 0, (HEIGHT - 1) << 12 | (WIDTH - 1), 0x01ff8000, TARGET },
+                         .threads = 2, .scale = 1 };
+    const struct { int x0, y0, x1, y1; uint32_t colour; } rects[] = {
+        { 101, 203, 300, 300, 0xff0000feu }, { 400, 210, 500, 260, 0xff00fe00u }, { 250, 250, 420, 330, 0xfffe0000u },
+        { 10, 220, 60, 240, 0xff808080u }, { 260, 255, 280, 270, 0xff102030u },
+    };
+    uint32_t *want = g_new(uint32_t, TARGET_BYTES / 4), *got = (uint32_t *)s->surface;
+    const char *why = "unset";
+    bool ended = false;
+
+    for (uint32_t i = 0; i < TARGET_BYTES / 4; i++) {
+        want[i] = got[i] = i * 2654435761u;
+    }
+    job.zls.bg_depth = 1.0f;
+    job.code_base[2] = 0x94000000;
+    syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+    for (size_t k = 0; k < ARRAY_SIZE(rects); k++) {
+        syn_rect(s, rects[k].x0, rects[k].y0, rects[k].x1, rects[k].y1, 0.5f, rects[k].colour);
+        for (int y = rects[k].y0; y < rects[k].y1; y++) {
+            for (int x = rects[k].x0; x < rects[k].x1; x++) {
+                want[(size_t)y * 1024 + x] = rects[k].colour;
+            }
+        }
+    }
+    syn_vdm(s, 0xc0000000u);
+    g_assert_true(execute(&job, &mem, &stats, &ended, &why, (const Mutable[]){ { s->surface, TARGET_BYTES } }, 1));
+    g_assert_true(ended);
+    g_assert_null(why);
+    g_assert_cmpuint(stats.errors, ==, 0);
+    g_assert_cmpmem(want, TARGET_BYTES, got, TARGET_BYTES);
+    g_free(want);
+    syn_free(s);
+}
+
 /* the zls order covers every pixel of a padded buffer once, and a tile is 512 words of 32 x 16 */
 static void test_zls_index(void)
 {
@@ -1761,6 +1804,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/synth/msaa-scale", test_synth_msaa_scale);
     g_test_add_func("/sgx/render/synth/execute-downscale", test_synth_execute_downscale);
     g_test_add_func("/sgx/render/synth/zls-reload", test_synth_zls_reload);
+    g_test_add_func("/sgx/render/synth/execute-partial", test_synth_execute_partial);
     g_test_add_func("/sgx/render/543/iterated-c10", test_543_iterated_c10);
     g_test_add_func("/sgx/render/543/sample-formats", test_543_sample_formats);
     g_test_add_func("/sgx/render/543/dependent-samples", test_543_dependent_samples);

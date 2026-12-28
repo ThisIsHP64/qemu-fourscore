@@ -6,6 +6,9 @@
  *   sgx-replay --compare [--time] [--gpu=DEVICE] [--cache=PATH] [--no-wait] JOB...
  *       renders every job on the cpu and on the gpu from the same pages and counts the pixels of the target
  *       and the bytes of memory (depth and stencil stores included) that differ
+ *   sgx-replay --bench=N [--gpu[=DEVICE]] [--cache=PATH] JOB...
+ *       renders every job once to warm up, then all of them in order N times, and prints the time of an average
+ *       render; nothing is read back or compared, so a profile of it shows the renderer alone
  *
  * the gpu waits for each pipeline's compile, so every draw it can take runs on it; --no-wait leaves draws
  * whose pipeline is still compiling to the cpu as a live render does. --cache keeps the pipeline cache in
@@ -18,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "job.h"
 #include "pbe.h"
 #include "render.h"
@@ -27,6 +31,7 @@
 #endif
 
 #define PAGE 0x1000u
+#define TEX_STORE_LIMIT ((size_t)256 << 20)
 #define MAGIC 0x4a584753u
 
 typedef struct Pages {
@@ -51,6 +56,9 @@ typedef struct Run {
     uint32_t *back;  /* the target read back through the bif, width * height */
     uint8_t *mem;    /* every page after the render (compare runs only) */
 } Run;
+
+/* decoded textures kept across every job of the run, as a live session keeps them across renders */
+static SGXTexStore *texstore;
 
 static const uint8_t *find_page(const Pages *p, uint32_t dva)
 {
@@ -226,8 +234,6 @@ static bool load_job(const char *path, Job *j, bool keep_pristine)
 }
 
 /* renders the job from its captured pages with the given pixel stage and reads the target back */
-/* decoded textures kept across every job of the run, as a live session keeps them across renders */
-static SGXTexStore *texstore;
 
 static bool run_job(Job *j, SGXVkPixel *gpu, Run *run)
 {
@@ -327,12 +333,90 @@ static uint32_t pixel_delta(uint32_t a, uint32_t b)
     return d;
 }
 
+static void add_stats(SGXRenderStats *to, const SGXRenderStats *st)
+{
+    to->front_us += st->front_us;
+    to->pixel_us += st->pixel_us;
+    to->gpu_us += st->gpu_us;
+    to->io_us += st->io_us;
+    to->plan_us += st->plan_us;
+    to->save_us += st->save_us;
+    to->copy_us += st->copy_us;
+    to->wait_us += st->wait_us;
+    to->gpu_draws += st->gpu_draws;
+    to->cpu_fallback_draws += st->cpu_fallback_draws;
+    to->cpu_unsupported_draws += st->cpu_unsupported_draws;
+    to->gpu_reruns += st->gpu_reruns;
+}
+
+static uint64_t clock_us(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+/* renders the jobs rounds times over and prints the time of an average render */
+static int bench(char **paths, int count, uint32_t rounds, SGXVkPixel *gpu)
+{
+    Job *jobs = calloc((size_t)count, sizeof(*jobs));
+    SGXRenderStats total = { 0 };
+    uint64_t start = 0;
+    int status = 0;
+
+    for (int i = 0; jobs && i < count; i++) {
+        if (!load_job(paths[i], &jobs[i], false)) {
+            status = 1;
+        }
+    }
+    for (uint32_t round = 0; jobs && !status && round <= rounds; round++) {
+        if (round == 1) {
+            memset(&total, 0, sizeof(total));
+            start = clock_us();
+        }
+        /* a live phone's frames change, so a round finds none of the last one's textures */
+        if (texstore) {
+            sgx_tex_store_free(texstore);
+            texstore = sgx_tex_store_new(TEX_STORE_LIMIT);
+        }
+        for (int i = 0; i < count; i++) {
+            SGXRenderStats st;
+            const char *why;
+            bool ended;
+
+            jobs[i].job.gpu = gpu;
+            jobs[i].job.texstore = texstore;
+            if (!sgx_job_execute(&jobs[i].job, &jobs[i].mem, &st, &ended, &why)) {
+                fprintf(stderr, "%s: %s\n", paths[i], why);
+                status = 1;
+            }
+            add_stats(&total, &st);
+        }
+    }
+    if (jobs && !status) {
+        double n = (double)rounds * count, wall = (double)(clock_us() - start);
+
+        fprintf(stderr, "bench: %.0f renders, %.0f us each: front %.0f, io %.0f, pixel %.0f (plan %.0f, copy %.0f, "
+                "wait %.0f), rest %.0f; %u reruns\n", n, wall / n, (double)total.front_us / n, (double)total.io_us / n,
+                (double)total.pixel_us / n, (double)total.plan_us / n, (double)total.copy_us / n,
+                (double)total.wait_us / n,
+                (wall - (double)(total.front_us + total.io_us + total.pixel_us)) / n, total.gpu_reruns);
+    }
+    for (int i = 0; jobs && i < count; i++) {
+        free_job(&jobs[i]);
+    }
+    free(jobs);
+    return jobs ? status : 1;
+}
+
 static int usage(const char *argv0)
 {
     fprintf(stderr, "usage: %s [--time] [--gpu[=DEVICE]] [--cache=PATH] [--no-wait] [--no-tex-store] JOB OUT.ppm\n"
                     "       %s --compare [--time] [--warm] [--gpu=DEVICE] [--cache=PATH] [--no-wait] [--no-tex-store] "
-                    "JOB...\n",
-            argv0, argv0);
+                    "JOB...\n"
+                    "       %s --bench=N [--gpu[=DEVICE]] [--cache=PATH] [--no-tex-store] JOB...\n",
+            argv0, argv0, argv0);
     return 2;
 }
 
@@ -341,13 +425,15 @@ int main(int argc, char **argv)
     bool timing = false, compare = false, want_gpu = false, wait = true, warm = false, tex_store = true;
     const char *device = NULL, *cache = NULL;
     SGXVkPixel *gpu = NULL;
-    int first = 1, status = 0;
+    int first = 1, status = 0, rounds = 0;
 
     for (; first < argc && strncmp(argv[first], "--", 2) == 0; first++) {
         if (strcmp(argv[first], "--time") == 0) {
             timing = true;
         } else if (strcmp(argv[first], "--compare") == 0) {
             compare = want_gpu = true;
+        } else if (strncmp(argv[first], "--bench=", 8) == 0 && (rounds = atoi(argv[first] + 8)) > 0) {
+            continue;
         } else if (strcmp(argv[first], "--gpu") == 0) {
             want_gpu = true;
         } else if (strncmp(argv[first], "--gpu=", 6) == 0) {
@@ -365,10 +451,10 @@ int main(int argc, char **argv)
             return usage(argv[0]);
         }
     }
-    if (compare ? first >= argc : argc - first != 2) {
+    if (compare || rounds ? first >= argc : argc - first != 2) {
         return usage(argv[0]);
     }
-    if (tex_store && !(texstore = sgx_tex_store_new((size_t)256 << 20))) {
+    if (tex_store && !(texstore = sgx_tex_store_new(TEX_STORE_LIMIT))) {
         fprintf(stderr, "out of memory\n");
         return 1;
     }
@@ -390,7 +476,9 @@ int main(int argc, char **argv)
 #endif
     }
 
-    if (!compare) {
+    if (rounds) {
+        status = bench(argv + first, argc - first, (uint32_t)rounds, gpu);
+    } else if (!compare) {
         Job j;
         Run run;
 
@@ -458,21 +546,8 @@ int main(int argc, char **argv)
                         (unsigned long long)a.stats.pixel_us, (unsigned long long)b.stats.pixel_us,
                         (unsigned long long)b.stats.gpu_us, (unsigned long long)a.stats.front_us);
             }
-            cpu_total.front_us += a.stats.front_us;
-            cpu_total.pixel_us += a.stats.pixel_us;
-            cpu_total.io_us += a.stats.io_us;
-            gpu_total.front_us += b.stats.front_us;
-            gpu_total.pixel_us += b.stats.pixel_us;
-            gpu_total.gpu_us += b.stats.gpu_us;
-            gpu_total.io_us += b.stats.io_us;
-            gpu_total.plan_us += b.stats.plan_us;
-            gpu_total.save_us += b.stats.save_us;
-            gpu_total.copy_us += b.stats.copy_us;
-            gpu_total.wait_us += b.stats.wait_us;
-            gpu_total.gpu_draws += b.stats.gpu_draws;
-            gpu_total.cpu_fallback_draws += b.stats.cpu_fallback_draws;
-            gpu_total.cpu_unsupported_draws += b.stats.cpu_unsupported_draws;
-            gpu_total.gpu_reruns += b.stats.gpu_reruns;
+            add_stats(&cpu_total, &a.stats);
+            add_stats(&gpu_total, &b.stats);
             free(a.back);
             free(b.back);
             free(a.mem);

@@ -230,6 +230,11 @@ static bool begin(SGXVk *vk, char *err, size_t errlen)
     return true;
 }
 
+void sgx_vk_no_barrier(SGXVk *vk)
+{
+    vk->barrier = false;
+}
+
 bool sgx_vk_buffer_reserve(SGXVk *vk, SGXVkBuffer *b, VkDeviceSize size, char *err, size_t errlen)
 {
     if (b->buf && b->size >= size) {
@@ -262,27 +267,39 @@ void sgx_vk_buffer_destroy(SGXVk *vk, SGXVkBuffer *b)
     memset(b, 0, sizeof(*b));
 }
 
+void *sgx_vk_upload_map(SGXVk *vk, SGXVkBuffer *dst, VkDeviceSize off, size_t len, char *err, size_t errlen)
+{
+    VkDeviceSize at;
+
+    if (off + len > dst->size) {
+        fail(err, errlen, "upload of %zu bytes at %llu past a %llu byte buffer", len, (unsigned long long)off,
+             (unsigned long long)dst->size);
+        return NULL;
+    }
+    if (!staging_room(vk, &vk->up, false, len, &at, err, errlen) || !begin(vk, err, errlen)) {
+        return NULL;
+    }
+    VkBufferCopy copy = { .srcOffset = at, .dstOffset = off, .size = len };
+    vkCmdCopyBuffer(vk->cmd, vk->up.buf, dst->buf, 1, &copy);
+    return vk->up.map + at;
+}
+
 bool sgx_vk_upload(SGXVk *vk, SGXVkBuffer *dst, VkDeviceSize off, const void *data, size_t len, char *err,
                    size_t errlen)
 {
-    VkDeviceSize at;
+    void *to;
+    uint64_t t0;
 
     if (len == 0) {
         return true;
     }
-    if (off + len > dst->size) {
-        return fail(err, errlen, "upload of %zu bytes at %llu past a %llu byte buffer", len,
-                    (unsigned long long)off, (unsigned long long)dst->size);
-    }
-    if (!staging_room(vk, &vk->up, false, len, &at, err, errlen) || !begin(vk, err, errlen)) {
+    to = sgx_vk_upload_map(vk, dst, off, len, err, errlen);
+    if (!to) {
         return false;
     }
-    uint64_t t0 = now_us();
-
-    memcpy(vk->up.map + at, data, len);
+    t0 = now_us();
+    memcpy(to, data, len);
     vk->copy_us += now_us() - t0;
-    VkBufferCopy copy = { .srcOffset = at, .dstOffset = off, .size = len };
-    vkCmdCopyBuffer(vk->cmd, vk->up.buf, dst->buf, 1, &copy);
     return true;
 }
 

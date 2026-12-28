@@ -99,6 +99,8 @@ typedef struct Segment {
     uint32_t draw;
     const SGXVkPipeline *pipe;  /* NULL runs on the cpu */
     uint32_t tiles;             /* word of the first tile in bins */
+    uint32_t ntiles;
+    uint32_t level;             /* gpu segments of one level share no tile, see schedule */
     uint32_t gx, gy;
 } Segment;
 
@@ -110,6 +112,7 @@ typedef struct Stage {
     uint32_t nsetups;
     Segment *segs;
     uint32_t nsegs;
+    uint32_t *order;                  /* the segments as run, a level after the other */
     const SGXVkPipeline **draw_pipe;  /* per draw, NULL for the cpu */
     bool *draw_unsup;                 /* per draw, the gpu path cannot take it */
     Words draws, bins;
@@ -616,6 +619,7 @@ static bool bin_segment(Stage *s, Segment *seg)
         return false;
     }
     seg->tiles = (uint32_t)tiles_at;
+    seg->ntiles = ntouched;
     for (uint32_t k = 0, at = (uint32_t)list_at; k < ntouched; k++) {
         uint32_t t = s->touched[k];
 
@@ -641,6 +645,56 @@ static bool bin_segment(Stage *s, Segment *seg)
     }
     for (uint32_t k = 0; k < ntouched; k++) {
         s->tile_count[s->touched[k]] = 0;
+    }
+    return true;
+}
+
+/*
+ * a segment writes only pixels of its own tiles, so segments without a common tile may run in any order or at once.
+ * each gets the level after the highest one below it, and between cpu segments the levels run in turn: the gpu then
+ * waits once per level instead of once per draw, and a screen of icons has tens of draws in a few levels
+ */
+static bool schedule(Stage *s, uint32_t ntiles)
+{
+    uint32_t tw = (s->width + TILE - 1) / TILE, n = 0;
+    uint32_t *top = s->tile_at;  /* binning is over; the highest level on each tile */
+
+    s->order = malloc((s->nsegs ? s->nsegs : 1) * sizeof(*s->order));
+    if (!s->order) {
+        return false;
+    }
+    for (uint32_t i = 0, end; i < s->nsegs; i = end) {
+        uint32_t levels = 0;
+
+        if (!s->segs[i].pipe) {
+            s->order[n++] = i;
+            end = i + 1;
+            continue;
+        }
+        memset(top, 0, ntiles * sizeof(*top));
+        for (end = i; end < s->nsegs && s->segs[end].pipe; end++) {
+            Segment *seg = &s->segs[end];
+            const uint32_t *t = s->bins.w + seg->tiles;
+
+            seg->level = 0;
+            for (uint32_t k = 0; k < seg->ntiles; k++) {
+                uint32_t below = top[(t[3 * k] >> 16) * tw + (t[3 * k] & 0xffff)];
+
+                seg->level = below > seg->level ? below : seg->level;
+            }
+            seg->level++;
+            levels = seg->level > levels ? seg->level : levels;
+            for (uint32_t k = 0; k < seg->ntiles; k++) {
+                top[(t[3 * k] >> 16) * tw + (t[3 * k] & 0xffff)] = seg->level;
+            }
+        }
+        for (uint32_t level = 1; level <= levels; level++) {
+            for (uint32_t k = i; k < end; k++) {
+                if (s->segs[k].level == level) {
+                    s->order[n++] = k;
+                }
+            }
+        }
     }
     return true;
 }
@@ -691,7 +745,13 @@ static bool plan(Stage *s)
             return false;
         }
     }
-    return true;
+    return schedule(s, ntiles);
+}
+
+/* a frame whose word first is at rows, as the frame's other users index it */
+static uint32_t *frame_at(const void *rows, size_t first)
+{
+    return (uint32_t *)((uintptr_t)rows - first * sizeof(uint32_t));
 }
 
 /* the frame rows, depth and isp state of rows y0 to y1 onto the device */
@@ -703,8 +763,21 @@ static bool upload_state(Stage *s)
     uint32_t *isp, depth_bits;
     bool ok;
 
-    if (!sgx_vk_upload(vk, &s->px->buf[PX_FRAME], first * 4, r->fb->pixels + first, n * 4, s->err, sizeof(s->err))) {
-        return false;
+    if (r->fb->pixels) {
+        if (!sgx_vk_upload(vk, &s->px->buf[PX_FRAME], first * 4, r->fb->pixels + first, n * 4, s->err,
+                           sizeof(s->err))) {
+            return false;
+        }
+    } else {
+        void *rows = sgx_vk_upload_map(vk, &s->px->buf[PX_FRAME], first * 4, n * 4, s->err, sizeof(s->err));
+        const char *why = rows ? r->fb->load(r->fb->opaque, frame_at(rows, first), s->y0, s->y1) : NULL;
+
+        if (why) {
+            snprintf(s->err, sizeof(s->err), "%s", why);
+        }
+        if (!rows || why) {
+            return false;
+        }
     }
     /* untouched isp state is one value per buffer, which the device writes itself instead of a staged copy */
     if (s->pristine) {
@@ -746,7 +819,11 @@ static void commit_views(Stage *s)
     size_t first = (size_t)s->y0 * s->width, n = (size_t)(s->y1 - s->y0) * s->width;
     uint64_t t0 = now_us();
 
-    memcpy(r->fb->pixels + first, sgx_vk_view(vk, s->view_frame), n * 4);
+    if (r->fb->pixels) {
+        memcpy(r->fb->pixels + first, sgx_vk_view(vk, s->view_frame), n * 4);
+    } else {
+        r->fb->drawn = frame_at(sgx_vk_view(vk, s->view_frame), first);
+    }
     if (s->view_has_depth) {
         memcpy(r->depth + first, sgx_vk_view(vk, s->view_depth), n * 4);
     }
@@ -772,6 +849,10 @@ static bool download_state(Stage *s, uint32_t *bins_head, bool final)
 
     s->view_has_depth = !final || stores_depth;
     s->view_has_isp = !final || (stores_depth && z->stencil && (z->ctl & SGX_ZLS_STENCIL_STORE));
+    if ((s->view_has_depth || s->view_has_isp) && !render_isp_state(r)) {
+        snprintf(s->err, sizeof(s->err), "out of memory");
+        return false;
+    }
     if (!sgx_vk_readback_room(vk, n * 4 * (1 + s->view_has_depth + s->view_has_isp) + (size_t)2 * r->ndraws * 4, 4,
                               s->err, sizeof(s->err)) ||
         !sgx_vk_download_view(vk, &s->px->buf[PX_FRAME], first * 4, n * 4, &s->view_frame, s->err,
@@ -844,7 +925,8 @@ static bool upload_static(Stage *s)
     return ok;
 }
 
-static bool dispatch(Stage *s, const Segment *seg)
+/* alone: nothing recorded since the last barrier touches the segment's tiles */
+static bool dispatch(Stage *s, const Segment *seg, bool alone)
 {
     SGXVkBuffer *bufs[PX_NBUFFERS];
     RasterPush push = { .draw = seg->draw, .tiles = seg->tiles, .width = s->width, .height = s->height,
@@ -855,6 +937,9 @@ static bool dispatch(Stage *s, const Segment *seg)
     }
     for (int i = 0; i < PX_NBUFFERS; i++) {
         bufs[i] = &s->px->buf[i];
+    }
+    if (alone) {
+        sgx_vk_no_barrier(s->px->vk);
     }
     return sgx_vk_dispatch(s->px->vk, seg->pipe, bufs, &push, seg->gx, seg->gy, 1, s->err, sizeof(s->err));
 }
@@ -868,9 +953,12 @@ typedef struct Saved {
 
 static bool save_state(const Stage *s, Saved *sv)
 {
-    const Renderer *r = s->r;
+    Renderer *r = s->r;
     size_t first = (size_t)s->y0 * s->width, n = (size_t)(s->y1 - s->y0) * s->width;
 
+    if (!render_frame_pixels(r) || !render_isp_state(r)) {
+        return false;
+    }
     sv->pixels = malloc(n * 4);
     sv->depth = malloc(n * 4);
     sv->stencil = malloc(n);
@@ -908,6 +996,7 @@ static void free_stage(Stage *s)
 {
     free(s->setups);
     free(s->segs);
+    free(s->order);
     free(s->draw_pipe);
     free(s->draw_unsup);
     free(s->draws.w);
@@ -923,13 +1012,12 @@ static bool run_segments(Stage *s, uint32_t *bins_head, bool *gpu_ran)
 {
     Renderer *r = s->r;
     bool on_gpu = false, uploaded = false;
-    uint32_t prev_draw = UINT32_MAX;
+    uint32_t level = 0;  /* of the last gpu segment, 0 when the device's last command was none */
 
     for (uint32_t i = 0; i < s->nsegs; i++) {
-        const Segment *seg = &s->segs[i];
-        bool new_draw = seg->draw != prev_draw;
+        const Segment *seg = &s->segs[s->order[i]];
+        bool new_draw = !s->order[i] || seg[-1].draw != seg->draw;
 
-        prev_draw = seg->draw;
         if (seg->pipe) {
             if (!uploaded) {
                 if (!upload_static(s)) {
@@ -942,10 +1030,12 @@ static bool run_segments(Stage *s, uint32_t *bins_head, bool *gpu_ran)
                     return false;
                 }
                 on_gpu = true;
+                level = 0;
             }
-            if (!dispatch(s, seg)) {
+            if (!dispatch(s, seg, seg->level == level)) {
                 return false;
             }
+            level = seg->gx ? seg->level : level;
             *gpu_ran = true;
             r->stats->gpu_draws += new_draw;
             continue;

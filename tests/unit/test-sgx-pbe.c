@@ -58,6 +58,44 @@ static void test_layout(void)
     g_free(frame);
 }
 
+/* rows of 32 bit pixels go in bulk: every length and start must give what the one pixel conversion gives */
+static void test_bulk_rows(void)
+{
+    uint8_t *surface = g_malloc0(SIZE);
+    uint32_t *frame = g_new0(uint32_t, W * H), *back = g_new0(uint32_t, W * H);
+    SGXMem mem = { .opaque = surface, .read = mem_read, .write = mem_write };
+    const uint32_t formats[] = { SGX_PBE_BGRA8888, SGX_PBE_RGBA8888 };
+
+    for (uint32_t i = 0; i < W * H; i++) {
+        frame[i] = i * 2654435761u;
+    }
+    for (int f = 0; f < 2; f++) {
+        for (uint32_t x0 = 0; x0 < 9; x0++) {
+            uint32_t x1 = W - 1 - 7 * x0;
+            SGXPbeTarget t = { .addr = BASE, .x0 = x0, .x1 = x1, .y1 = H - 1, .format = formats[f],
+                               .layout = SGX_PBE_LINEAR, .pitch = 256, .bpp = 4 };
+
+            memset(surface, 0x5a, SIZE);
+            memset(back, 0, W * H * sizeof(*back));
+            g_assert_true(sgx_pbe_target_store(&mem, &t, W, H, 0, H, frame));
+            g_assert_true(sgx_pbe_target_load(&mem, &t, W, H, 0, H, back));
+            for (uint32_t y = 0; y < H; y++) {
+                for (uint32_t x = 0; x < W; x++) {
+                    bool in = x >= x0 && x <= x1;
+                    uint32_t v;
+
+                    memcpy(&v, surface + (y * 256 + x) * 4, 4);
+                    g_assert_cmphex(v, ==, in ? sgx_pbe_pack(formats[f], frame[y * W + x]) : 0x5a5a5a5au);
+                    g_assert_cmphex(back[y * W + x], ==, in ? frame[y * W + x] : 0);
+                }
+            }
+        }
+    }
+    g_free(surface);
+    g_free(frame);
+    g_free(back);
+}
+
 static void test_roundtrip_rows(void)
 {
     uint8_t *surface = g_malloc0(SIZE);
@@ -419,6 +457,7 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/sgx/pbe/layout", test_layout);
+    g_test_add_func("/sgx/pbe/bulk-rows", test_bulk_rows);
     g_test_add_func("/sgx/pbe/roundtrip-rows", test_roundtrip_rows);
     g_test_add_func("/sgx/pbe/blocked-surface", test_blocked_surface);
     g_test_add_func("/sgx/pbe/blocked-partial-clip", test_blocked_partial_clip);

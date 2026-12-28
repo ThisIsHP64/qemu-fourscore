@@ -6,7 +6,7 @@
 #include "pbe.h"
 #include "twiddle.h"
 
-#define SPAN_PIXELS 256u
+#define SPAN_PIXELS 1024u
 
 uint32_t sgx_pbe_format_bytes(uint32_t format)
 {
@@ -143,6 +143,55 @@ static void put_pixel(uint8_t *p, uint32_t bpp, uint32_t v)
     }
 }
 
+/* 32 bit pixels at any alignment, in memory or in the frame */
+typedef uint32_t __attribute__((aligned(1), may_alias)) Pixel32;
+
+/* true when memory holds the frame's own words */
+static bool same_words(const SGXPbeTarget *t)
+{
+    return t->format == SGX_PBE_BGRA8888 || t->format == SGX_PBE_RAW32;
+}
+
+__attribute__((optimize("O3")))
+static void swap_words(void *dst, const void *src, uint32_t n)
+{
+    const Pixel32 *from = src;
+    Pixel32 *to = dst;
+
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t v = from[i];
+
+        to[i] = (v & 0xff00ff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16;
+    }
+}
+
+/* n pixels of memory into the frame; the two byte orders of 32 bit pixels go in bulk, as every full screen layer is one */
+static void load_pixels(const SGXPbeTarget *t, uint32_t *to, const uint8_t *from, uint32_t n)
+{
+    if (same_words(t)) {
+        memcpy(to, from, (size_t)n * 4);
+    } else if (t->format == SGX_PBE_RGBA8888) {
+        swap_words(to, from, n);
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            to[i] = unpack(t, get_pixel(from + i * t->bpp, t->bpp));
+        }
+    }
+}
+
+static void store_pixels(const SGXPbeTarget *t, uint8_t *to, const uint32_t *from, uint32_t n)
+{
+    if (same_words(t)) {
+        memcpy(to, from, (size_t)n * 4);
+    } else if (t->format == SGX_PBE_RGBA8888) {
+        swap_words(to, from, n);
+    } else {
+        for (uint32_t i = 0; i < n; i++) {
+            put_pixel(to + i * t->bpp, t->bpp, pack(t, from[i]));
+        }
+    }
+}
+
 /* the address of pixel (x, y) of a linear, tiled or blocked target and how many pixels from it on are contiguous */
 static uint32_t span_at(const SGXPbeTarget *t, uint32_t x, uint32_t y, uint32_t *addr)
 {
@@ -186,14 +235,12 @@ static bool span_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t wid
             n = n < x1 - x ? n : x1 - x;
             n = n < SPAN_PIXELS ? n : SPAN_PIXELS;
             if (store) {
-                if (t->format == SGX_PBE_BGRA8888 || t->format == SGX_PBE_RAW32) {
+                if (same_words(t)) {
                     if (!sgx_mem_write(mem, addr, row, (size_t)n * 4)) {
                         return false;
                     }
                 } else {
-                    for (uint32_t i = 0; i < n; i++) {
-                        put_pixel(buf + i * t->bpp, t->bpp, pack(t, row[i]));
-                    }
+                    store_pixels(t, buf, row, n);
                     if (!sgx_mem_write(mem, addr, buf, (size_t)n * t->bpp)) {
                         return false;
                     }
@@ -202,9 +249,7 @@ static bool span_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t wid
                 if (!sgx_mem_read(mem, addr, buf, (size_t)n * t->bpp)) {
                     return false;
                 }
-                for (uint32_t i = 0; i < n; i++) {
-                    row[i] = unpack(t, get_pixel(buf + i * t->bpp, t->bpp));
-                }
+                load_pixels(t, row, buf, n);
             }
             x += n;
         }
@@ -249,20 +294,10 @@ static bool unit_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t wid
                 uint32_t *row = pixels + (size_t)(y + r) * width;
                 uint8_t *line = buf + (size_t)r * row_bytes;
 
-                if (t->bpp == 4 && (t->format == SGX_PBE_BGRA8888 || t->format == SGX_PBE_RAW32)) {
-                    if (store) {
-                        memcpy(line + (px0 - tx) * 4, row + px0, (size_t)(px1 - px0) * 4);
-                    } else {
-                        memcpy(row + px0, line + (px0 - tx) * 4, (size_t)(px1 - px0) * 4);
-                    }
-                    continue;
-                }
-                for (uint32_t x = px0; x < px1; x++) {
-                    if (store) {
-                        put_pixel(line + (x - tx) * t->bpp, t->bpp, pack(t, row[x]));
-                    } else {
-                        row[x] = unpack(t, get_pixel(line + (x - tx) * t->bpp, t->bpp));
-                    }
+                if (store) {
+                    store_pixels(t, line + (px0 - tx) * t->bpp, row + px0, px1 - px0);
+                } else {
+                    load_pixels(t, row + px0, line + (px0 - tx) * t->bpp, px1 - px0);
                 }
             }
             if (store && !sgx_mem_write(mem, addr, buf, len)) {

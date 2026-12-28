@@ -105,6 +105,15 @@ typedef struct SGXFrame {
     uint32_t width;
     uint32_t height;
     uint32_t dirty_y0, dirty_y1;  /* rows the render touched, set by sgx_render_run (half open) */
+    /*
+     * with load set and pixels NULL the render fetches the target's previous contents itself, once it knows which
+     * rows it draws: load fills rows y0 to y1 of a frame that starts at pixels, or returns why it cannot
+     */
+    const char *(*load)(void *opaque, uint32_t *pixels, uint32_t y0, uint32_t y1);
+    void *opaque;
+    const char *load_error;  /* what load returned when it failed: the render drew nothing */
+    /* the drawn rows when they never came to pixels, indexed like it and valid until the next render */
+    const uint32_t *drawn;
 } SGXFrame;
 
 typedef struct SGXRenderStats {

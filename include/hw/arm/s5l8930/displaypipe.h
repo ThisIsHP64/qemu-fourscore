@@ -50,6 +50,7 @@ struct S5L8930DisplayPipeState {
     /* line 0 is the pipe interrupt (42), line 1 the clcd one (41) */
     qemu_irq irq[2];
     QEMUTimer *vblank_timer;
+    int64_t vblank_due;  /* when the next blank is due on the virtual clock */
     /* vblank pulse rate in hz, 0 disables it; lines is a mask of the irq outputs it drives */
     uint32_t vblank_hz, vblank_lines;
     /* leave the clcd scanning out as iboot does, so the ios driver adopts the running display */

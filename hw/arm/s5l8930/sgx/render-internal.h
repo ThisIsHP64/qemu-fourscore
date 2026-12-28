@@ -156,11 +156,18 @@ typedef struct Renderer {
     ProgramCache programs;
     SGXTexCache tex;
     USSEEnv env;
-    /* the isp's per pixel state for the pixel stage */
+    /* the isp's per pixel state for the pixel stage, absent until render_isp_state */
     uint8_t *mask;           /* visible bit, set and reset by pass type 3 objects */
     float *depth;
     uint8_t *stencil;
 } Renderer;
+
+/*
+ * a stage on the cpu needs the frame's pixels and the isp's state in host memory, a stage on the gpu usually neither,
+ * so both are made on first use; false (noted) when they cannot be
+ */
+bool render_frame_pixels(Renderer *r);
+bool render_isp_state(Renderer *r);
 
 void note_error(Renderer *r, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 

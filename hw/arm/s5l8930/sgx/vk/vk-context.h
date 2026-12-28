@@ -92,10 +92,15 @@ void sgx_vk_pipeline_destroy(SGXVk *vk, SGXVkPipeline *p);
  */
 bool sgx_vk_upload(SGXVk *vk, SGXVkBuffer *dst, VkDeviceSize off, const void *data, size_t len, char *err,
                    size_t errlen);
+/* sgx_vk_upload whose bytes the caller writes to the returned memory before it records anything else; NULL on an error.
+ * the memory may be uncached, so it must not be read */
+void *sgx_vk_upload_map(SGXVk *vk, SGXVkBuffer *dst, VkDeviceSize off, size_t len, char *err, size_t errlen);
 bool sgx_vk_fill(SGXVk *vk, SGXVkBuffer *dst, VkDeviceSize off, VkDeviceSize len, uint32_t value, char *err,
                  size_t errlen);
 bool sgx_vk_dispatch(SGXVk *vk, const SGXVkPipeline *p, SGXVkBuffer *const *bufs, const void *push,
                      uint32_t gx, uint32_t gy, uint32_t gz, char *err, size_t errlen);
+/* the next command touches nothing that the ones since the last barrier wrote, so it need not wait for them */
+void sgx_vk_no_barrier(SGXVk *vk);
 bool sgx_vk_download(SGXVk *vk, SGXVkBuffer *src, VkDeviceSize off, void *dst, size_t len, char *err,
                      size_t errlen);
 /*
