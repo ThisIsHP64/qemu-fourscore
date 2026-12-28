@@ -1227,7 +1227,10 @@ void arm_gt_hvtimer_cb(void *opaque);
 void arm_gt_sel2timer_cb(void *opaque);
 void arm_gt_sel2vtimer_cb(void *opaque);
 
-unsigned int gt_cntfrq_period_ns(ARMCPU *cpu);
+/* the generic timer's count after ns nanoseconds */
+uint64_t gt_ns_to_ticks(ARMCPU *cpu, uint64_t ns);
+/* the first nanosecond at which the generic timer has counted ticks, or INT64_MAX past the range of a QEMUTimer */
+int64_t gt_ticks_to_ns(ARMCPU *cpu, uint64_t ticks);
 void gt_rme_post_el_change(ARMCPU *cpu, void *opaque);
 
 #define ARM_AFF0_SHIFT 0

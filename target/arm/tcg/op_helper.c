@@ -457,15 +457,11 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
     if (uadd64_overflow(cntval, timeout - cntvct, &nexttick)) {
         nexttick = UINT64_MAX;
     }
-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-        /*
-         * If the timeout is too long for the signed 64-bit range
-         * of a QEMUTimer, let it expire early.
-         */
-        timer_mod_ns(cpu->wfxt_timer, INT64_MAX);
-    } else {
-        timer_mod(cpu->wfxt_timer, nexttick);
-    }
+    /*
+     * If the timeout is too long for the signed 64-bit range
+     * of a QEMUTimer, this lets it expire early.
+     */
+    timer_mod_ns(cpu->wfxt_timer, gt_ticks_to_ns(cpu, nexttick));
     env->halt_reason = HALT_WFI;
     cs->exception_index = EXCP_HLT;
     cs->halted = 1;
@@ -499,7 +495,8 @@ void HELPER(sev)(CPUARMState *env)
 /*
  * Event Stream events don't do anything apart from wake up sleeping
  * cores. These helpers calculate the next event stream event time so
- * the WFE helper can decide when its next wake up tick will be.
+ * the WFE helper can decide when its next wake up will be, in
+ * nanoseconds of the virtual clock.
  */
 static int64_t gt_recalc_one_evt(CPUARMState *env, uint32_t control, uint64_t offset)
 {
@@ -539,11 +536,7 @@ static int64_t gt_recalc_one_evt(CPUARMState *env, uint32_t control, uint64_t of
         if (uadd64_overflow(next_tick, offset, &abstick)) {
             abstick = UINT64_MAX;
         }
-        if (abstick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-            return INT64_MAX;
-        } else {
-            return abstick;
-        }
+        return gt_ticks_to_ns(cpu, abstick);
     }
 
     return -1;
@@ -648,7 +641,7 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
     if (cpu->wfxt_timer) {
         int64_t next_event = gt_calc_next_event_stream(env);
         if (next_event > 0) {
-            timer_mod(cpu->wfxt_timer, next_event);
+            timer_mod_ns(cpu->wfxt_timer, next_event);
         }
     }
 
@@ -673,7 +666,7 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
     int target_el;
     ARMCPU *cpu;
     uint64_t cntval, timeout, offset, cntvct, nexttick;
-    int64_t next_event;
+    int64_t next_event, timeout_ns;
 
     /*
      * As for WFE if the event register is already set we can consume
@@ -732,20 +725,13 @@ void HELPER(wfet)(CPUARMState *env, uint32_t rd)
     if (uadd64_overflow(cntval, timeout - cntvct, &nexttick)) {
         nexttick = UINT64_MAX;
     }
-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
-        nexttick = INT64_MAX;
-    }
+    timeout_ns = gt_ticks_to_ns(cpu, nexttick);
 
     next_event = gt_calc_next_event_stream(env);
-    if (next_event > 0 && next_event < nexttick) {
-        timer_mod(cpu->wfxt_timer, next_event);
-    } else {
-        if (nexttick == INT64_MAX) {
-            timer_mod_ns(cpu->wfxt_timer, INT64_MAX);
-        } else {
-            timer_mod(cpu->wfxt_timer, nexttick);
-        }
+    if (next_event > 0 && next_event < timeout_ns) {
+        timeout_ns = next_event;
     }
+    timer_mod_ns(cpu->wfxt_timer, timeout_ns);
 
     arm_sleep_for_event(env);
     cs->exception_index = EXCP_HLT;
