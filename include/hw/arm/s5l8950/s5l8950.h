@@ -7,10 +7,13 @@
 #ifndef HW_ARM_S5L8950_H
 #define HW_ARM_S5L8950_H
 
+#include "hw/arm/s5l8930/vxd375.h"
 #include "hw/arm/s5l8930/cdma.h"
+#include "hw/arm/s5l8930/dart.h"
 #include "hw/arm/s5l8930/displaypipe.h"
 #include "hw/arm/s5l8930/i2s.h"
 #include "hw/arm/s5l8930/iotrace.h"
+#include "hw/arm/s5l8930/m2scaler.h"
 #include "hw/arm/s5l8930/spi.h"
 #include "hw/arm/s5l8950/ae2.h"
 #include "hw/arm/s5l8950/aic.h"
@@ -123,6 +126,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8950State, S5L8950)
 
 #define S5L8950_SGX_BASE        0x35100000
 #define S5L8950_SGX_IRQ         49
+#define S5L8950_VXD_BASE        0x38100000
+#define S5L8950_VXD_IRQ         50
+/* the iommu of the scalers. the device tree gives them stream 2 of it */
+#define S5L8950_DART_NRT_BASE   0x38b00000
+#define S5L8950_NUM_SCALERS     2
+#define S5L8950_SCALER_BASE(i)  (0x38300000 + (i) * 0x100000)
+#define S5L8950_SCALER_IRQ(i)   (9 + (i))
+#define S5L8950_SCALER_DART_SID 2
+/* a guess: one of the four versions the driver knows with 14 bit offsets */
+#define S5L8950_SCALER_VERSION  0x4000a
 
 #define S5L8950_DSIM_BASE       0x39500000
 #define S5L8950_DSIM_IRQ        41
@@ -151,6 +164,9 @@ struct S5L8950State {
     S5L8950I2CState i2c[S5L8950_NUM_I2C];
     S5L8930DisplayPipeState displaypipe;
     S5L8950SGXState sgx;
+    S5L8930VXDState vxd;
+    S5L8930DartState dart_nrt;
+    S5L8930M2ScalerState scaler[S5L8950_NUM_SCALERS];
     S5L8950RegsState clcd_window;
     S5L8950RegsState dsim_phy;
     S5L8950RegsState dwi;

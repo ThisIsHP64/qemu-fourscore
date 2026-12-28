@@ -81,6 +81,8 @@ VXDDecoder *vxd_decoder_new(VXDCodec codec)
     d->ctx->get_buffer2 = vxd_get_buffer;
     /* the output surface holds the coded size, cropping is the display side's business */
     d->ctx->apply_cropping = 0;
+    /* the largest picture of level 5.1, so that a made up parameter set cannot claim the host's memory */
+    d->ctx->max_pixels = 36864 * 16 * 16;
     if (avcodec_open2(d->ctx, c, NULL) < 0) {
         vxd_decoder_free(d);
         return NULL;

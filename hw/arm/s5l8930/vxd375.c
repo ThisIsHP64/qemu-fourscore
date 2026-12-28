@@ -12,6 +12,10 @@
  * the driver holds its work loop gate from sending until it sleeps on the completion, so a reply
  * posted inside the kick write cannot wake it before it starts waiting.
  *
+ * the vxd390 of the s5l8950 (docs/iphone5/vxd390.md) speaks the same protocol. its fence sits in the
+ * high half of the header word, a setup message with no reply follows the start, and the driver counts
+ * one reply for every render message.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -70,6 +74,7 @@
 #define VXD_MSG_SIZE(h)         ((h) & 0xff)
 #define VXD_MSG_ID(h)           (((h) >> 8) & 0xff)
 #define VXD_MSG_PADDING         0x00
+#define VXD_MSG_SETUP           0x80
 #define VXD_MSG_RENDER          0x81
 #define VXD_MSG_DEBLOCK         0x83
 #define VXD_MSG_COMPLETED       0xc0
@@ -96,6 +101,14 @@ static void vxd_update_irq(S5L8930VXDState *s)
     qemu_set_irq(s->irq, !!(s->int_status & vxd_reg(s, VXD_INT_ENABLE)));
 }
 
+uint32_t s5l8930_vxd_page_directory(S5L8930VXDState *s)
+{
+    return vxd_reg(s, VXD_MMU_DIR_BASE) & ~VXD_PAGE_MASK;
+}
+
+/* ram only: a surface or a table that the guest puts over a device must not reach that device */
+static const MemTxAttrs vxd_dma_attrs = { .memory = 1 };
+
 bool s5l8930_vxd_translate(uint32_t pd, uint32_t dva, hwaddr *pa)
 {
     uint32_t pde, pte;
@@ -105,14 +118,14 @@ bool s5l8930_vxd_translate(uint32_t pd, uint32_t dva, hwaddr *pa)
     if (!pd) {
         return false;
     }
-    pde = address_space_ldl_le(&address_space_memory, pd + (dva >> 22) * 4, MEMTXATTRS_UNSPECIFIED,
+    pde = address_space_ldl_le(&address_space_memory, pd + (dva >> 22) * 4, vxd_dma_attrs,
                                &res);
     if (res != MEMTX_OK || !(pde & VXD_PDE_VALID)) {
         return false;
     }
     pte = address_space_ldl_le(&address_space_memory,
                                (pde & ~VXD_PAGE_MASK) + ((dva >> 12) & 0x3ff) * 4,
-                               MEMTXATTRS_UNSPECIFIED, &res);
+                               vxd_dma_attrs, &res);
     if (res != MEMTX_OK || !(pte & VXD_PTE_VALID)) {
         return false;
     }
@@ -129,7 +142,7 @@ uint32_t s5l8930_vxd_read(uint32_t pd, uint32_t dva, void *buf, uint32_t len)
         hwaddr pa;
 
         if (!s5l8930_vxd_translate(pd, dva + done, &pa) ||
-            address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+            address_space_read(&address_space_memory, pa, vxd_dma_attrs,
                                (uint8_t *)buf + done, chunk) != MEMTX_OK) {
             break;
         }
@@ -147,7 +160,7 @@ uint32_t s5l8930_vxd_write(uint32_t pd, uint32_t dva, const void *buf, uint32_t 
         hwaddr pa;
 
         if (!s5l8930_vxd_translate(pd, dva + done, &pa) ||
-            address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+            address_space_write(&address_space_memory, pa, vxd_dma_attrs,
                                 (const uint8_t *)buf + done, chunk) != MEMTX_OK) {
             break;
         }
@@ -158,7 +171,8 @@ uint32_t s5l8930_vxd_write(uint32_t pd, uint32_t dva, const void *buf, uint32_t 
 
 uint32_t s5l8930_vxd_read_kernel(uint32_t va, void *buf, uint32_t len)
 {
-    CPUState *cpu = first_cpu;
+    /* the core that kicked is awake and in the kernel, which another one may not be */
+    CPUState *cpu = current_cpu ? current_cpu : first_cpu;
     uint32_t done = 0;
 
     /* page by page, so an object that runs into an unmapped page still yields its mapped head */
@@ -190,6 +204,8 @@ static void vxd_firmware_start(S5L8930VXDState *s)
 
 static void vxd_firmware_stop(S5L8930VXDState *s)
 {
+    /* the driver may reuse the surfaces from here on */
+    s5l8930_vxd_worker_drain(s, false);
     s->running = false;
     s->int_status = 0;
 }
@@ -227,8 +243,21 @@ static void vxd_post(S5L8930VXDState *s, const uint32_t *words, uint32_t count)
 static void vxd_complete(S5L8930VXDState *s, uint32_t fence)
 {
     const uint32_t reply[3] = { 12 | VXD_MSG_COMPLETED << 8, fence, 0 };
+    const uint32_t reply390 = 4 | VXD_MSG_COMPLETED << 8 | fence << 16;
 
-    vxd_post(s, reply, ARRAY_SIZE(reply));
+    if (s->vxd390) {
+        vxd_post(s, &reply390, 1);
+    } else {
+        vxd_post(s, reply, ARRAY_SIZE(reply));
+    }
+}
+
+/* answers now, or once the pictures before it are in guest memory */
+static void vxd_finish(S5L8930VXDState *s, uint32_t fence)
+{
+    if (!s5l8930_vxd_defer(s, fence)) {
+        vxd_complete(s, fence);
+    }
 }
 
 static void vxd_handle_message(S5L8930VXDState *s, const uint32_t *msg, uint32_t words)
@@ -237,20 +266,30 @@ static void vxd_handle_message(S5L8930VXDState *s, const uint32_t *msg, uint32_t
 
     s->messages++;
     s5l8930_vxd_dump_message(s, msg, words);
+    if (s->vxd390) {
+        if (id == VXD_MSG_SETUP) {
+            return;
+        }
+        if (id == VXD_MSG_RENDER) {
+            s->renders++;
+            s5l8930_vxd_render(s, msg, words);
+        }
+        vxd_finish(s, msg[0] >> 16);
+        return;
+    }
     switch (id) {
     case VXD_MSG_RENDER:
         s->renders++;
-        /* decoding finishes before the completion, as the driver expects of the hardware */
         s5l8930_vxd_render(s, msg, words);
-        vxd_complete(s, words > 4 ? msg[4] : 0);
+        vxd_finish(s, words > 4 ? msg[4] : 0);
         break;
     case VXD_MSG_DEBLOCK:
-        vxd_complete(s, words > 2 ? msg[2] : 0);
+        vxd_finish(s, words > 2 ? msg[2] : 0);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "s5l8930-vxd375: message id 0x%02x (%u bytes) completed unread\n", id,
                       VXD_MSG_SIZE(msg[0]));
-        vxd_complete(s, 0);
+        vxd_finish(s, 0);
         break;
     }
 }
@@ -400,6 +439,7 @@ static void vxd_reset_hold(Object *obj, ResetType type)
     s->replies_dropped = 0;
     s->pictures = 0;
     s->decode_errors = 0;
+    s->decode_us = 0;
     s5l8930_vxd_render_reset(s);
 }
 
@@ -421,18 +461,33 @@ static void vxd_init(Object *obj)
     object_property_add_uint32_ptr(obj, "replies-dropped", &s->replies_dropped, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "pictures", &s->pictures, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "decode-errors", &s->decode_errors, OBJ_PROP_FLAG_READ);
+    object_property_add_uint64_ptr(obj, "decode-us", &s->decode_us, OBJ_PROP_FLAG_READ);
+}
+
+static void vxd_realize(DeviceState *dev, Error **errp)
+{
+    s5l8930_vxd_worker_start(S5L8930_VXD(dev), vxd_complete);
 }
 
 static void vxd_unrealize(DeviceState *dev)
 {
+    s5l8930_vxd_worker_stop(S5L8930_VXD(dev));
     s5l8930_vxd_dump_close(S5L8930_VXD(dev));
     s5l8930_vxd_render_reset(S5L8930_VXD(dev));
+}
+
+/* a snapshot has no room for work in progress, so it is finished and answered first */
+static int vxd_pre_save(void *opaque)
+{
+    s5l8930_vxd_worker_drain(opaque, true);
+    return 0;
 }
 
 static const VMStateDescription vxd_vmstate = {
     .name = TYPE_S5L8930_VXD,
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_save = vxd_pre_save,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, S5L8930VXDState, S5L8930_VXD_REGS),
         VMSTATE_UINT32(int_status, S5L8930VXDState),
@@ -446,6 +501,7 @@ static const VMStateDescription vxd_vmstate = {
 };
 
 static const Property vxd_properties[] = {
+    DEFINE_PROP_BOOL("vxd390", S5L8930VXDState, vxd390, false),
     DEFINE_PROP_STRING("dump", S5L8930VXDState, dump_path),
     /* bytes captured at each device address a message or its command buffer names */
     DEFINE_PROP_UINT32("dump-chase", S5L8930VXDState, dump_chase, 0x1000),
@@ -459,6 +515,7 @@ static void vxd_class_init(ObjectClass *klass, const void *data)
     rc->phases.hold = vxd_reset_hold;
     rc->phases.exit = vxd_reset_exit;
     dc->vmsd = &vxd_vmstate;
+    dc->realize = vxd_realize;
     dc->unrealize = vxd_unrealize;
     dc->user_creatable = false;
     device_class_set_props(dc, vxd_properties);

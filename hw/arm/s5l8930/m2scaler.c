@@ -23,6 +23,10 @@
  * the movie player sends yuv to bgra jobs when the phone turns, the youtube app yuv to yuv jobs that
  * shrink its inline picture. the model scales from the two sizes, bilinear on every channel, rather
  * than from the steps, which only ever restate them.
+ * the s5l8950 (iphone 5) has two of these blocks with the same registers and a version at 0x260. its driver
+ * gives the turn of the picture in bits 1:0 of 0x58: 3 for 90 degrees, 2 for 180, and 1 for 270, and mirrors in
+ * bits 3:2 (0x80490a8c there). its 0x04 has a flag each for a video range source, bit 10, and destination, bit 9
+ * (0x8049ae06, 0x8049ae1e). landscape video is one yuv to yuv job a picture, turned by 90 or 270.
  * a start takes a copy of the registers and queues the job for a worker thread, so the guest cpu runs on
  * while the picture is converted, as it does beside the real block; the driver waits for the interrupt
  * from its work loop. the worker reads dart2's tables without the bql, as the scanout does: the driver
@@ -35,6 +39,7 @@
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/rcu.h"
 #include "migration/vmstate.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -48,6 +53,8 @@
 #define M2S_INT_STATUS      0x0c
 #define M2S_INT_DONE        (1u << 0)
 #define M2S_CONTROL_RANGE   (1u << 9)
+#define M2S_CONTROL_A6_DST_VIDEO (1u << 9)
+#define M2S_CONTROL_A6_SRC_VIDEO (1u << 10)
 #define M2S_SRC_FORMAT      0x10
 #define M2S_SRC_PLANE0      0x14
 #define M2S_SRC_PLANE1      0x18
@@ -59,7 +66,15 @@
 #define M2S_DST_PITCH       0x3c
 #define M2S_DST_SIZE        0x40
 #define M2S_TRANSFORM       0x58
+#define M2S_TRANSFORM_TURN  0x3
+#define M2S_TURN_270        1
+#define M2S_TURN_180        2
+#define M2S_TURN_90         3
+#define M2S_SRC_OFFSET      0x20
+#define M2S_DST_OFFSET      0x28
 #define M2S_MATRIX          0x220
+/* s5l8950 only: the driver picks the block's limits by this (0x8048ffb2 there) */
+#define M2S_VERSION         0x260
 #define M2S_FORMAT(v)       ((v) & 0xf)
 #define M2S_FMT_YUV420_2P   0
 #define M2S_FMT_BGRA32      6
@@ -81,6 +96,9 @@ static void m2s_update_irq(S5L8930M2ScalerState *s)
     qemu_set_irq(s->irq, (s->regs[M2S_INT_STATUS / 4] & M2S_INT_DONE) != 0);
 }
 
+/* ram only: a surface that the guest puts over a device must not reach that device from the worker */
+static const MemTxAttrs m2s_dma_attrs = { .memory = 1 };
+
 /* copies len bytes at a scaler device address, splitting where dart pages end */
 static bool m2s_dma(S5L8930M2ScalerState *s, uint32_t dva, void *buf, uint32_t len, bool write)
 {
@@ -94,8 +112,8 @@ static bool m2s_dma(S5L8930M2ScalerState *s, uint32_t dva, void *buf, uint32_t l
         if (s->dart && !s5l8930_dart_translate(s->dart, s->dart_sid, dva, &pa)) {
             return false;
         }
-        r = write ? address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, p, chunk)
-                  : address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, p, chunk);
+        r = write ? address_space_write(&address_space_memory, pa, m2s_dma_attrs, p, chunk)
+                  : address_space_read(&address_space_memory, pa, m2s_dma_attrs, p, chunk);
         if (r != MEMTX_OK) {
             return false;
         }
@@ -201,7 +219,7 @@ static bool m2s_fetch_yuv_as_bgra(S5L8930M2ScalerState *s, const M2SJob *job, ui
         /* 12 bit two's complement */
         m[i] = (int32_t)(regs[M2S_MATRIX / 4 + i] << 20) >> 20;
     }
-    black = regs[M2S_CONTROL / 4] & M2S_CONTROL_RANGE ? 16 : 0;
+    black = regs[M2S_CONTROL / 4] & (s->version ? M2S_CONTROL_A6_SRC_VIDEO : M2S_CONTROL_RANGE) ? 16 : 0;
     for (uint32_t x = 0; x < w; x += 2) {
         int cb = buf->chroma[x] - 128, cr = buf->chroma[x + 1] - 128;
         /* the chroma terms are shared by the two pixels of a pair */
@@ -217,17 +235,65 @@ static bool m2s_fetch_yuv_as_bgra(S5L8930M2ScalerState *s, const M2SJob *job, ui
     return true;
 }
 
+/* a destination row, or false with a log line when the guest's address leads nowhere */
+static bool m2s_store_row(S5L8930M2ScalerState *s, const M2SPlane *dst, uint32_t y, void *row, uint32_t w)
+{
+    if (!m2s_dma(s, dst->addr + y * dst->pitch, row, w * dst->bpp, true)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-m2scaler: destination 0x%08x row %u not mapped\n",
+                      dst->addr, y);
+        return false;
+    }
+    return true;
+}
+
+/* stores a packed picture of w x h pixels turned clockwise */
+static void m2s_store_turned(S5L8930M2ScalerState *s, const M2SPlane *dst, const uint8_t *pic, uint32_t w,
+                             uint32_t h, uint32_t turn)
+{
+    unsigned bpp = dst->bpp;
+    uint32_t out_w = turn == M2S_TURN_180 ? w : h, out_h = turn == M2S_TURN_180 ? h : w;
+    g_autofree uint8_t *row = g_malloc(out_w * bpp);
+
+    for (uint32_t y = 0; y < out_h; y++) {
+        const uint8_t *from;
+        ptrdiff_t step;
+
+        switch (turn) {
+        case M2S_TURN_90:
+            from = pic + ((size_t)(h - 1) * w + y) * bpp;
+            step = -(ptrdiff_t)w * bpp;
+            break;
+        case M2S_TURN_180:
+            from = pic + ((size_t)(h - 1 - y) * w + w - 1) * bpp;
+            step = -(ptrdiff_t)bpp;
+            break;
+        default:
+            from = pic + (size_t)(w - 1 - y) * bpp;
+            step = (ptrdiff_t)w * bpp;
+            break;
+        }
+        for (uint32_t x = 0; x < out_w; x++) {
+            memcpy(row + x * bpp, from + x * step, bpp);
+        }
+        if (!m2s_store_row(s, dst, y, row, out_w)) {
+            return;
+        }
+    }
+}
+
 /*
  * scales sw x sh rows from fetch into dw x dh pixels of dst, bilinear on every byte lane. the filter is
- * separable: each source row is resized across once into a cached row, and output rows mix two of those
+ * separable: each source row is resized across once into a cached row, and output rows mix two of those.
+ * a turned picture is scaled upright first, so dw and dh are its sides before the turn
  */
 static bool m2s_scale(S5L8930M2ScalerState *s, const M2SJob *job, M2SFetchRow fetch, void *ctx, uint32_t sw,
-                      uint32_t sh, const M2SPlane *dst, uint32_t dw, uint32_t dh)
+                      uint32_t sh, const M2SPlane *dst, uint32_t dw, uint32_t dh, uint32_t turn)
 {
     g_autofree uint32_t *x0 = g_new(uint32_t, dw), *x1 = g_new(uint32_t, dw), *wx = g_new(uint32_t, dw);
     g_autofree uint32_t *src = g_new(uint32_t, sw);
     g_autofree uint32_t *rows = g_new(uint32_t, 2 * dw);
-    g_autofree uint8_t *out = g_malloc(dw * dst->bpp);
+    size_t row_len = (size_t)dw * dst->bpp;
+    g_autofree uint8_t *pic = g_malloc(turn ? row_len * dh : row_len);
     uint32_t *row[2] = { rows, rows + dw };
     uint32_t have[2] = { UINT32_MAX, UINT32_MAX };
 
@@ -235,6 +301,7 @@ static bool m2s_scale(S5L8930M2ScalerState *s, const M2SJob *job, M2SFetchRow fe
         m2s_sample(x, sw, dw, &x0[x], &x1[x], &wx[x]);
     }
     for (uint32_t y = 0; y < dh; y++) {
+        uint8_t *out = turn ? pic + y * row_len : pic;
         uint32_t want[2], wy;
 
         m2s_sample(y, sh, dh, &want[0], &want[1], &wy);
@@ -281,11 +348,12 @@ static bool m2s_scale(S5L8930M2ScalerState *s, const M2SJob *job, M2SFetchRow fe
             }
             break;
         }
-        if (!m2s_dma(s, dst->addr + y * dst->pitch, out, dw * dst->bpp, true)) {
-            qemu_log_mask(LOG_GUEST_ERROR, "s5l8930-m2scaler: destination 0x%08x row %u not mapped\n",
-                          dst->addr, y);
+        if (!turn && !m2s_store_row(s, dst, y, out, dw)) {
             return true;
         }
+    }
+    if (turn) {
+        m2s_store_turned(s, dst, pic, dw, dh, turn);
     }
     return true;
 }
@@ -305,7 +373,7 @@ static void m2s_log_skip(S5L8930M2ScalerState *s, const M2SJob *job, const char 
 }
 
 /* why a job cannot be run, or NULL when it can */
-static const char *m2s_check(const M2SJob *job)
+static const char *m2s_check(S5L8930M2ScalerState *s, const M2SJob *job)
 {
     const uint32_t *regs = job->regs;
     uint32_t sfmt = M2S_FORMAT(regs[M2S_SRC_FORMAT / 4]), dfmt = M2S_FORMAT(regs[M2S_DST_FORMAT / 4]);
@@ -319,8 +387,16 @@ static const char *m2s_check(const M2SJob *job)
     if (sfmt == M2S_FMT_BGRA32 && dfmt == M2S_FMT_YUV420_2P) {
         return "rgb to yuv";
     }
-    if (regs[M2S_TRANSFORM / 4]) {
+    /* only the s5l8950's driver has been read for how it writes turns and offsets */
+    if (regs[M2S_TRANSFORM / 4] & ~(s->version ? M2S_TRANSFORM_TURN : 0)) {
         return "transform";
+    }
+    if (s->version && (regs[M2S_SRC_OFFSET / 4] || regs[M2S_DST_OFFSET / 4])) {
+        return "offset";
+    }
+    if (s->version && dfmt == M2S_FMT_YUV420_2P &&
+        !(regs[M2S_CONTROL / 4] & M2S_CONTROL_A6_SRC_VIDEO) != !(regs[M2S_CONTROL / 4] & M2S_CONTROL_A6_DST_VIDEO)) {
+        return "yuv range";
     }
     if (!sw || !sh || !dw || !dh || sw > M2S_MAX_WIDTH || dw > M2S_MAX_WIDTH || sh > M2S_MAX_HEIGHT ||
         dh > M2S_MAX_HEIGHT) {
@@ -337,7 +413,8 @@ static bool m2s_blit(S5L8930M2ScalerState *s, const M2SJob *job)
     uint32_t sw = M2S_W(regs[M2S_SRC_SIZE / 4]), sh = M2S_H(regs[M2S_SRC_SIZE / 4]);
     uint32_t dw = M2S_W(regs[M2S_DST_SIZE / 4]), dh = M2S_H(regs[M2S_DST_SIZE / 4]);
     uint32_t spitch = regs[M2S_SRC_PITCH / 4], dpitch = regs[M2S_DST_PITCH / 4];
-    const char *why = m2s_check(job);
+    uint32_t turn = regs[M2S_TRANSFORM / 4] & M2S_TRANSFORM_TURN;
+    const char *why = m2s_check(s, job);
     g_autofree M2SRowBuf *buf = NULL;
     bool ok;
 
@@ -345,15 +422,21 @@ static bool m2s_blit(S5L8930M2ScalerState *s, const M2SJob *job)
         m2s_log_skip(s, job, why);
         return false;
     }
+    if (turn == M2S_TURN_90 || turn == M2S_TURN_270) {
+        uint32_t side = dw;
+
+        dw = dh;
+        dh = side;
+    }
     buf = g_new(M2SRowBuf, 1);
     if (dfmt == M2S_FMT_BGRA32) {
         M2SPlane dst = { regs[M2S_DST_PLANE0 / 4], M2S_PITCH0(dpitch) * 4, 4 };
 
         if (sfmt == M2S_FMT_YUV420_2P) {
-            ok = m2s_scale(s, job, m2s_fetch_yuv_as_bgra, buf, sw, sh, &dst, dw, dh);
+            ok = m2s_scale(s, job, m2s_fetch_yuv_as_bgra, buf, sw, sh, &dst, dw, dh, turn);
         } else {
             buf->plane = (M2SPlane) { regs[M2S_SRC_PLANE0 / 4], M2S_PITCH0(spitch) * 4, 4 };
-            ok = m2s_scale(s, job, m2s_fetch_plane, buf, sw, sh, &dst, dw, dh);
+            ok = m2s_scale(s, job, m2s_fetch_plane, buf, sw, sh, &dst, dw, dh, turn);
         }
     } else {
         /* yuv to yuv, as the inline player shrinks a picture: each plane on its own, chroma as pairs */
@@ -361,11 +444,11 @@ static bool m2s_blit(S5L8930M2ScalerState *s, const M2SJob *job)
         M2SPlane chroma = { regs[M2S_DST_PLANE1 / 4], M2S_PITCH1(dpitch), 2 };
 
         buf->plane = (M2SPlane) { regs[M2S_SRC_PLANE0 / 4], M2S_PITCH0(spitch), 1 };
-        ok = m2s_scale(s, job, m2s_fetch_plane, buf, sw, sh, &luma, dw, dh);
+        ok = m2s_scale(s, job, m2s_fetch_plane, buf, sw, sh, &luma, dw, dh, turn);
         if (ok) {
             buf->plane = (M2SPlane) { regs[M2S_SRC_PLANE1 / 4], M2S_PITCH1(spitch), 2 };
             ok = m2s_scale(s, job, m2s_fetch_plane, buf, DIV_ROUND_UP(sw, 2), DIV_ROUND_UP(sh, 2), &chroma,
-                           DIV_ROUND_UP(dw, 2), DIV_ROUND_UP(dh, 2));
+                           DIV_ROUND_UP(dw, 2), DIV_ROUND_UP(dh, 2), turn);
         }
     }
     if (!ok) {
@@ -398,6 +481,7 @@ static void *m2s_worker(void *opaque)
 {
     S5L8930M2ScalerState *s = opaque;
 
+    rcu_register_thread();
     qemu_mutex_lock(&s->q_lock);
     for (;;) {
         M2SJob *job;
@@ -425,6 +509,7 @@ static void *m2s_worker(void *opaque)
         qemu_bh_schedule(s->done_bh);
     }
     qemu_mutex_unlock(&s->q_lock);
+    rcu_unregister_thread();
     return NULL;
 }
 
@@ -465,6 +550,9 @@ static uint64_t m2s_read(void *opaque, hwaddr offset, unsigned size)
 {
     S5L8930M2ScalerState *s = S5L8930_M2SCALER(opaque);
 
+    if (offset == M2S_VERSION && s->version) {
+        return s->version;
+    }
     return offset < S5L8930_M2SCALER_REG_SIZE ? s->regs[offset / 4] : 0;
 }
 
@@ -606,6 +694,7 @@ static const VMStateDescription m2s_vmstate = {
 static const Property m2s_properties[] = {
     DEFINE_PROP_LINK("dart", S5L8930M2ScalerState, dart, TYPE_S5L8930_DART, S5L8930DartState *),
     DEFINE_PROP_UINT32("dart-sid", S5L8930M2ScalerState, dart_sid, 0),
+    DEFINE_PROP_UINT32("version", S5L8930M2ScalerState, version, 0),
 };
 
 static void m2s_class_init(ObjectClass *klass, const void *data)

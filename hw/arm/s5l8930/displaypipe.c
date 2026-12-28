@@ -44,7 +44,11 @@
  *   +0x88 and +0x8c window: source to panel scale, 1.0 is 0x100000
  *   +0x90 window: bit 0 sends the window through the pipe's own mmu (0x80bb4a78); no dart is involved
  *   +0x98 window: physical addresses of 64 page tables, 4 mb of surface each (0x80bb3b76). a table is 1024 words,
- *         the page address in bits 31:12 and bit 0 set when it is valid (0x80bb3d58)
+ *         the page address in bits 31:12 and bit 0 set when it is valid (0x80bb3d58). the first entry is the page
+ *         that the surface address lies in
+ *   +0x3020 video plane: three signed 10 bit offsets, then the matrix at 0x302c. the size of the chroma source is at
+ *         0x3098. luma and chroma each have their own mmu enable, 0x3d58 and 0x3d5c, and 32 page tables, 0x3d70
+ *         and 0x3df0. bit 10 of 0x1038 enables the plane (0x80bb4602), whose surface may well lie at address 0
  * its interrupt lines are gated by masks, 0x1028 for the pipe and 0x64 for the clcd. the driver panics on a pipe
  * interrupt that it did not enable (0x80bb1b70).
  *
@@ -96,8 +100,9 @@
 #define A6_TABLE_ENTRIES    1024
 #define A6_PAGE_SHIFT       12
 #define A6_PTE_VALID        (1u << 0)
-/* stands for the video plane where a window number is expected */
+/* stand for the video plane's surfaces where a window number is expected */
 #define VIDEO_PLANE         (-1)
+#define VIDEO_CHROMA        (-2)
 /*
  * tiled surfaces are 4 kb tiles of 16 rows of 256 bytes laid side by side, so a 16 row band of the
  * surface is (bytes per row / 256) tiles; the driver demands bytes per row aligned to 256, height to
@@ -130,6 +135,12 @@
 #define VID_SRC_SIZE    0x3094
 #define VID_DST_SIZE    0x309c
 #define VID_DST_CORNER  0x30a0
+#define A6_VID_MATRIX       0x302c
+#define A6_VID_LUMA_MMU     0x3d58
+#define A6_VID_CHROMA_MMU   0x3d5c
+#define A6_VID_LUMA_TABLES  0x3d70
+#define A6_VID_CHROMA_TABLES 0x3df0
+#define A6_VID_NUM_TABLES   32
 #define VID_PITCH_MASK  (~0x3fu)
 #define VID_W(v)        (((v) >> 16) & 0xfff)
 #define VID_H(v)        ((v) & 0xfff)
@@ -142,6 +153,7 @@
  */
 #define DP_LAYER_ENABLE 0x1038
 #define DP_LAYER_WIN(n) (1u << (8 + (n)))
+#define A6_LAYER_VIDEO  (1u << 10)
 
 /* guest accesses are visible with -d unimp, with the pc of the driver code that made them */
 static void dp_trace(const char *block, bool is_write, hwaddr offset, uint64_t value)
@@ -192,20 +204,32 @@ static bool dp_in_dram(S5L8930DisplayPipeState *s, hwaddr pa, uint64_t len)
 /* the s5l8950's own mmu. the guest writes the tables and their addresses, so only dram is ever followed */
 static bool dp_a6_translate(S5L8930DisplayPipeState *s, int n, uint32_t dva, hwaddr *pa)
 {
-    uint32_t slot = dva >> A6_TABLE_SHIFT, table, pte;
+    uint32_t num_tables, slot, table, pte;
+    hwaddr mmu, tables, surface;
     MemTxResult res;
 
-    if (n == VIDEO_PLANE) {
-        return false;
+    if (n == VIDEO_PLANE || n == VIDEO_CHROMA) {
+        mmu = n == VIDEO_PLANE ? A6_VID_LUMA_MMU : A6_VID_CHROMA_MMU;
+        tables = n == VIDEO_PLANE ? A6_VID_LUMA_TABLES : A6_VID_CHROMA_TABLES;
+        surface = n == VIDEO_PLANE ? VID_LUMA : VID_CHROMA;
+        num_tables = A6_VID_NUM_TABLES;
+    } else {
+        mmu = WIN_BASE(n) + A6_WIN_MMU;
+        tables = WIN_BASE(n) + A6_WIN_TABLES;
+        surface = WIN_BASE(n) + WIN_ADDR;
+        num_tables = A6_WIN_NUM_TABLES;
     }
-    if (!(dp_reg(s, WIN_BASE(n) + A6_WIN_MMU) & A6_WIN_MMU_ON)) {
+    if (!(dp_reg(s, mmu) & A6_WIN_MMU_ON)) {
         *pa = dva;
         return dp_in_dram(s, dva & ~(S5L8930_DART_PAGE_SIZE - 1), S5L8930_DART_PAGE_SIZE);
     }
-    if (slot >= A6_WIN_NUM_TABLES) {
+    /* the driver's first entry is the page the surface starts in, not page 0 (0x80bb3cda) */
+    dva -= dp_reg(s, surface) & ~(S5L8930_DART_PAGE_SIZE - 1);
+    slot = dva >> A6_TABLE_SHIFT;
+    if (slot >= num_tables) {
         return false;
     }
-    table = dp_reg(s, WIN_BASE(n) + A6_WIN_TABLES + 4 * slot) & ~3u;
+    table = dp_reg(s, tables + 4 * slot) & ~3u;
     if (!dp_in_dram(s, table, A6_TABLE_ENTRIES * 4)) {
         return false;
     }
@@ -219,7 +243,7 @@ static bool dp_a6_translate(S5L8930DisplayPipeState *s, int n, uint32_t dva, hwa
     return dp_in_dram(s, *pa & ~(hwaddr)(S5L8930_DART_PAGE_SIZE - 1), S5L8930_DART_PAGE_SIZE);
 }
 
-/* physical address behind a device address of window n or the video plane; false when nothing is mapped there */
+/* physical address behind a device address of window n or a video surface; false when nothing is mapped there */
 static bool dp_translate(S5L8930DisplayPipeState *s, int n, uint32_t dva, hwaddr *pa)
 {
     if (s->s5l8950) {
@@ -302,6 +326,26 @@ static inline uint8_t dp_clamp8(int v)
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
+/* the source position of output sample i, sample centres aligned: the index << 8 | the next one's weight */
+static uint32_t dp_video_sample(uint32_t i, uint32_t src, uint32_t dst)
+{
+    int64_t f = ((int64_t)(2 * i + 1) * src << 16) / (2 * dst) - 0x8000;
+
+    if (f < 0) {
+        return 0;
+    }
+    return MIN((uint32_t)(f >> 16), src - 1) << 8 | (uint32_t)(f & 0xffff) >> 8;
+}
+
+static bool dp_video_on(S5L8930DisplayPipeState *s)
+{
+    if (!(dp_reg(s, VID_CTRL) & VID_CTRL_ON)) {
+        return false;
+    }
+    return s->s5l8950 ? (dp_reg(s, DP_LAYER_ENABLE) & A6_LAYER_VIDEO) != 0
+                      : dp_reg(s, VID_LUMA) && dp_reg(s, VID_CHROMA);
+}
+
 /*
  * draws the yuv plane into the composed panel (rows of stride bytes); false when it is
  * off. luma is filtered bilinearly to the destination size, chroma taken from the nearest sample
@@ -317,62 +361,81 @@ static bool dp_draw_video(S5L8930DisplayPipeState *s, uint8_t *panel, int dst_st
     uint32_t offsets = dp_reg(s, VID_OFFSETS);
     int off[3] = { (int8_t)(offsets >> 24), (int8_t)(offsets >> 16), (int8_t)(offsets >> 8) };
     int m[9];
-    g_autofree uint8_t *rows = NULL;
-    uint8_t *row0, *row1, *crow;
-    uint32_t have0 = UINT32_MAX, have1 = UINT32_MAX, have_c = UINT32_MAX;
+    g_autofree uint32_t *xmap = NULL;
+    g_autofree uint8_t *src = NULL;
+    g_autofree uint16_t *across = NULL;
+    g_autofree int16_t *colour = NULL;
+    uint16_t *row[2];
+    uint32_t have[2] = { UINT32_MAX, UINT32_MAX }, have_c = UINT32_MAX;
+    uint32_t full_w = dw, full_h = dh;
 
-    if (!(dp_reg(s, VID_CTRL) & VID_CTRL_ON) || !luma || !chroma || !sw || !sh || !dw || !dh ||
-        sw > VID_MAX_WIDTH || lpitch < sw || cpitch < (sw & ~1u)) {
+    if (!dp_video_on(s) || !sw || !sh || !dw || !dh || sw > VID_MAX_WIDTH || lpitch < sw || cpitch < (sw & ~1u)) {
         return false;
     }
     for (int i = 0; i < 9; i++) {
-        m[i] = (int16_t)dp_reg(s, VID_MATRIX + 4 * i);
+        m[i] = (int16_t)dp_reg(s, (s->s5l8950 ? A6_VID_MATRIX : VID_MATRIX) + 4 * i);
+    }
+    for (int i = 0; s->s5l8950 && i < 3; i++) {
+        off[i] = sextract32(dp_reg(s, VID_OFFSETS + 4 * i), 0, 10) / 4;
     }
     dw = MIN(dw, s->panel_width - MIN(dx, s->panel_width));
     dh = MIN(dh, s->panel_height - MIN(dy, s->panel_height));
-    rows = g_malloc(3 * VID_MAX_WIDTH);
-    row0 = rows;
-    row1 = rows + VID_MAX_WIDTH;
-    crow = rows + 2 * VID_MAX_WIDTH;
+    if (!dw || !dh) {
+        return true;
+    }
+    /* source column and weight of every output column, so that a source row is resized across only once */
+    xmap = g_new(uint32_t, dw);
+    for (uint32_t x = 0; x < dw; x++) {
+        xmap[x] = dp_video_sample(x, sw, full_w);
+    }
+    src = g_malloc(VID_MAX_WIDTH);
+    across = g_new(uint16_t, 2 * dw);
+    colour = g_new(int16_t, 2 * dw);
+    row[0] = across;
+    row[1] = across + dw;
     for (uint32_t y = 0; y < dh; y++) {
-        /* source position in 16.16, sample centres aligned */
-        int64_t fy = ((int64_t)(2 * y + 1) * sh << 16) / (2 * VID_H(dp_reg(s, VID_DST_SIZE))) - 0x8000;
-        uint32_t y0 = fy < 0 ? 0 : MIN((uint32_t)(fy >> 16), sh - 1);
-        uint32_t y1 = MIN(y0 + 1, sh - 1);
-        uint32_t wy = fy < 0 ? 0 : (uint32_t)(fy & 0xffff) >> 8;
+        uint32_t ymap = dp_video_sample(y, sh, full_h), y0 = ymap >> 8, wy = ymap & 0xff;
+        uint32_t want[2] = { y0, MIN(y0 + 1, sh - 1) };
         uint32_t cy = MIN(y0 + (wy >= 128), sh - 1) / 2;
         uint32_t *out = (uint32_t *)(panel + (dy + y) * dst_stride) + dx;
 
-        if (y0 != have0) {
-            if (y0 == have1) {
-                memcpy(row0, row1, sw);
-            } else if (!dp_dma_read(s, VIDEO_PLANE, luma + y0 * lpitch, row0, sw)) {
-                goto unreadable;
-            }
-            have0 = y0;
+        if (have[0] != want[0] && have[1] == want[0]) {
+            uint16_t *t = row[0];
+
+            row[0] = row[1];
+            row[1] = t;
+            have[0] = have[1];
+            have[1] = UINT32_MAX;
         }
-        if (y1 != have1) {
-            if (!dp_dma_read(s, VIDEO_PLANE, luma + y1 * lpitch, row1, sw)) {
+        for (int k = 0; k < 2; k++) {
+            if (have[k] == want[k]) {
+                continue;
+            }
+            if (!dp_dma_read(s, VIDEO_PLANE, luma + want[k] * lpitch, src, sw)) {
                 goto unreadable;
             }
-            have1 = y1;
+            for (uint32_t x = 0; x < dw; x++) {
+                uint32_t x0 = xmap[x] >> 8, wx = xmap[x] & 0xff;
+
+                row[k][x] = src[x0] * (256 - wx) + src[MIN(x0 + 1, sw - 1)] * wx;
+            }
+            have[k] = want[k];
         }
         if (cy != have_c) {
-            if (!dp_dma_read(s, VIDEO_PLANE, chroma + cy * cpitch, crow, sw & ~1u)) {
+            if (!dp_dma_read(s, VIDEO_CHROMA, chroma + cy * cpitch, src, sw & ~1u)) {
                 goto unreadable;
+            }
+            for (uint32_t x = 0; x < dw; x++) {
+                uint32_t cx = MIN((xmap[x] >> 8) + ((xmap[x] & 0xff) >= 128), sw - 1) & ~1u;
+
+                colour[2 * x] = src[cx] + off[1];
+                colour[2 * x + 1] = src[cx + 1] + off[2];
             }
             have_c = cy;
         }
         for (uint32_t x = 0; x < dw; x++) {
-            int64_t fx = ((int64_t)(2 * x + 1) * sw << 16) / (2 * VID_W(dp_reg(s, VID_DST_SIZE))) - 0x8000;
-            uint32_t x0 = fx < 0 ? 0 : MIN((uint32_t)(fx >> 16), sw - 1);
-            uint32_t x1 = MIN(x0 + 1, sw - 1);
-            uint32_t wx = fx < 0 ? 0 : (uint32_t)(fx & 0xffff) >> 8;
-            uint32_t top = row0[x0] * (256 - wx) + row0[x1] * wx;
-            uint32_t bottom = row1[x0] * (256 - wx) + row1[x1] * wx;
-            uint32_t cx = MIN(x0 + (wx >= 128), sw - 1) & ~1u;
-            int yy = (int)((top * (256 - wy) + bottom * wy + (1u << 15)) >> 16) + off[0];
-            int cb = crow[cx] + off[1], cr = crow[cx + 1] + off[2];
+            int yy = (int)((row[0][x] * (256 - wy) + row[1][x] * wy + (1u << 15)) >> 16) + off[0];
+            int cb = colour[2 * x], cr = colour[2 * x + 1];
 
             out[x] = rgb_to_pixel32(dp_clamp8((m[0] * yy + m[1] * cb + m[2] * cr + 0x800) >> 12),
                                     dp_clamp8((m[3] * yy + m[4] * cb + m[5] * cr + 0x800) >> 12),
@@ -640,11 +703,8 @@ static void dp_compose_panel(S5L8930DisplayPipeState *s)
     bool under;
 
     memset(s->panel, 0, (size_t)s->panel_height * stride);
-    if (s->s5l8950 && (dp_reg(s, VID_CTRL) & VID_CTRL_ON)) {
-        qemu_log_mask(LOG_UNIMP, "s5l8930-displaypipe: the s5l8950's video plane is not drawn\n");
-    }
     /* each layer blends over whatever is already drawn beneath it, bottom up */
-    under = !s->s5l8950 && dp_draw_video(s, (uint8_t *)s->panel, stride);
+    under = dp_draw_video(s, (uint8_t *)s->panel, stride);
     for (int n = 0; n < NUM_WINDOWS; n++) {
         under |= dp_draw_window(s, n, (uint8_t *)s->panel, stride, under);
     }
@@ -771,13 +831,13 @@ static bool dp_collect_runs(S5L8930DisplayPipeState *s)
             return false;
         }
     }
-    if (!s->s5l8950 && (dp_reg(s, VID_CTRL) & VID_CTRL_ON) && dp_reg(s, VID_LUMA) && dp_reg(s, VID_CHROMA)) {
+    if (dp_video_on(s)) {
         uint32_t sh = VID_H(dp_reg(s, VID_SRC_SIZE));
         uint64_t lpitch = dp_reg(s, VID_LUMA_PITCH) & VID_PITCH_MASK;
         uint64_t cpitch = dp_reg(s, VID_CHROMA_PITCH) & VID_PITCH_MASK;
 
         if (!dp_add_span(s, VIDEO_PLANE, dp_reg(s, VID_LUMA), MAX(lpitch, VID_W(dp_reg(s, VID_SRC_SIZE))) * sh) ||
-            !dp_add_span(s, VIDEO_PLANE, dp_reg(s, VID_CHROMA), MAX(cpitch, VID_W(dp_reg(s, VID_SRC_SIZE))) *
+            !dp_add_span(s, VIDEO_CHROMA, dp_reg(s, VID_CHROMA), MAX(cpitch, VID_W(dp_reg(s, VID_SRC_SIZE))) *
                          DIV_ROUND_UP(sh, 2))) {
             return false;
         }

@@ -29,7 +29,6 @@
 #define VXD_DUMP_MAGIC_RECORD   0x4d445856u     /* 'VXDM' */
 #define VXD_DUMP_LOOKBACK       0x40u
 #define VXD_DUMP_MAX_BLOCKS     256u
-#define VXD_DUMP_MMU_DIR        0x694
 #define VXD_MSG_RENDER          0x81
 #define VXD_DUMP_KERNEL_PA      UINT64_MAX
 #define VXD_DUMP_OBJECT_LEN     0x3000u
@@ -147,7 +146,7 @@ static bool vxd_dump_u64(FILE *f, uint64_t v)
 
 void s5l8930_vxd_dump_message(S5L8930VXDState *s, const uint32_t *msg, uint32_t words)
 {
-    uint32_t pd = s->regs[VXD_DUMP_MMU_DIR / 4];
+    uint32_t pd = s5l8930_vxd_page_directory(s);
     GArray *blocks;
     guint level1;
     bool ok;
@@ -155,8 +154,8 @@ void s5l8930_vxd_dump_message(S5L8930VXDState *s, const uint32_t *msg, uint32_t 
     if (!vxd_dump_open(s)) {
         return;
     }
-    /* a render message carries the page directory it was built against */
-    if (((msg[0] >> 8) & 0xff) == VXD_MSG_RENDER && words > 1 && (msg[1] & ~0xfffu)) {
+    /* a render message of the vxd375 carries the page directory it was built against */
+    if (!s->vxd390 && ((msg[0] >> 8) & 0xff) == VXD_MSG_RENDER && words > 1 && (msg[1] & ~0xfffu)) {
         pd = msg[1] & ~0xfffu;
     }
     blocks = g_array_new(false, true, sizeof(VXDDumpBlock));

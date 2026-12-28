@@ -28,6 +28,8 @@ struct S5L8930M2ScalerState {
     qemu_irq irq;
     S5L8930DartState *dart;
     uint32_t dart_sid;
+    /* what the version register answers; 0 where the block has none */
+    uint32_t version;
     uint32_t regs[S5L8930_M2SCALER_REGS];
     /* jobs run and jobs that named a layout the model does not convert */
     uint32_t jobs;
