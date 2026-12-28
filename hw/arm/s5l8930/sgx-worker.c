@@ -6,6 +6,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "qemu/rcu.h"
 #include "hw/arm/s5l8930/sgx-worker.h"
 
 static void sgx_worker_done(void *opaque)
@@ -24,6 +25,7 @@ static void *sgx_worker_thread(void *opaque)
 {
     SGXWorker *w = opaque;
 
+    rcu_register_thread();
     qemu_mutex_lock(&w->lock);
     for (;;) {
         void *item;
@@ -49,6 +51,7 @@ static void *sgx_worker_thread(void *opaque)
         qemu_bh_schedule(w->done_bh);
     }
     qemu_mutex_unlock(&w->lock);
+    rcu_unregister_thread();
     return NULL;
 }
 
