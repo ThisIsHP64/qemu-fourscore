@@ -8,7 +8,8 @@
  * high; every other input, including the board id straps, reads low as it does
  * on an n90 board. the ringer switch is the exception among the buttons: ios
  * reads its pin high as silent and low as ringing, so its "button" input means
- * "switch at silent" and the pin rests low, which boots the phone ringing.
+ * "switch at silent" and the pin rests low, which boots the phone ringing. on an
+ * n42 board ios reads this pin the other way around, see "ringer-active-low".
  *
  * the interrupt controller (register map taken from the ios gpioic driver) works
  * on 32 pin groups at 4 byte steps: 0x800 + 4g masks pins (write 1 to mask),
@@ -72,8 +73,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8930GPIOState, S5L8930_GPIO)
 #define GPIO_NUM_BUTTONS 5
 #define GPIO_BUTTON_HOLD 1
 #define GPIO_BUTTON_RINGER 4
-/* buttons whose pin reads high while their input is asserted */
-#define GPIO_BUTTONS_ACTIVE_HIGH (1u << GPIO_BUTTON_RINGER)
 
 struct S5L8930GPIOState {
     SysBusDevice parent_obj;
@@ -94,6 +93,8 @@ struct S5L8930GPIOState {
     /* input pins that rest high because the board pulls them up */
     uint32_t num_pull_ups;
     uint8_t *pull_ups;
+    /* the ringer switch pulls its pin low at silent, not high */
+    bool ringer_active_low;
     uint32_t boot_hold_ms;
     /* buttons held at power on, bit n for button n; the default is the power button */
     uint32_t boot_buttons;
@@ -286,9 +287,9 @@ static bool gpio_button_watched(S5L8930GPIOState *s, int n)
 }
 
 /* pin level of button n while its input is asserted (pressed) or not */
-static uint8_t gpio_button_level(int n, bool pressed)
+static uint8_t gpio_button_level(S5L8930GPIOState *s, int n, bool pressed)
 {
-    bool active_high = GPIO_BUTTONS_ACTIVE_HIGH & (1u << n);
+    bool active_high = n == GPIO_BUTTON_RINGER && !s->ringer_active_low;
 
     return pressed == active_high;
 }
@@ -297,7 +298,7 @@ static uint8_t gpio_button_level(int n, bool pressed)
 static void gpio_set_button(void *opaque, int n, int pressed)
 {
     S5L8930GPIOState *s = opaque;
-    uint8_t level = gpio_button_level(n, pressed);
+    uint8_t level = gpio_button_level(s, n, pressed);
     uint32_t bit = 1u << n;
 
     if (pressed) {
@@ -372,7 +373,7 @@ static void gpio_reset_hold(Object *obj, ResetType type)
     s->btn_unseen = 0;
     s->btn_release_pending = 0;
     for (int n = 0; n < GPIO_NUM_BUTTONS; n++) {
-        s->level[n] = gpio_button_level(n, false);
+        s->level[n] = gpio_button_level(s, n, false);
     }
     for (uint32_t i = 0; i < s->num_pull_ups; i++) {
         s->level[s->pull_ups[i]] = 1;
@@ -420,6 +421,7 @@ static void gpio_realize(DeviceState *dev, Error **errp)
 static const Property gpio_properties[] = {
     DEFINE_PROP_UINT32("ic-groups", S5L8930GPIOState, ic_groups, GPIO_IC_GROUPS_A4),
     DEFINE_PROP_ARRAY("pull-ups", S5L8930GPIOState, num_pull_ups, pull_ups, qdev_prop_uint8, uint8_t),
+    DEFINE_PROP_BOOL("ringer-active-low", S5L8930GPIOState, ringer_active_low, false),
     DEFINE_PROP_UINT32("boot-hold-ms", S5L8930GPIOState, boot_hold_ms, 3000),
     DEFINE_PROP_UINT32("boot-buttons", S5L8930GPIOState, boot_buttons, 1u << GPIO_BUTTON_HOLD),
 };

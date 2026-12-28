@@ -116,7 +116,6 @@
 #define SPI_FIFO            16
 
 #define BUTTONS             5
-#define PIN_RINGER          4
 
 #define AE2_MCS_BASE        0x341e0000ULL
 #define AE2_HOST_BASE       0x341e1000ULL
@@ -195,6 +194,10 @@
 /* go, with an interrupt at the end of the command */
 #define CDMA_START          0x180019u
 #define CDMA_RUNNING        (1u << 16)
+#define CDMA_STATE          (3u << 16)
+#define CDMA_HALTED         (2u << 16)
+#define CDMA_ABORT          0x2u
+#define CDMA_ACK            0x180000u
 #define CDMA_TO_PERIPH      0x2
 
 #define FMI_BASE(n)         (0x31200000ULL + (n) * 0x100000)
@@ -1004,6 +1007,52 @@ static void test_cdma_feeds_spi(void)
     g_assert_true(aic_line(qts, CDMA_IRQ(ch)));
     g_assert_cmphex(qtest_readl(qts, SPI_BASE(1) + SPI_STATUS) & SPI_DRAINED, ==, SPI_DRAINED);
     g_assert_true(aic_line(qts, SPI_IRQ(1)));
+    qtest_quit(qts);
+}
+
+/*
+ * applecdma panics when a core handles the interrupt of a channel that another core
+ * has stopped meanwhile, unless the channel says it is halted
+ */
+static void test_cdma_reports_halted(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const uint32_t entry = DRAM_BASE + 0x1000, buffer = DRAM_BASE + 0x2000;
+    const unsigned ch = 0x11;
+    uint32_t status;
+
+    qtest_writel(qts, entry, entry + 32);
+    qtest_writel(qts, entry + 4, 0x103);
+    qtest_writel(qts, entry + 8, buffer);
+    qtest_writel(qts, entry + 12, 8);
+    qtest_writel(qts, entry + 36, 0);
+    qtest_writel(qts, CDMA_CH(ch) + 0x04, CDMA_TO_PERIPH);
+    qtest_writel(qts, CDMA_CH(ch) + 0x08, SPI_BASE(1) + SPI_TXDATA);
+    qtest_writel(qts, SPI_BASE(1) + SPI_TXLENGTH, 8);
+
+    for (int round = 0; round < 2; round++) {
+        /* the second start writes back the status it read, halted bit included, as the driver does */
+        status = qtest_readl(qts, CDMA_CH(ch));
+        g_assert_cmphex(status & CDMA_STATE, ==, round ? CDMA_HALTED : 0);
+        qtest_writel(qts, CDMA_CH(ch) + 0x14, entry);
+        qtest_writel(qts, CDMA_CH(ch), (status & ~CDMA_ACK) | CDMA_START);
+        g_assert_cmphex(qtest_readl(qts, CDMA_CH(ch)) & CDMA_STATE, ==, CDMA_RUNNING);
+
+        /* the driver's stop: flush, wait for it, abort. then the late interrupt handler acknowledges */
+        qtest_writel(qts, CDMA_CH(ch), qtest_readl(qts, CDMA_CH(ch)) | CDMA_FLUSH);
+        status = qtest_readl(qts, CDMA_CH(ch));
+        g_assert_cmphex(status & CDMA_FLUSHED, ==, CDMA_FLUSHED);
+        qtest_writel(qts, CDMA_CH(ch), status | CDMA_ABORT);
+        qtest_writel(qts, CDMA_CH(ch), qtest_readl(qts, CDMA_CH(ch)) | CDMA_ACK);
+        g_assert_cmphex(qtest_readl(qts, CDMA_CH(ch)), ==, CDMA_HALTED);
+        g_assert_false(aic_line(qts, CDMA_IRQ(ch)));
+    }
+
+    /* a channel that comes to the end of its chain halts too */
+    qtest_writel(qts, CDMA_CH(ch) + 0x14, entry);
+    qtest_writel(qts, CDMA_CH(ch), CDMA_START);
+    qtest_writel(qts, SPI_BASE(1) + SPI_SETUP, SPI_SETUP_DMA_TX | SPI_SETUP_TX_IRQ);
+    g_assert_cmphex(qtest_readl(qts, CDMA_CH(ch)) & CDMA_STATE, ==, CDMA_HALTED);
     qtest_quit(qts);
 }
 
@@ -2105,7 +2154,7 @@ static void test_touch_reset(void)
     qtest_quit(qts);
 }
 
-/* pins 0 to 4 interrupt on both edges. they are low while pressed, but the ringer switch is high at silent */
+/* pins 0 to 4 interrupt on both edges. they are low while pressed, and the ringer switch is low at silent */
 static void test_buttons(void)
 {
     QTestState *qts = qtest_init(N42_ARGS);
@@ -2114,16 +2163,15 @@ static void test_buttons(void)
     qtest_clock_step(qts, MS_TO_NS(4000));
     for (unsigned n = 0; n < BUTTONS; n++) {
         const uint32_t bit = 1u << n;
-        const unsigned at_rest = n == PIN_RINGER ? 0 : 1;
 
-        g_assert_cmphex(qtest_readl(qts, GPIO_PIN(n)) & 1, ==, at_rest);
+        g_assert_cmphex(qtest_readl(qts, GPIO_PIN(n)) & 1, ==, 1);
         qtest_writel(qts, GPIO_PIN(n), PIN_EDGE_IRQ);
         qtest_writel(qts, GPIO_STATUS(0), bit);
         qtest_writel(qts, GPIO_UNMASK(0), bit);
         g_assert_false(aic_line(qts, GPIO_IRQ));
         for (int pressed = 1; pressed >= 0; pressed--) {
             qtest_set_irq_in(qts, "/machine/soc/gpio", "button", n, pressed);
-            g_assert_cmphex(qtest_readl(qts, GPIO_PIN(n)) & 1, ==, pressed ? !at_rest : at_rest);
+            g_assert_cmphex(qtest_readl(qts, GPIO_PIN(n)) & 1, ==, !pressed);
             g_assert_cmphex(qtest_readl(qts, GPIO_STATUS(0)), ==, bit);
             g_assert_true(aic_line(qts, GPIO_IRQ));
             qtest_writel(qts, GPIO_STATUS(0), bit);
@@ -3870,6 +3918,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/uart/console", test_uart_console);
     qtest_add_func("/fourscore-n42/cdma/channels", test_cdma_channels);
     qtest_add_func("/fourscore-n42/cdma/feeds-spi", test_cdma_feeds_spi);
+    qtest_add_func("/fourscore-n42/cdma/reports-halted", test_cdma_reports_halted);
     qtest_add_func("/fourscore-n42/ppn/identify", test_ppn_identify);
     qtest_add_func("/fourscore-n42/ppn/program-read-erase", test_ppn_program_read_erase);
     qtest_add_func("/fourscore-n42/ppn/slc", test_ppn_slc);

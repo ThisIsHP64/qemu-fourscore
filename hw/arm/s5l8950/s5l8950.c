@@ -277,6 +277,7 @@ static void s5l8950_realize(DeviceState *dev, Error **errp)
 
     /* channel 0 is the engine's global page and the last channel has no interrupt line */
     qdev_prop_set_uint32(DEVICE(&s->cdma), "channels", S5L8930_CDMA_MAX_CHANNELS);
+    qdev_prop_set_bit(DEVICE(&s->cdma), "halted-status", true);
     if (!s5l8950_map(SYS_BUS_DEVICE(&s->cdma), S5L8950_CDMA_BASE, errp)) {
         return;
     }
@@ -347,6 +348,7 @@ static void s5l8950_realize(DeviceState *dev, Error **errp)
     qdev_prop_set_array(s->gpio, "pull-ups", pull_ups);
     object_property_add_child(OBJECT(dev), "gpio", OBJECT(s->gpio));
     qdev_prop_set_uint32(s->gpio, "ic-groups", S5L8950_GPIO_GROUPS);
+    qdev_prop_set_bit(s->gpio, "ringer-active-low", true);
     /* the kernel is entered directly, so nobody has to hold the power button for iboot */
     qdev_prop_set_uint32(s->gpio, "boot-hold-ms", 0);
     if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(s->gpio), errp)) {

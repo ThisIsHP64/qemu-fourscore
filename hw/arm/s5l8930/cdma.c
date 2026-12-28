@@ -29,6 +29,10 @@
  * stopping a channel the driver checks that this address lies inside that
  * entry (or at the end of the one before) and panics otherwise.
  *
+ * the a6 reports a channel that has stopped with bit 17 of its status. applecdma
+ * looks for it when an interrupt arrives after another core stopped the channel,
+ * and panics without it. the a4's driver never does, so "halted-status" is off there.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -66,6 +70,7 @@
 #define CTRL_AES_SHIFT    8
 #define CTRL_AES_MASK     0xff
 #define STATUS_RUNNING    (1u << 16)
+#define STATUS_HALTED     (1u << 17)
 #define STATUS_DONE       (1u << 19)
 #define STATUS_FLUSHED    (1u << 21)
 
@@ -199,6 +204,7 @@ static void cdma_finish(S5L8930CDMAState *s, int n)
     S5L8930CDMAChannel *c = &s->chan[n];
 
     c->running = false;
+    c->halted = true;
     c->remaining = 0;
     c->done_pending = true;
     if (c->report_end) {
@@ -478,6 +484,7 @@ static void cdma_m2m_go(S5L8930CDMAState *s, int n)
     c->m2m_armed = true;
     c->report_end = false;
     c->running = true;
+    c->halted = false;
     c->done_pending = false;
     c->start_cmd = c->m2m_cfg | CTRL_DONE_ACK;
     cdma_update_irq(s, n);
@@ -504,6 +511,7 @@ static void cdma_start(S5L8930CDMAState *s, int n, uint32_t cmd)
 
     c->start_cmd = cmd;
     c->running = true;
+    c->halted = false;
     c->done_pending = false;
     c->cur_entry = c->chain;
     c->seg_left = 0;
@@ -530,7 +538,8 @@ static uint64_t cdma_chan_read(void *opaque, hwaddr offset, unsigned size)
     switch (reg) {
     case CH_CTRL:
         return (c->running ? STATUS_RUNNING : 0) | (c->done_pending ? STATUS_DONE : 0) |
-               (c->flushed ? STATUS_FLUSHED : 0);
+               (c->flushed ? STATUS_FLUSHED : 0) |
+               (c->halted && s->halted_status ? STATUS_HALTED : 0);
     case CH_SETTINGS:
         return c->settings;
     case CH_FIFO:
@@ -568,8 +577,11 @@ static void cdma_chan_write(void *opaque, hwaddr offset, uint64_t value, unsigne
     }
     switch (reg) {
     case CH_CTRL:
+        /* read only, and drivers write back the status they read */
+        v &= ~STATUS_HALTED;
         if (v == CTRL_ABORT) {
             c->running = false;
+            c->halted = true;
             c->done_pending = false;
             c->m2m_armed = false;
             c->flushed = false;
@@ -601,6 +613,7 @@ static void cdma_chan_write(void *opaque, hwaddr offset, uint64_t value, unsigne
         } else if ((v & CTRL_ABORT) && (v & STATUS_FLUSHED)) {
             /* the ios driver aborts with the flushed status it read still set in the value */
             c->running = false;
+            c->halted = true;
             c->done_pending = false;
             c->m2m_armed = false;
             c->flushed = false;
@@ -612,22 +625,26 @@ static void cdma_chan_write(void *opaque, hwaddr offset, uint64_t value, unsigne
              */
             if (v & CTRL_ABORT) {
                 c->running = false;
+                c->halted = true;
                 c->m2m_armed = false;
                 c->flushed = false;
             } else if (v & CTRL_FLUSH) {
                 c->running = false;
+                c->halted = true;
                 c->flushed = true;
             }
         } else if (v & CTRL_M2M_CFG) {
             c->m2m_cfg = v;
         } else if (v & CTRL_ABORT) {
             c->running = false;
+            c->halted = true;
             c->done_pending = false;
             c->m2m_armed = false;
             c->flushed = false;
         } else if (v & CTRL_FLUSH) {
             /* stop request: the ios driver polls for the flushed status before it aborts */
             c->running = false;
+            c->halted = true;
             c->flushed = true;
         }
         cdma_update_irq(s, n);
@@ -740,7 +757,7 @@ static void cdma_init(Object *obj)
 
 static const VMStateDescription cdma_chan_vmstate = {
     .name = "s5l8930-cdma-channel",
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(settings, S5L8930CDMAChannel),
@@ -758,6 +775,7 @@ static const VMStateDescription cdma_chan_vmstate = {
         VMSTATE_UINT32_V(m2m_cfg, S5L8930CDMAChannel, 2),
         VMSTATE_BOOL_V(m2m_armed, S5L8930CDMAChannel, 2),
         VMSTATE_BOOL_V(flushed, S5L8930CDMAChannel, 3),
+        VMSTATE_BOOL_V(halted, S5L8930CDMAChannel, 4),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -823,6 +841,7 @@ static void cdma_realize(DeviceState *dev, Error **errp)
 
 static const Property cdma_properties[] = {
     DEFINE_PROP_UINT32("channels", S5L8930CDMAState, num_channels, S5L8930_CDMA_CHANNELS),
+    DEFINE_PROP_BOOL("halted-status", S5L8930CDMAState, halted_status, false),
     DEFINE_PROP_BOOL("debug", S5L8930CDMAState, debug, false),
 };
 

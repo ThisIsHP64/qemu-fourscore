@@ -53,6 +53,7 @@ typedef struct S5L8930CDMAChannel {
     uint32_t m2m_cfg;       /* config word of a memory to memory channel */
     bool m2m_armed;         /* started and waiting for its partner channel */
     bool flushed;           /* a flush request was accepted and not yet aborted */
+    bool halted;            /* stopped after it ran, by itself or on request */
     bool report_end;        /* the chain register reads back the stop entry once done */
 } S5L8930CDMAChannel;
 
@@ -73,6 +74,8 @@ struct S5L8930CDMAState {
     S5L8930CDMAChannel chan[S5L8930_CDMA_MAX_CHANNELS];
     /* channel windows this chip has, counting the global one */
     uint32_t num_channels;
+    /* whether a stopped channel says so in its status, as on the a6 */
+    bool halted_status;
     S5L8930CDMAAesCtx aes[S5L8930_CDMA_AES_CTXS];
 
     S5L8930CDMAPeripheral periph[S5L8930_CDMA_MAX_PERIPHS];
