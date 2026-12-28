@@ -26,7 +26,4 @@ struct LIS331DLHState {
     uint32_t rotation;
 };
 
-/* points gravity for a device turned clockwise by degrees (a multiple of 90) */
-void lis331dlh_set_rotation(LIS331DLHState *s, uint32_t degrees);
-
 #endif

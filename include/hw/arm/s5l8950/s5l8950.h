@@ -84,6 +84,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8950State, S5L8950)
 #define S5L8950_TOUCH_IRQ_PIN   201
 #define S5L8950_TOUCH_RESET_PIN 231
 
+/* the accelerometer: its i2c bus, address, and the gpio pin of its sample interrupt */
+#define S5L8950_ACCEL_I2C       1
+#define S5L8950_ACCEL_ADDR      0x1d
+#define S5L8950_ACCEL_IRQ_PIN   30
+
 /* the panel's timing block (clcd), a dither window beside it, and the pipe that composes and scans out */
 #define S5L8950_CLCD_BASE       0x39200000
 #define S5L8950_CLCD_IRQ        42

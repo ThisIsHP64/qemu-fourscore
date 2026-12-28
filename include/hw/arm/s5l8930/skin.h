@@ -12,11 +12,11 @@
 #define HW_ARM_S5L8930_SKIN_H
 
 #include "hw/core/qdev.h"
+#include "hw/i2c/i2c.h"
 #include "qom/object.h"
 #include "ui/input.h"
 
 typedef struct S5L8930DisplayPipeState S5L8930DisplayPipeState;
-typedef struct LIS331DLHState LIS331DLHState;
 
 #define TYPE_FOURSCORE_SKIN "fourscore-skin"
 OBJECT_DECLARE_SIMPLE_TYPE(FourscoreSkinState, FOURSCORE_SKIN)
@@ -76,7 +76,7 @@ struct FourscoreSkinState {
     DeviceState *touch;
     /* the window turns with the device, the accelerometer reports where gravity now points */
     S5L8930DisplayPipeState *display;
-    LIS331DLHState *accel;
+    I2CSlave *accel;
 
     SkinLayout layout;
     qemu_irq out[SKIN_BUTTON_COUNT];

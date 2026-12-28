@@ -13,6 +13,7 @@
 #include "hw/arm/s5l8930/uart.h"
 #include "hw/arm/s5l8930/input.h"
 #include "hw/arm/s5l8930/multitouch-n1.h"
+#include "hw/arm/s5l8950/lis3dsh.h"
 #include "hw/arm/s5l8950/s5l8950.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -134,12 +135,14 @@ static bool s5l8950_realize_display(S5L8950State *s, Error **errp)
            s5l8950_map_regs(&s->dwi, "s5l8950-dwi", S5L8950_DWI_BASE, errp);
 }
 
-/* the phone has no accelerometer model yet, so turning the window does not turn ios */
 static bool s5l8950_create_input(S5L8950State *s, Error **errp)
 {
+    /* ios turns its interface by the accelerometer, and the skin tells the chip how the phone is held */
+    I2CSlave *accel = i2c_slave_create_simple(s->i2c[S5L8950_ACCEL_I2C].bus, TYPE_LIS3DSH, S5L8950_ACCEL_ADDR);
     const FourscoreInputConfig input = {
         .display = &s->displaypipe,
         .gpio = s->gpio,
+        .accel = OBJECT(accel),
         .touch_bus = s->spi[S5L8950_TOUCH_SPI].bus,
         .touch_family = MULTITOUCH_N1_FAMILY_N42,
         .touch_cs_pin = S5L8950_TOUCH_CS_PIN,
@@ -150,6 +153,8 @@ static bool s5l8950_create_input(S5L8950State *s, Error **errp)
         .remote_token_file = s->remote_token_file,
     };
 
+    qdev_connect_gpio_out_named(DEVICE(accel), "int1", 0,
+                                qdev_get_gpio_in_named(s->gpio, "pin", S5L8950_ACCEL_IRQ_PIN));
     return fourscore_input_create(OBJECT(s), &input, errp);
 }
 

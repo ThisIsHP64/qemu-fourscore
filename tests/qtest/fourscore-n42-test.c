@@ -551,44 +551,44 @@ static void i2c_set(QTestState *qts, unsigned n, uint32_t reg, uint32_t v)
 }
 
 /* the driver's transfers, register number first; both end with a check of the status it waits for */
-static void i2c0_write(QTestState *qts, uint8_t addr, uint8_t reg, const uint8_t *data, unsigned len)
+static void i2c_write(QTestState *qts, unsigned n, uint8_t addr, uint8_t reg, const uint8_t *data, unsigned len)
 {
-    i2c_set(qts, 0, I2C_TXFIFO, TX_START | addr << 1);
-    i2c_set(qts, 0, I2C_TXFIFO, reg);
+    i2c_set(qts, n, I2C_TXFIFO, TX_START | addr << 1);
+    i2c_set(qts, n, I2C_TXFIFO, reg);
     for (unsigned i = 0; i < len; i++) {
-        i2c_set(qts, 0, I2C_TXFIFO, data[i] | (i == len - 1 ? TX_STOP : 0));
+        i2c_set(qts, n, I2C_TXFIFO, data[i] | (i == len - 1 ? TX_STOP : 0));
     }
-    g_assert_cmphex(i2c_reg(qts, 0, I2C_STATUS), ==, STATUS_ENDED);
-    i2c_set(qts, 0, I2C_STATUS, STATUS_ENDED);
+    g_assert_cmphex(i2c_reg(qts, n, I2C_STATUS), ==, STATUS_ENDED);
+    i2c_set(qts, n, I2C_STATUS, STATUS_ENDED);
 }
 
-static void i2c0_read(QTestState *qts, uint8_t addr, uint8_t reg, uint8_t *data, unsigned len)
+static void i2c_read(QTestState *qts, unsigned n, uint8_t addr, uint8_t reg, uint8_t *data, unsigned len)
 {
-    i2c_set(qts, 0, I2C_TXFIFO, TX_START | addr << 1);
-    i2c_set(qts, 0, I2C_TXFIFO, reg);
-    i2c_set(qts, 0, I2C_TXFIFO, TX_START | addr << 1 | 1);
-    i2c_set(qts, 0, I2C_READ_COUNT, len << 8);
-    i2c_set(qts, 0, I2C_TXFIFO, len | TX_READ | TX_STOP);
-    g_assert_cmphex(i2c_reg(qts, 0, I2C_STATUS), ==, STATUS_ENDED | STATUS_RECEIVED);
-    i2c_set(qts, 0, I2C_STATUS, STATUS_ENDED | STATUS_RECEIVED);
-    g_assert_cmphex(i2c_reg(qts, 0, I2C_LEVELS), ==, len << 8);
+    i2c_set(qts, n, I2C_TXFIFO, TX_START | addr << 1);
+    i2c_set(qts, n, I2C_TXFIFO, reg);
+    i2c_set(qts, n, I2C_TXFIFO, TX_START | addr << 1 | 1);
+    i2c_set(qts, n, I2C_READ_COUNT, len << 8);
+    i2c_set(qts, n, I2C_TXFIFO, len | TX_READ | TX_STOP);
+    g_assert_cmphex(i2c_reg(qts, n, I2C_STATUS), ==, STATUS_ENDED | STATUS_RECEIVED);
+    i2c_set(qts, n, I2C_STATUS, STATUS_ENDED | STATUS_RECEIVED);
+    g_assert_cmphex(i2c_reg(qts, n, I2C_LEVELS), ==, len << 8);
     for (unsigned i = 0; i < len; i++) {
-        uint32_t v = i2c_reg(qts, 0, I2C_RXFIFO);
+        uint32_t v = i2c_reg(qts, n, I2C_RXFIFO);
 
         g_assert_cmphex(v & RX_EMPTY, ==, 0);
         data[i] = v;
     }
-    g_assert_cmphex(i2c_reg(qts, 0, I2C_RXFIFO), ==, RX_EMPTY);
+    g_assert_cmphex(i2c_reg(qts, n, I2C_RXFIFO), ==, RX_EMPTY);
 }
 
 static void pmu_write_many(QTestState *qts, uint8_t reg, const uint8_t *data, unsigned len)
 {
-    i2c0_write(qts, PMU_ADDR, reg, data, len);
+    i2c_write(qts, 0, PMU_ADDR, reg, data, len);
 }
 
 static void pmu_read_many(QTestState *qts, uint8_t reg, uint8_t *data, unsigned len)
 {
-    i2c0_read(qts, PMU_ADDR, reg, data, len);
+    i2c_read(qts, 0, PMU_ADDR, reg, data, len);
 }
 
 static void pmu_write(QTestState *qts, uint8_t reg, uint8_t v)
@@ -816,6 +816,103 @@ static void test_gpio_last_group(void)
     g_assert_cmphex(qtest_readl(qts, GPIO_SUMMARY), ==, 1u << 7);
     g_assert_cmphex(qtest_readl(qts, GPIO_STATUS(7)), ==, 1u << (pin % 32));
     qtest_writel(qts, GPIO_MASK(7), 1u << (pin % 32));
+    g_assert_false(aic_line(qts, GPIO_IRQ));
+    qtest_quit(qts);
+}
+
+/* the accelerometer, set up the way AppleAP3DSH does */
+#define ACCEL_BUS           1
+#define ACCEL_ADDR          0x1d
+#define ACCEL_IRQ_PIN       30
+#define ACCEL_1G            16666
+
+static uint8_t accel_read(QTestState *qts, uint8_t reg)
+{
+    uint8_t v;
+
+    i2c_read(qts, ACCEL_BUS, ACCEL_ADDR, reg, &v, 1);
+    return v;
+}
+
+static void accel_write(QTestState *qts, uint8_t reg, uint8_t v)
+{
+    i2c_write(qts, ACCEL_BUS, ACCEL_ADDR, reg, &v, 1);
+}
+
+static void test_accel_poses(void)
+{
+    static const struct {
+        int64_t degrees;
+        int16_t out[3];
+    } poses[] = {
+        { 0, { 0, -ACCEL_1G, 0 } }, { 90, { ACCEL_1G, 0, 0 } }, { 180, { 0, ACCEL_1G, 0 } }, { 270, { -ACCEL_1G, 0, 0 } },
+    };
+    static const uint8_t setup[] = { 0x67, 0, 0, 0x40, 0xc0, 0x10 };
+    QTestState *qts = qtest_init(N42_ARGS);
+    uint8_t v[6];
+
+    g_assert_cmphex(accel_read(qts, 0x0f), ==, 0x3f);
+    i2c_write(qts, ACCEL_BUS, ACCEL_ADDR, 0xa0, setup, sizeof(setup));
+    i2c_read(qts, ACCEL_BUS, ACCEL_ADDR, 0xa0, v, sizeof(v));
+    g_assert_cmpmem(v, sizeof(v), setup, sizeof(setup));
+    for (int i = 0; i < ARRAY_SIZE(poses); i++) {
+        qtest_qmp_assert_success(qts, "{ 'execute': 'qom-set', 'arguments': { 'path': '/machine/soc/skin',"
+                                 " 'property': 'rotation', 'value': %" PRId64 " } }", poses[i].degrees);
+        i2c_read(qts, ACCEL_BUS, ACCEL_ADDR, 0xa8, v, sizeof(v));
+        for (int axis = 0; axis < 3; axis++) {
+            g_assert_cmpint((int16_t)lduw_le_p(v + 2 * axis), ==, poses[i].out[axis]);
+        }
+    }
+    /* 16 g full scale: the same gravity in coarser counts */
+    accel_write(qts, 0x24, 0xe0);
+    i2c_read(qts, ACCEL_BUS, ACCEL_ADDR, 0xa8, v, 2);
+    g_assert_cmpint((int16_t)lduw_le_p(v), ==, -2040);
+    qtest_quit(qts);
+}
+
+static void test_accel_fifo(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    const uint32_t bit = 1u << ACCEL_IRQ_PIN;
+    const int64_t period = 10000000;
+    uint8_t v[31 * 6];
+
+    qtest_writel(qts, GPIO_PIN(ACCEL_IRQ_PIN), PIN_LEVEL_IRQ);
+    qtest_writel(qts, GPIO_UNMASK(0), bit);
+    /* 100 samples a second in stream mode with a watermark of 1 */
+    accel_write(qts, 0x20, 0x67);
+    accel_write(qts, 0x24, 0xc0);
+    accel_write(qts, 0x2e, 0x41);
+    accel_write(qts, 0x23, 0x48);
+    g_assert_cmphex(accel_read(qts, 0x2f), ==, 0x20);
+    accel_write(qts, 0x25, 0x56);
+
+    qtest_clock_step(qts, period);
+    g_assert_cmphex(accel_read(qts, 0x2f), ==, 0x01);
+    g_assert_false(aic_line(qts, GPIO_IRQ));
+    qtest_clock_step(qts, period);
+    g_assert_cmphex(accel_read(qts, 0x2f), ==, 0x82);
+    g_assert_true(aic_line(qts, GPIO_IRQ));
+
+    /* one transfer takes both samples, and the line drops */
+    i2c_read(qts, ACCEL_BUS, ACCEL_ADDR, 0xa8, v, 12);
+    g_assert_cmpmem(v, 6, v + 6, 6);
+    g_assert_cmpint((int16_t)lduw_le_p(v + 8), ==, -ACCEL_1G);
+    g_assert_cmphex(accel_read(qts, 0x2f), ==, 0x20);
+    qtest_writel(qts, GPIO_STATUS(0), bit);
+    g_assert_false(aic_line(qts, GPIO_IRQ));
+
+    /* a full fifo reports it, and keeps the last 32 samples */
+    qtest_clock_step(qts, 100 * period);
+    g_assert_cmphex(accel_read(qts, 0x2f), ==, 0xdf);
+    i2c_read(qts, ACCEL_BUS, ACCEL_ADDR, 0xa8, v, sizeof(v));
+    g_assert_cmphex(accel_read(qts, 0x2f), ==, 0x01);
+
+    /* polling again: no samples collect and nothing interrupts */
+    accel_write(qts, 0x2e, 0);
+    qtest_writel(qts, GPIO_STATUS(0), bit);
+    qtest_clock_step(qts, 100 * period);
+    g_assert_cmphex(accel_read(qts, 0x2f), ==, 0x20);
     g_assert_false(aic_line(qts, GPIO_IRQ));
     qtest_quit(qts);
 }
@@ -1667,7 +1764,7 @@ static void codec_read(QTestState *qts, uint16_t reg, uint8_t *data, unsigned le
 
 static void amp_write(QTestState *qts, uint8_t reg, uint8_t v)
 {
-    i2c0_write(qts, AMP_ADDR, reg, &v, 1);
+    i2c_write(qts, 0, AMP_ADDR, reg, &v, 1);
 }
 
 /* the drivers give up without these answers */
@@ -1693,12 +1790,12 @@ static void test_audio_parts(void)
     codec_read(qts, 0xff7f, v, 1);
     g_assert_cmphex(v[0], ==, 0x77);
 
-    i2c0_read(qts, AMP_ADDR, 1, v, 3);
+    i2c_read(qts, 0, AMP_ADDR, 1, v, 3);
     g_assert_cmpmem(v, 3, amp_id, 3);
     /* the port has nothing in it, and the chip a system id */
-    i2c0_read(qts, TRISTAR_ADDR, 0x0c, v, 1);
+    i2c_read(qts, 0, TRISTAR_ADDR, 0x0c, v, 1);
     g_assert_cmphex(v[0], ==, 0x04);
-    i2c0_read(qts, TRISTAR_ADDR, 0x20, v, 1);
+    i2c_read(qts, 0, TRISTAR_ADDR, 0x20, v, 1);
     g_assert_cmphex(v[0], ==, 0x74);
     /* the controller for the wi-fi chip has four ports */
     g_assert_cmphex(qtest_readl(qts, EHCI_BASE + 4) & 0xf, ==, 4);
@@ -3196,6 +3293,8 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/pmu/power-off", test_pmu_power_off);
     qtest_add_func("/fourscore-n42/gpio/pull-ups", test_gpio_pull_ups);
     qtest_add_func("/fourscore-n42/gpio/last-group", test_gpio_last_group);
+    qtest_add_func("/fourscore-n42/accel/poses", test_accel_poses);
+    qtest_add_func("/fourscore-n42/accel/fifo", test_accel_fifo);
     qtest_add_func("/fourscore-n42/spi/interrupts", test_spi_interrupts);
     qtest_add_func("/fourscore-n42/uart/ports", test_uart_ports);
     qtest_add_func("/fourscore-n42/uart/console", test_uart_console);

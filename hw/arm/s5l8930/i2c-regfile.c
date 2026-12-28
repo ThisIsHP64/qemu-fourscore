@@ -24,8 +24,12 @@ static uint8_t regfile_recv(I2CSlave *i2c)
 {
     FourscoreI2CRegfileState *s = FOURSCORE_I2C_REGFILE(i2c);
     FourscoreI2CRegfileClass *k = FOURSCORE_I2C_REGFILE_GET_CLASS(s);
-    uint8_t v = s->regs[s->ptr];
+    uint8_t v;
 
+    if (k->pre_read) {
+        k->pre_read(s, s->ptr);
+    }
+    v = s->regs[s->ptr];
     qemu_log_mask(LOG_UNIMP, "%s: read reg 0x%02x = 0x%02x\n", k->log_name, s->ptr, v);
     if (k->post_read) {
         k->post_read(s, s->ptr);
@@ -67,7 +71,7 @@ static void regfile_reset_hold(Object *obj, ResetType type)
     }
 }
 
-static const VMStateDescription regfile_vmstate = {
+const VMStateDescription fourscore_i2c_regfile_vmstate = {
     .name = TYPE_FOURSCORE_I2C_REGFILE,
     .version_id = 1,
     .minimum_version_id = 1,
@@ -91,7 +95,7 @@ static void regfile_class_init(ObjectClass *klass, const void *data)
     sc->recv = regfile_recv;
     sc->send = regfile_send;
     rc->phases.hold = regfile_reset_hold;
-    dc->vmsd = &regfile_vmstate;
+    dc->vmsd = &fourscore_i2c_regfile_vmstate;
     k->log_name = "i2c-regfile";
 }
 

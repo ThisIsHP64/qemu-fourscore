@@ -37,7 +37,6 @@
 #include "qapi/visitor.h"
 #include "standard-headers/linux/input-event-codes.h"
 #include "hw/arm/s5l8930/displaypipe.h"
-#include "hw/arm/s5l8930/lis331dlh.h"
 #include "hw/arm/s5l8930/multitouch-n1.h"
 #include "hw/arm/s5l8930/skin.h"
 
@@ -163,7 +162,7 @@ void fourscore_skin_set_rotation(FourscoreSkinState *s, uint32_t degrees)
         s5l8930_displaypipe_set_rotation(s->display, s->rotation);
     }
     if (s->accel) {
-        lis331dlh_set_rotation(s->accel, s->rotation);
+        object_property_set_uint(OBJECT(s->accel), "rotation", s->rotation, &error_abort);
     }
 }
 
@@ -408,7 +407,7 @@ static const Property skin_properties[] = {
     DEFINE_PROP_LINK("touch", FourscoreSkinState, touch, TYPE_DEVICE, DeviceState *),
     DEFINE_PROP_LINK("display", FourscoreSkinState, display, TYPE_S5L8930_DISPLAYPIPE,
                      S5L8930DisplayPipeState *),
-    DEFINE_PROP_LINK("accel", FourscoreSkinState, accel, TYPE_LIS331DLH, LIS331DLHState *),
+    DEFINE_PROP_LINK("accel", FourscoreSkinState, accel, TYPE_I2C_SLAVE, I2CSlave *),
 };
 
 static void skin_class_init(ObjectClass *klass, const void *data)

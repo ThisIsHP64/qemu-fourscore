@@ -11,6 +11,7 @@ arm_common_ss.add(when: 'CONFIG_FOURSCORE_N42', if_true: files(
   'helper-core.c',
   'i2c.c',
   'iop.c',
+  'lis3dsh.c',
   'lm3534.c',
   'mca.c',
   'pmgr.c',

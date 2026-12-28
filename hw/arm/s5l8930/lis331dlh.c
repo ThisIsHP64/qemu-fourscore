@@ -80,11 +80,6 @@ static uint8_t lis331dlh_reg(LIS331DLHState *s, uint8_t reg)
     return reg < LIS331DLH_REGS ? s->regs[reg] : 0;
 }
 
-void lis331dlh_set_rotation(LIS331DLHState *s, uint32_t degrees)
-{
-    s->rotation = degrees % 360 / 90 * 90;
-}
-
 static int lis331dlh_event(I2CSlave *i2c, enum i2c_event event)
 {
     LIS331DLHState *s = LIS331DLH(i2c);
@@ -156,7 +151,7 @@ static void lis331dlh_set_rotation_prop(Object *obj, Visitor *v, const char *nam
         error_setg(errp, "rotation must be 0, 90, 180 or 270");
         return;
     }
-    lis331dlh_set_rotation(LIS331DLH(obj), value);
+    LIS331DLH(obj)->rotation = value;
 }
 
 static void lis331dlh_reset_hold(Object *obj, ResetType type)

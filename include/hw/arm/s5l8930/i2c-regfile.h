@@ -22,6 +22,9 @@ OBJECT_DECLARE_TYPE(FourscoreI2CRegfileState, FourscoreI2CRegfileClass,
 
 #define FOURSCORE_I2C_REGFILE_REGS 256
 
+/* for parts with state of their own */
+extern const VMStateDescription fourscore_i2c_regfile_vmstate;
+
 struct FourscoreI2CRegfileState {
     I2CSlave parent_obj;
 
@@ -43,6 +46,8 @@ struct FourscoreI2CRegfileClass {
     uint8_t addr_mask;
     /* power on register contents; null leaves every register zero */
     void (*reset_regs)(FourscoreI2CRegfileState *s);
+    /* runs before the host reads regs[reg], for contents that change on their own; may be null */
+    void (*pre_read)(FourscoreI2CRegfileState *s, uint8_t reg);
     /* runs after a host write has been stored in regs[reg]; may be null */
     void (*post_write)(FourscoreI2CRegfileState *s, uint8_t reg, uint8_t value);
     /* runs after the host has read regs[reg], for read to clear registers; may be null */
