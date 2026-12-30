@@ -174,7 +174,7 @@
 #define TOUCH_DATA_OK       0x4bc1
 #define TOUCH_FAMILY        0x57
 #define TOUCH_HEADER        0x18
-#define TOUCH_FINGER        0x1c
+#define TOUCH_FINGER        0x1e
 /* the model's command buffer, and more than it */
 #define TOUCH_CMD_MAX       0x20000
 
@@ -1769,6 +1769,8 @@ typedef struct TouchFrame {
     unsigned stage;
     int x;
     int y;
+    /* bit 1: the tip of a finger that came from an edge */
+    unsigned edge;
 } TouchFrame;
 
 /* reads the next finger frame, which starts five bytes into its transfer */
@@ -1794,6 +1796,7 @@ static TouchFrame touch_frame(QTestState *qts)
         frame.stage = f[TOUCH_HEADER + 1];
         frame.x = (int16_t)(f[TOUCH_HEADER + 4] | f[TOUCH_HEADER + 5] << 8);
         frame.y = (int16_t)(f[TOUCH_HEADER + 6] | f[TOUCH_HEADER + 7] << 8);
+        frame.edge = f[TOUCH_HEADER + 0x1c] | f[TOUCH_HEADER + 0x1d] << 8;
     }
     return frame;
 }
@@ -2135,6 +2138,44 @@ static void test_touch_frames(void)
         g_assert_cmpuint(touch_frame(qts).fingers, ==, 0);
         qtest_writel(qts, GPIO_STATUS(group), bit);
         g_assert_false(aic_line(qts, GPIO_IRQ));
+    }
+    qtest_quit(qts);
+}
+
+/* control center and the swipe back need the mark of a touch that began at an edge, for as long as it lasts */
+static void test_touch_edge(void)
+{
+    QTestState *qts = qtest_init(N42_ARGS);
+    static const struct {
+        int x, y;
+        unsigned edge;
+    } starts[] = {
+        { 0x4000, 0x4000, 0 },
+        { 0x4000, 0x7fff, 2 }, { 0x4000, 0, 2 }, { 0, 0x4000, 2 }, { 0x7fff, 0x4000, 2 },
+        /* 2.5 mm and 2.7 mm from the bottom of 89 mm, then from the left of 50 mm */
+        { 0x4000, 0x7fff * 865 / 890, 2 }, { 0x4000, 0x7fff * 863 / 890, 0 },
+        { 0x7fff * 25 / 500, 0x4000, 2 }, { 0x7fff * 27 / 500, 0x4000, 0 },
+    };
+
+    touch_start_firmware(qts);
+    for (unsigned i = 0; i < ARRAY_SIZE(starts); i++) {
+        /* the finger ends up on the other side of the limit */
+        int end = starts[i].edge ? 0x4000 : 0x7fff;
+        TouchFrame f;
+
+        touch_host(qts, starts[i].x, starts[i].y, true);
+        f = touch_frame(qts);
+        g_assert_cmpuint(f.stage, ==, 3);
+        g_assert_cmpuint(f.edge, ==, starts[i].edge);
+        touch_host(qts, end, end, true);
+        f = touch_frame(qts);
+        g_assert_cmpuint(f.stage, ==, 4);
+        g_assert_cmpuint(f.edge, ==, starts[i].edge);
+        touch_host(qts, end, end, false);
+        f = touch_frame(qts);
+        g_assert_cmpuint(f.stage, ==, 5);
+        g_assert_cmpuint(f.edge, ==, starts[i].edge);
+        g_assert_cmpuint(touch_frame(qts).fingers, ==, 0);
     }
     qtest_quit(qts);
 }
@@ -3964,6 +4005,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/touch/download", test_touch_download);
     qtest_add_func("/fourscore-n42/touch/properties", test_touch_properties);
     qtest_add_func("/fourscore-n42/touch/frames", test_touch_frames);
+    qtest_add_func("/fourscore-n42/touch/edge", test_touch_edge);
     qtest_add_func("/fourscore-n42/touch/reset", test_touch_reset);
     qtest_add_func("/fourscore-n42/buttons", test_buttons);
     qtest_add_func("/fourscore-n42/frame-clicks", test_frame_clicks);

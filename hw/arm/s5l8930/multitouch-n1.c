@@ -59,6 +59,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(MultitouchN1State, MULTITOUCH_N1)
 #define FRAME_PATH      0x44
 #define MT_HEADER_LEN   0x18
 #define MT_FINGER_LEN   0x1c
+/* a longer record, whose last word says how the touch began */
+#define MT_FINGER_LEN_EDGE 0x1e
+#define FINGER_FROM_EDGE_TIP 2
+/* the diameter of the finger in 0.01 mm */
+#define MT_CONTACT_SIZE 0x200
 #define STAGE_MAKE      3
 #define STAGE_TOUCH     4
 #define STAGE_BREAK     5
@@ -79,11 +84,13 @@ typedef struct MTSensor {
     /* surface of report d9 in 0.01 mm */
     uint32_t width;
     uint32_t height;
+    /* the chip reports touches that begin at an edge of the panel */
+    bool reports_edge;
 } MTSensor;
 
 static const MTSensor mt_sensors[] = {
-    { MULTITOUCH_N1_FAMILY_N90, 16, 11, 0x0001, 5600, 11, 3600, 7, 5000, 7500 },
-    { MULTITOUCH_N1_FAMILY_N42, 20, 10, 0x0264, 74900, 150, 40900, 92, 5000, 8900 },
+    { MULTITOUCH_N1_FAMILY_N90, 16, 11, 0x0001, 5600, 11, 3600, 7, 5000, 7500, false },
+    { MULTITOUCH_N1_FAMILY_N42, 20, 10, 0x0264, 74900, 150, 40900, 92, 5000, 8900, true },
 };
 
 typedef enum MTMode {
@@ -125,6 +132,8 @@ struct MultitouchN1State {
     bool touching;
     bool made;
     bool dirty;
+    /* the current touch began at an edge of the panel */
+    bool from_edge;
     /*
      * report moves once per scan, on the display's vertical blank, rather than once per batch of host
      * events. scanned is set by the first scan pulse; until then the host batches drive the reports
@@ -265,22 +274,33 @@ static int sensor_axis(int ptr, int cells, int pitch_num, int pitch_den)
     return (int64_t)ptr * span / INPUT_EVENT_ABS_MAX - margin;
 }
 
+/* whether a finger at the pointer reaches past an edge of the panel */
+static bool finger_at_edge(MultitouchN1State *s)
+{
+    const MTSensor *g = s->sensor;
+    int64_t x = (int64_t)s->ptr_x * g->width / INPUT_EVENT_ABS_MAX;
+    int64_t y = (int64_t)s->ptr_y * g->height / INPUT_EVENT_ABS_MAX;
+
+    return MIN(x, g->width - x) < MT_CONTACT_SIZE / 2 || MIN(y, g->height - y) < MT_CONTACT_SIZE / 2;
+}
+
 /*
  * one finger (or none) as a type 0x44 path report: a 0x18 byte header, then one
- * 0x1c byte record per finger. user space maps x and y onto bounds it derives from
+ * 0x1c or 0x1e byte record per finger. user space maps x and y onto bounds it derives from
  * the sensor grid below, so the position is scaled onto those bounds
  */
 static void send_finger_frame(MultitouchN1State *s, int stage, bool with_finger)
 {
-    uint8_t f[MT_HEADER_LEN + MT_FINGER_LEN] = { FRAME_PATH };
+    uint8_t f[MT_HEADER_LEN + MT_FINGER_LEN_EDGE] = { FRAME_PATH };
     uint32_t ts = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1;
     size_t len = MT_HEADER_LEN;
+    size_t finger_len = s->sensor->reports_edge ? MT_FINGER_LEN_EDGE : MT_FINGER_LEN;
 
     f[1] = s->frame_no++;
     f[2] = MT_HEADER_LEN;
     f[3] = 2;
     put_le32(f + 4, ts);
-    f[0x11] = MT_FINGER_LEN;
+    f[0x11] = finger_len;
     if (with_finger) {
         uint8_t *c = f + MT_HEADER_LEN;
         const MTSensor *g = s->sensor;
@@ -295,11 +315,18 @@ static void send_finger_frame(MultitouchN1State *s, int stage, bool with_finger)
         put_le16(c + 4, x);
         put_le16(c + 6, y);
         /* major and minor axis about 5 mm, size and density well above zero */
-        put_le16(c + 0xc, 0x200);
-        put_le16(c + 0xe, 0x200);
+        put_le16(c + 0xc, MT_CONTACT_SIZE);
+        put_le16(c + 0xe, MT_CONTACT_SIZE);
         put_le16(c + 0x12, 0x100);
         put_le16(c + 0x14, 0x100);
-        len += MT_FINGER_LEN;
+        if (stage == STAGE_MAKE) {
+            s->from_edge = finger_at_edge(s);
+        }
+        /* ios 7 opens control center and goes back a page only for a touch marked like this */
+        if (g->reports_edge && s->from_edge) {
+            put_le16(c + 0x1c, FINGER_FROM_EDGE_TIP);
+        }
+        len += finger_len;
     }
     queue_push(s, f, len);
 }
