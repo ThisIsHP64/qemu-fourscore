@@ -2929,6 +2929,44 @@ static void test_displaypipe_fifo(void)
     qtest_quit(qts);
 }
 
+/*
+ * a swap that finishes while the blank is masked raises nothing and keeps its completion bit, and unmasking the
+ * blank then delivers it. ios starts its first swap after a boot this way
+ */
+#define DP_INT_MASK     0x1028
+#define DP_IRQ          42
+#define DP_CLCD_IRQ     41
+
+static void test_displaypipe_masked_blank_waits(void)
+{
+    QTestState *qts = qtest_init(N90_ARGS);
+
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0xa0020009);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0x00012044);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0);
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_COMMIT, 8);
+    qtest_clock_step(qts, 2 * NANOSECONDS_PER_SECOND);
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 0x101);
+    g_assert_false(vic_line_raw(qts, DP_IRQ));
+    g_assert_false(vic_line_raw(qts, DP_CLCD_IRQ));
+
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_INT_MASK, 1);
+    g_assert_true(vic_line_raw(qts, DP_IRQ));
+    g_assert_true(vic_line_raw(qts, DP_CLCD_IRQ));
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 0x101);
+
+    /* the completion bit is not in the mask, so it does not hold the line once the blank is acknowledged */
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_INT_STATUS, 1);
+    g_assert_false(vic_line_raw(qts, DP_IRQ));
+    g_assert_cmphex(qtest_readl(qts, DISPLAYPIPE_BASE + DP_INT_STATUS), ==, 0x100);
+
+    qtest_clock_step(qts, 20 * SCALE_MS);
+    g_assert_true(vic_line_raw(qts, DP_IRQ));
+    qtest_writel(qts, DISPLAYPIPE_BASE + DP_INT_MASK, 0);
+    g_assert_false(vic_line_raw(qts, DP_IRQ));
+    qtest_quit(qts);
+}
+
 static void dp_fifo_send(QTestState *qts, uint16_t token, const uint32_t *words, unsigned n)
 {
     qtest_writel(qts, DISPLAYPIPE_BASE + DP_FIFO_DATA, 0xa0000000u | (n << 16) | token);
@@ -6174,6 +6212,7 @@ int main(int argc, char **argv)
                    test_displaypipe_scanout);
     qtest_add_func("/fourscore-n90/displaypipe/vblank",
                    test_displaypipe_vblank);
+    qtest_add_func("/fourscore-n90/displaypipe/masked-blank-waits", test_displaypipe_masked_blank_waits);
     qtest_add_func("/fourscore-n90/displaypipe/fifo-applies-window",
                    test_displaypipe_fifo_applies_window);
     qtest_add_func("/fourscore-n90/displaypipe/fifo-bad-packets",

@@ -49,8 +49,8 @@
  *   +0x3020 video plane: three signed 10 bit offsets, then the matrix at 0x302c. the size of the chroma source is at
  *         0x3098. luma and chroma each have their own mmu enable, 0x3d58 and 0x3d5c, and 32 page tables, 0x3d70
  *         and 0x3df0. bit 10 of 0x1038 enables the plane (0x80bb4602), whose surface may well lie at address 0
- * its interrupt lines are gated by masks, 0x1028 for the pipe and 0x64 for the clcd. the driver panics on a pipe
- * interrupt that it did not enable (0x80bb1b70).
+ * its clcd has an interrupt line and a mask of its own, at 0x64, beside the pipe's at 0x1028. the driver panics on a
+ * pipe interrupt that it did not enable (0x80bb1b70).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -962,7 +962,7 @@ void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *p
  * is write one to clear. bit 0 is the vertical blank.
  */
 #define DP_INT_STATUS     0x102c
-/* the s5l8950's line follows this mask */
+/* the interrupt lines follow only the status bits set here */
 #define DP_INT_MASK       0x1028
 #define DP_INT_VBLANK     (1u << 0)
 
@@ -994,10 +994,14 @@ void s5l8930_displaypipe_set_frame(S5L8930DisplayPipeState *s, const uint32_t *p
 
 static void dp_update_irq(S5L8930DisplayPipeState *s)
 {
-    bool level = s->regs[DP_INT_STATUS / 4] != 0;
+    /*
+     * a masked status bit waits. ios commits its first swap after a boot before it unmasks the blank, and its isr
+     * clears every bit when an interrupt comes while masked, so that swap's completion would be lost
+     */
+    bool level = (s->regs[DP_INT_STATUS / 4] & s->regs[DP_INT_MASK / 4]) != 0;
 
     if (s->s5l8950) {
-        qemu_set_irq(s->irq[0], (s->regs[DP_INT_STATUS / 4] & s->regs[DP_INT_MASK / 4]) != 0);
+        qemu_set_irq(s->irq[0], level);
         qemu_set_irq(s->irq[1], (s->clcd_regs[A6_CLCD_INT_STATUS / 4] &
                                  s->clcd_regs[A6_CLCD_INT_MASK / 4]) != 0);
         return;
