@@ -1403,6 +1403,52 @@ static void dp_show_window(QTestState *qts, uint32_t addr)
     dp_set(qts, DP_LAYER_ENABLE, DP_LAYER_A);
 }
 
+/* a restarted kernel must find its zero filled data empty and its segments as they were */
+static void test_bundle_reset_clears_gaps(void)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *args = NULL;
+    g_autoptr(GError) err = NULL;
+    /* out of order like the real ones: boot_args, a segment past it, then the kernel's two */
+    static const uint32_t segments[] = { 0x5000, 0x9000, 0x3000, 0x1000 };
+    uint8_t bundle[20 + 4 * 8 + 4 * 320] = "FSBT";
+    int fd = g_file_open_tmp("n42-bundle-XXXXXX", &path, &err);
+    QTestState *qts;
+
+    g_assert_no_error(err);
+    stl_le_p(bundle + 4, 1);
+    stl_le_p(bundle + 8, DRAM_BASE + 0x1000);
+    stl_le_p(bundle + 12, DRAM_BASE + segments[0]);
+    stl_le_p(bundle + 16, ARRAY_SIZE(segments));
+    for (unsigned i = 0; i < ARRAY_SIZE(segments); i++) {
+        stl_le_p(bundle + 20 + 8 * i, DRAM_BASE + segments[i]);
+        stl_le_p(bundle + 24 + 8 * i, 320);
+        /* boot_args stay empty, which means no picture */
+        memset(bundle + 20 + 4 * 8 + 320 * i, i ? 0x11 * i : 0, 320);
+    }
+    g_assert_cmpint(write(fd, bundle, sizeof(bundle)), ==, sizeof(bundle));
+    close(fd);
+
+    args = g_strdup_printf("%s,boot-bundle=%s", N42_ARGS, path);
+    qts = qtest_init(args);
+    qtest_memset(qts, DRAM_BASE, 0xff, 0xa000);
+    qtest_system_reset(qts);
+    /* both ends of the gaps, which start right after a segment */
+    g_assert_cmphex(qtest_readl(qts, DRAM_BASE + 0x1000 + 320), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DRAM_BASE + 0x2ffc), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DRAM_BASE + 0x3000 + 320), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DRAM_BASE + 0x4ffc), ==, 0);
+    for (unsigned i = 1; i < ARRAY_SIZE(segments); i++) {
+        g_assert_cmphex(qtest_readl(qts, DRAM_BASE + segments[i]), ==, 0x11111111 * i);
+        g_assert_cmphex(qtest_readl(qts, DRAM_BASE + segments[i] + 316), ==, 0x11111111 * i);
+    }
+    /* memory outside the kernel is not the loader's */
+    g_assert_cmphex(qtest_readl(qts, DRAM_BASE), ==, 0xffffffff);
+    g_assert_cmphex(qtest_readl(qts, DRAM_BASE + 0x8ffc), ==, 0xffffffff);
+    qtest_quit(qts);
+    unlink(path);
+}
+
 /* iboot leaves the logo in window a and the panel running; the display driver does not load without it */
 static void test_display_handoff(void)
 {
@@ -3968,6 +4014,7 @@ int main(int argc, char **argv)
     qtest_add_func("/fourscore-n42/ppn/bad-block-table", test_ppn_bad_block_table);
     qtest_add_func("/fourscore-n42/fmi/sequencer", test_fmi_sequencer);
     qtest_add_func("/fourscore-n42/display/handoff", test_display_handoff);
+    qtest_add_func("/fourscore-n42/bundle/reset-clears-gaps", test_bundle_reset_clears_gaps);
     qtest_add_func("/fourscore-n42/display/window", test_display_window);
     qtest_add_func("/fourscore-n42/display/window-placed", test_display_window_placed);
     qtest_add_func("/fourscore-n42/display/swap", test_display_swap);

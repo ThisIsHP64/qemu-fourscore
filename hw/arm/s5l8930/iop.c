@@ -314,6 +314,9 @@ static void iop_reset_hold(Object *obj, ResetType type)
     s->fw_idle_match = 0;
     s->repeat = 0;
     s->last_win = NULL;
+    iop_update_window(s);
+    /* nothing else resets this core, and one left powered on would ignore the release by a restarted kernel */
+    cpu_reset(CPU(&s->cpu));
 }
 
 /* a peripheral interrupt line forwarded into the iop's own interrupt controller */

@@ -21,8 +21,9 @@ typedef struct FourscoreBundle {
 } FourscoreBundle;
 
 /*
- * registers every segment of the bundle as a rom blob, so a reset loads it again. everything in the file
- * is checked against the dram range given, and a framebuffer larger than the panel is ignored
+ * registers every segment of the bundle as a rom blob, so a reset loads it again, and the
+ * gaps between those of the kernel as zeros. everything in the file is checked against the dram range given,
+ * and a framebuffer larger than the panel is ignored
  */
 bool fourscore_bundle_load(const char *path, hwaddr dram_base, uint64_t dram_size,
                            uint32_t panel_width, uint32_t panel_height,

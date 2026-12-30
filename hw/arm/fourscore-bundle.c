@@ -54,6 +54,39 @@ static void bundle_parse_fb(FourscoreBundle *bundle, const uint8_t *args, hwaddr
     bundle->fb_stride = stride;
 }
 
+typedef struct BundleRange {
+    uint64_t start;
+    uint64_t end;
+} BundleRange;
+
+static int bundle_compare_ranges(const void *a, const void *b)
+{
+    const BundleRange *x = a, *y = b;
+
+    return x->start < y->start ? -1 : x->start > y->start;
+}
+
+/*
+ * zeroes the gaps between the segments below boot_args on every reset, as iboot does. they hold the
+ * kernel's zero filled data, and a kernel that finds the values of the last boot there hangs
+ */
+static void bundle_clear_gaps(BundleRange *ranges, uint32_t count, uint64_t boot_args)
+{
+    uint64_t end;
+
+    qsort(ranges, count, sizeof(*ranges), bundle_compare_ranges);
+    end = ranges[0].start;
+    for (uint32_t i = 0; i < count && ranges[i].start <= boot_args; i++) {
+        if (ranges[i].start > end) {
+            g_autofree char *name = g_strdup_printf("bundle-zero%u", i);
+            g_autofree uint8_t *zeros = g_malloc0(ranges[i].start - end);
+
+            rom_add_blob_fixed(name, zeros, ranges[i].start - end, end);
+        }
+        end = MAX(end, ranges[i].end);
+    }
+}
+
 bool fourscore_bundle_load(const char *path, hwaddr dram_base, uint64_t dram_size,
                            uint32_t panel_width, uint32_t panel_height,
                            FourscoreBundle *bundle, Error **errp)
@@ -63,6 +96,7 @@ bool fourscore_bundle_load(const char *path, hwaddr dram_base, uint64_t dram_siz
     gsize len = 0;
     uint32_t count;
     uint64_t data_off;
+    BundleRange ranges[BUNDLE_MAX_SEGMENTS];
 
     memset(bundle, 0, sizeof(*bundle));
     if (!g_file_get_contents(path, (gchar **)&data, &len, &gerr)) {
@@ -101,6 +135,7 @@ bool fourscore_bundle_load(const char *path, hwaddr dram_base, uint64_t dram_siz
                        i, phys, seg_len);
             return false;
         }
+        ranges[i] = (BundleRange){ phys, (uint64_t)phys + seg_len };
         if (seg_len) {
             name = g_strdup_printf("bundle%u", i);
             rom_add_blob_fixed(name, data + data_off, seg_len, phys);
@@ -110,5 +145,6 @@ bool fourscore_bundle_load(const char *path, hwaddr dram_base, uint64_t dram_siz
         }
         data_off += seg_len;
     }
+    bundle_clear_gaps(ranges, count, bundle->r0);
     return true;
 }
