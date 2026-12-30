@@ -5898,6 +5898,21 @@ static void remote_send_frame(int fd, uint8_t opcode, const void *data, size_t l
     remote_write(fd, buf, 6 + len);
 }
 
+/* waits for the server to hang up. all that may still come is a picture that was already on its way */
+static void remote_expect_close(int fd)
+{
+    uint8_t buf[4096];
+    ssize_t n = recv(fd, buf, 1, 0);
+
+    if (n == 1) {
+        g_assert_cmphex(buf[0], ==, 0x82);
+        do {
+            n = recv(fd, buf, sizeof(buf), 0);
+        } while (n > 0);
+    }
+    g_assert_cmpint(n, ==, 0);
+}
+
 /* opens the websocket with the given origin host; returns the http status line's code */
 static int remote_upgrade(RemoteFixture *f, int fd, const char *origin)
 {
@@ -6055,7 +6070,7 @@ static void test_remote_drives_buttons_and_rotation(void)
 
     /* a malformed message ends the session */
     remote_send_frame(fd2, 0x2, (const uint8_t[]){ 2, 9, 1 }, 3);
-    g_assert_cmpint(recv(fd2, payload, 1, 0), ==, 0);
+    remote_expect_close(fd2);
     close(fd2);
     remote_stop(&f);
 }
