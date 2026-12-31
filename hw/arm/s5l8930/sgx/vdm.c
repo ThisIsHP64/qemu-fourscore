@@ -281,6 +281,8 @@ uint32_t draw_begin(Renderer *r)
     ds->pass = ds->isp[0][0] >> 25 & 7;
     ds->cull = r->ta.mte & 3;
     ds->screen_space = r->ta.mte >> 16 & 1;
+    memcpy(ds->viewport, r->ta.viewport, sizeof(ds->viewport));
+    ds->wclamp = r->ta.wclamp;
     clip_rect(r, ds->clip);
     tsp_layout(&r->ta, &ds->layout);
     if (tsp_draw_shades(ds)) {

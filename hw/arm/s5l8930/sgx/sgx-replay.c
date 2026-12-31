@@ -10,6 +10,9 @@
  *       renders every job once to warm up, then all of them in order N times, and prints the time of an average
  *       render; nothing is read back or compared, so a profile of it shows the renderer alone
  *
+ * --overlap, with --compare or --bench, runs the front of each gpu render while the one before it is finished on a
+ * second thread, as the sgx543 does. every job has memory of its own here, so nothing has to wait for a page
+ *
  * the gpu waits for each pipeline's compile, so every draw it can take runs on it; --no-wait leaves draws
  * whose pipeline is still compiling to the cpu as a live render does. --cache keeps the pipeline cache in
  * PATH and compiled spir-v in PATH-spv. --warm renders each job on the gpu once before the measured run, so
@@ -18,6 +21,7 @@
  * job files come from fourscore-tools sgx-export. --gpu needs a build with CONFIG_SGX_VULKAN; DEVICE is
  * "auto" (default), "cpu" (lavapipe) or part of a device name
  */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -365,6 +369,10 @@ static void add_stats(SGXRenderStats *to, const SGXRenderStats *st)
     to->cpu_fallback_draws += st->cpu_fallback_draws;
     to->cpu_unsupported_draws += st->cpu_unsupported_draws;
     to->gpu_reruns += st->gpu_reruns;
+    to->vertex_us += st->vertex_us;
+    to->gpu_vertices += st->gpu_vertices;
+    to->cpu_vertex_draws += st->cpu_vertex_draws;
+    to->vertex_reruns += st->vertex_reruns;
 }
 
 static uint64_t clock_us(void)
@@ -375,20 +383,93 @@ static uint64_t clock_us(void)
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 }
 
+/* a render handed to the finishing thread, one at a time */
+typedef struct Finisher {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    SGXRenderTask *task;       /* NULL once it is finished */
+    SGXRenderStats *stats;
+    bool *ended, *stored;
+    const char **why;
+    bool quit;
+} Finisher;
+
+static void *finisher_main(void *opaque)
+{
+    Finisher *f = opaque;
+
+    pthread_mutex_lock(&f->lock);
+    for (;;) {
+        while (!f->task && !f->quit) {
+            pthread_cond_wait(&f->changed, &f->lock);
+        }
+        if (!f->task) {
+            break;
+        }
+        pthread_mutex_unlock(&f->lock);
+        *f->stored = sgx_job_finish(f->task, f->stats, f->ended, f->why);
+        pthread_mutex_lock(&f->lock);
+        f->task = NULL;
+        pthread_cond_broadcast(&f->changed);
+    }
+    pthread_mutex_unlock(&f->lock);
+    return NULL;
+}
+
+static bool finisher_start(Finisher *f)
+{
+    *f = (Finisher){ .lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER };
+    return pthread_create(&f->thread, NULL, finisher_main, f) == 0;
+}
+
+/* waits for the render being finished, then hands over the next, NULL for none */
+static void finisher_next(Finisher *f, SGXRenderTask *task, SGXRenderStats *stats, bool *ended, bool *stored,
+                          const char **why)
+{
+    pthread_mutex_lock(&f->lock);
+    while (f->task) {
+        pthread_cond_wait(&f->changed, &f->lock);
+    }
+    f->task = task;
+    f->stats = stats;
+    f->ended = ended;
+    f->stored = stored;
+    f->why = why;
+    pthread_cond_broadcast(&f->changed);
+    pthread_mutex_unlock(&f->lock);
+}
+
+static void finisher_stop(Finisher *f)
+{
+    finisher_next(f, NULL, NULL, NULL, NULL, NULL);
+    pthread_mutex_lock(&f->lock);
+    f->quit = true;
+    pthread_cond_broadcast(&f->changed);
+    pthread_mutex_unlock(&f->lock);
+    pthread_join(f->thread, NULL);
+}
+
 /* renders the jobs rounds times over and prints the time of an average render */
-static int bench(char **paths, int count, uint32_t rounds, SGXVkPixel *gpu)
+static int bench(char **paths, int count, uint32_t rounds, SGXVkPixel *gpu, bool overlap)
 {
     Job *jobs = calloc((size_t)count, sizeof(*jobs));
     SGXRenderStats total = { 0 };
+    Run *runs = calloc((size_t)count, sizeof(*runs));
     uint64_t start = 0;
-    int status = 0;
+    int status = !jobs || !runs;
+    Finisher fin;
 
-    for (int i = 0; jobs && i < count; i++) {
+    for (int i = 0; !status && i < count; i++) {
         if (!load_job(paths[i], &jobs[i], false)) {
             status = 1;
         }
     }
-    for (uint32_t round = 0; jobs && !status && round <= rounds; round++) {
+    if (status || (overlap && !finisher_start(&fin))) {
+        overlap = false;
+        status = 1;
+    }
+    for (uint32_t round = 0; !status && round <= rounds; round++) {
         if (round == 1) {
             memset(&total, 0, sizeof(total));
             start = clock_us();
@@ -399,41 +480,115 @@ static int bench(char **paths, int count, uint32_t rounds, SGXVkPixel *gpu)
             texstore = sgx_tex_store_new(TEX_STORE_LIMIT);
         }
         for (int i = 0; i < count; i++) {
-            SGXRenderStats st;
-            const char *why;
-            bool ended;
+            Run *run = &runs[i];
 
             jobs[i].job.gpu = gpu;
             jobs[i].job.texstore = texstore;
-            if (!sgx_job_execute(&jobs[i].job, &jobs[i].mem, &st, &ended, &why)) {
-                fprintf(stderr, "%s: %s\n", paths[i], why);
+            jobs[i].job.beside = overlap;
+            if (overlap) {
+                SGXRenderTask *task = sgx_job_begin(&jobs[i].job, &jobs[i].mem);
+
+                run->stored = false;
+                run->why = "out of memory";
+                finisher_next(&fin, task, &run->stats, &run->ended, &run->stored, &run->why);
+            } else {
+                run->stored = sgx_job_execute(&jobs[i].job, &jobs[i].mem, &run->stats, &run->ended, &run->why);
+            }
+        }
+        if (overlap) {
+            finisher_next(&fin, NULL, NULL, NULL, NULL, NULL);
+        }
+        for (int i = 0; i < count; i++) {
+            if (!runs[i].stored) {
+                fprintf(stderr, "%s: %s\n", paths[i], runs[i].why);
                 status = 1;
             }
-            add_stats(&total, &st);
+            add_stats(&total, &runs[i].stats);
         }
     }
-    if (jobs && !status) {
+    if (!status) {
         double n = (double)rounds * count, wall = (double)(clock_us() - start);
+        double busy = (double)(total.front_us + total.io_us + total.pixel_us);
 
-        fprintf(stderr, "bench: %.0f renders, %.0f us each: front %.0f, io %.0f, pixel %.0f (plan %.0f, copy %.0f, "
-                "wait %.0f), rest %.0f; %u reruns\n", n, wall / n, (double)total.front_us / n, (double)total.io_us / n,
+        fprintf(stderr, "bench: %.0f renders, %.0f us each: front %.0f (vertex %.0f), io %.0f, pixel %.0f (plan %.0f, "
+                "copy %.0f, wait %.0f), rest %.0f; %u reruns; %.0f gpu vertices a render, %u draws kept on the cpu, "
+                "%u draws shaded again\n", n, wall / n, (double)total.front_us / n, (double)total.vertex_us / n,
+                (double)total.io_us / n,
                 (double)total.pixel_us / n, (double)total.plan_us / n, (double)total.copy_us / n,
                 (double)total.wait_us / n,
-                (wall - (double)(total.front_us + total.io_us + total.pixel_us)) / n, total.gpu_reruns);
+                overlap ? 0.0 : (wall - busy) / n, total.gpu_reruns,
+                (double)total.gpu_vertices / n, total.cpu_vertex_draws, total.vertex_reruns);
     }
     for (int i = 0; jobs && i < count; i++) {
         free_job(&jobs[i]);
     }
+    if (overlap) {
+        finisher_stop(&fin);
+    }
+    free(runs);
     free(jobs);
-    return jobs ? status : 1;
+    return status;
+}
+
+/*
+ * renders every job on the cpu, then all of them twice on the gpu with their halves overlapped, and counts the jobs that
+ * leave other memory (their target, depth, and stencil) behind
+ */
+static int compare_overlap(char **paths, int count, SGXVkPixel *gpu)
+{
+    Job *jobs = calloc((size_t)count, sizeof(*jobs));
+    Run *want = calloc((size_t)count, sizeof(*want)), *got = calloc((size_t)count, sizeof(*got));
+    uint32_t differ = 0, failed = 0;
+    Finisher fin;
+    bool ok = jobs && want && got;
+
+    for (int i = 0; ok && i < count; i++) {
+        ok = load_job(paths[i], &jobs[i], true) && run_job(&jobs[i], NULL, &want[i]);
+    }
+    ok = ok && finisher_start(&fin);
+    for (int round = 0; ok && round < 2; round++) {
+        for (int i = 0; i < count; i++) {
+            Job *j = &jobs[i];
+            SGXRenderTask *task;
+
+            memcpy(j->pages.data, j->pages.pristine, (size_t)j->pages.count * PAGE);
+            j->job.gpu = gpu;
+            j->job.beside = true;
+            task = sgx_job_begin(&j->job, &j->mem);
+            got[i].stored = false;
+            finisher_next(&fin, task, &got[i].stats, &got[i].ended, &got[i].stored, &got[i].why);
+        }
+        finisher_next(&fin, NULL, NULL, NULL, NULL, NULL);
+        for (int i = 0; i < count; i++) {
+            failed += got[i].stored != want[i].stored;
+            if (memcmp(jobs[i].pages.data, want[i].mem, (size_t)jobs[i].pages.count * PAGE) ||
+                got[i].stats.errors != want[i].stats.errors) {
+                fprintf(stderr, "%s: overlapped, it leaves other memory or errors\n", paths[i]);
+                differ++;
+            }
+        }
+    }
+    if (ok) {
+        finisher_stop(&fin);
+        fprintf(stderr, "compare: %d jobs overlapped, twice; %u differ, %u stored otherwise\n", count, differ, failed);
+    }
+    for (int i = 0; jobs && want && got && i < count; i++) {
+        free(want[i].back);
+        free(want[i].mem);
+        free_job(&jobs[i]);
+    }
+    free(jobs);
+    free(want);
+    free(got);
+    return !ok ? 1 : (differ || failed ? 3 : 0);
 }
 
 static int usage(const char *argv0)
 {
     fprintf(stderr, "usage: %s [--time] [--gpu[=DEVICE]] [--cache=PATH] [--no-wait] [--no-tex-store] JOB OUT.ppm\n"
-                    "       %s --compare [--time] [--warm] [--gpu=DEVICE] [--cache=PATH] [--no-wait] [--no-tex-store] "
+                    "       %s --compare [--overlap] [--time] [--warm] [--gpu=DEVICE] [--cache=PATH] [--no-wait] [--no-tex-store] "
                     "JOB...\n"
-                    "       %s --bench=N [--gpu[=DEVICE]] [--cache=PATH] [--no-tex-store] JOB...\n",
+                    "       %s --bench=N [--overlap] [--gpu[=DEVICE]] [--cache=PATH] [--no-tex-store] JOB...\n",
             argv0, argv0, argv0);
     return 2;
 }
@@ -441,6 +596,7 @@ static int usage(const char *argv0)
 int main(int argc, char **argv)
 {
     bool timing = false, compare = false, want_gpu = false, wait = true, warm = false, tex_store = true;
+    bool overlap = false;
     const char *device = NULL, *cache = NULL;
     SGXVkPixel *gpu = NULL;
     int first = 1, status = 0, rounds = 0;
@@ -463,6 +619,8 @@ int main(int argc, char **argv)
             wait = false;
         } else if (strcmp(argv[first], "--warm") == 0) {
             warm = true;
+        } else if (strcmp(argv[first], "--overlap") == 0) {
+            overlap = true;
         } else if (strcmp(argv[first], "--no-tex-store") == 0) {
             tex_store = false;
         } else {
@@ -495,7 +653,9 @@ int main(int argc, char **argv)
     }
 
     if (rounds) {
-        status = bench(argv + first, argc - first, (uint32_t)rounds, gpu);
+        status = bench(argv + first, argc - first, (uint32_t)rounds, gpu, overlap);
+    } else if (compare && overlap) {
+        status = compare_overlap(argv + first, argc - first, gpu);
     } else if (!compare) {
         Job j;
         Run run;
@@ -580,6 +740,8 @@ int main(int argc, char **argv)
                 "the cpu (%u not drawable there), %u stages drawn again on the cpu\n", jobs, differ, failed,
                 gpu_total.gpu_draws, gpu_total.cpu_fallback_draws, gpu_total.cpu_unsupported_draws,
                 gpu_total.gpu_reruns);
+        fprintf(stderr, "vertices: the gpu shaded %u, %u draws kept on the cpu, %u shaded again on the cpu\n",
+                gpu_total.gpu_vertices, gpu_total.cpu_vertex_draws, gpu_total.vertex_reruns);
         if (timing) {
             print_time("cpu", &cpu_total);
             print_time("gpu", &gpu_total);

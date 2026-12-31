@@ -29,6 +29,10 @@
  * the step takes place when both stages' waits are over. apart from the packet's own geometry stamp they only name
  * jobs submitted before, so this cannot lock up.
  *
+ * the host overlaps two renders all the same: while one's pixels are drawn and stored on the worker's finishing thread,
+ * the worker prepares the next. the guest sees none of it. a render's ring index and both its stamps are written, in
+ * ring order, once its pixels are in memory, and a read of what is still to be stored waits (sgx/overlap.h).
+ *
  * the driver moves a ring's write index before it fills the packet in (0x809c0cda), so only the index as it was
  * at the kick says which packets are whole.
  *
@@ -44,6 +48,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "../s5l8930/sgx/job.h"
+#include "../s5l8930/sgx/overlap.h"
 
 #define BANK_BROADCAST          0
 #define BANK_MASTER             1
@@ -302,11 +307,11 @@ static bool sgx_mem_write_cb(void *opaque, uint32_t dva, const void *buf, size_t
     return len <= UINT32_MAX && sgx_mmu_write(c->pd, c->tlb, dva, buf, len) == len;
 }
 
-static void sgx_render_failed(S5L8950SGXState *s, const char *why)
+static void sgx_render_failed(S5L8950SGXState *s, uint32_t render, const char *why)
 {
     /* a broken scene repeats every frame, so only the first few are worth a log line */
     if (++s->render_errors <= SGX_RENDER_LOG_LIMIT) {
-        qemu_log_mask(LOG_GUEST_ERROR, "s5l8950-sgx543: render %u: %s\n", s->renders, why);
+        qemu_log_mask(LOG_GUEST_ERROR, "s5l8950-sgx543: render %u: %s\n", render, why);
     }
 }
 
@@ -321,85 +326,185 @@ static uint32_t sgx_default_threads(void)
     return cpus > 2 * CPUS_FOR_THE_PHONE ? cpus - CPUS_FOR_THE_PHONE : MAX(cpus / 2, 1);
 }
 
-/*
- * draws a render or a transfer into its target surface. the job completes either way: a packet that cannot be drawn only costs
- * the picture, never the guest's stamps
- */
-static void sgx_render_packet(S5L8950SGXState *s, const SGX543Channel *ch, uint32_t packet)
-{
-    SGX543MemContext ctx = { .pd = ch->pd };
-    SGXMem mem = { .opaque = &ctx, .read = sgx_mem_read_cb, .write = sgx_mem_write_cb };
-    uint32_t bases[SGX_CODE_BASES];
+/* a packet from the start of its front to its stamps. the worker makes it and either thread completes it */
+typedef struct SGX543Render {
+    S5L8950SGXState *s;
+    SGX543MemContext ctx;
+    SGXMem raw;
+    SGXGuardMem guard;
     SGXRenderJob job;
-    SGXRenderStats stats;
-    const char *why;
-    bool ended, ok;
-    int64_t us = g_get_monotonic_time();
+    SGXRenderTask *task;     /* NULL when there is nothing to draw */
+    const char *why;         /* why it cannot be drawn, NULL when it can */
+    uint32_t number;         /* counts renders, for the log */
+    int64_t us;              /* time spent on it so far */
+    /* the guest's side: up to two stamp records and the ring's read index */
+    uint32_t pd;
+    uint32_t stamps[2];
+    uint32_t index, read;
+    const char *name;
+} SGX543Render;
 
+static bool sgx_page_cb(void *opaque, uint32_t dva, uint32_t *page)
+{
+    SGX543MemContext *c = opaque;
+    hwaddr pa;
+
+    if (!sgx_mmu_translate(c->pd, dva, &pa)) {
+        return false;
+    }
+    *page = MIN(pa >> SGX_OVERLAP_PAGE_BITS, UINT32_MAX);
+    return true;
+}
+
+static void sgx_wait_cb(void *opaque)
+{
+    S5L8950SGXState *s = opaque;
+
+    sgx_worker_wait_finished(&s->worker);
+}
+
+/*
+ * reads the job of a render or a transfer and runs its front. the packet completes either way: one that cannot be drawn
+ * only costs the picture, never the guest's stamps
+ */
+static void sgx_begin_render(S5L8950SGXState *s, const SGX543Channel *ch, uint32_t packet, SGX543Render *r)
+{
+    const SGXMem *mem = &r->raw;
+    uint32_t bases[SGX_CODE_BASES];
+    int64_t start = g_get_monotonic_time();
+    bool beside = sgx_worker_finishing(&s->worker);
+
+    r->ctx.pd = ch->pd;
+    r->raw = (SGXMem){ .opaque = &r->ctx, .read = sgx_mem_read_cb, .write = sgx_mem_write_cb };
+    if (beside) {
+        mem = sgx_guard_mem_init(&r->guard, &r->raw, sgx_page_cb, &r->ctx, s->storing, sgx_wait_cb, s);
+    }
     /* the driver sets these while it starts the microkernel, before any job */
     for (int i = 0; i < SGX_CODE_BASES; i++) {
         bases[i] = qatomic_read(sgx_core0(s, SGX_USE_CODE_BASE0 + 4 * i));
     }
-    if (!(ch->kind == SGX543_TRANSFER ? sgx543_job_from_transfer : sgx543_job_from_packet)(&mem, packet, bases, &job,
-                                                                                            &why)) {
-        sgx_render_failed(s, why);
+    if (!(ch->kind == SGX543_TRANSFER ? sgx543_job_from_transfer : sgx543_job_from_packet)(mem, packet, bases, &r->job,
+                                                                                            &r->why)) {
         return;
     }
+    r->why = NULL;
     for (int i = 0; i < SGX_BIF_TILES; i++) {
-        job.bif[i] = qatomic_read(sgx_core0(s, SGX_BIF_TILE0_REG + 4 * i));
+        r->job.bif[i] = qatomic_read(sgx_core0(s, SGX_BIF_TILE0_REG + 4 * i));
     }
-    job.threads = s->render_threads ? s->render_threads : sgx_default_threads();
-    sgx_host_attach(&s->host, &job);
-    if (sgx_job_frame_width(&job) > SGX_RENDER_MAX_DIM || sgx_job_frame_height(&job) > SGX_RENDER_MAX_DIM) {
-        sgx_render_failed(s, "implausible frame size");
+    r->job.threads = s->render_threads ? s->render_threads : sgx_default_threads();
+    sgx_host_attach(&s->host, &r->job);
+    r->job.beside = beside;
+    if (sgx_job_frame_width(&r->job) > SGX_RENDER_MAX_DIM || sgx_job_frame_height(&r->job) > SGX_RENDER_MAX_DIM) {
+        r->why = "implausible frame size";
         return;
     }
-    ok = sgx_job_execute(&job, &mem, &stats, &ended, &why);
-    s->draws += stats.draws;
-    s->draws_skipped += stats.skipped_draws;
-    if (!ok) {
-        sgx_render_failed(s, why);
-    } else if (!ended || stats.errors) {
-        sgx_render_failed(s, stats.errors ? stats.last_error : "vdm stream not walked to its end");
+    r->task = sgx_job_begin(&r->job, mem);
+    if (!r->task) {
+        r->why = "out of memory";
     }
-    us = g_get_monotonic_time() - us;
-    s->render_us += us;
-    sgx_host_note_slow(TYPE_S5L8950_SGX, s->renders, &job, &stats, us, &s->slow_renders);
-    sgx_host_count(&s->host, &stats);
+    r->us = g_get_monotonic_time() - start;
 }
 
-/* false when the packet has to wait */
+/* draws and stores what sgx_begin_render prepared and tells the guest. on the finishing thread, or on the worker while
+ * that one is idle, so the counters need no lock */
+static void sgx_complete_render(void *opaque, void *data)
+{
+    S5L8950SGXState *s = opaque;
+    SGX543Render *r = data;
+    int64_t start = g_get_monotonic_time();
+
+    if (r->task) {
+        SGXRenderStats stats;
+        const char *why;
+        bool ended, ok = sgx_job_finish(r->task, &stats, &ended, &why);
+
+        s->draws += stats.draws;
+        s->draws_skipped += stats.skipped_draws;
+        if (!ok) {
+            sgx_render_failed(s, r->number, why);
+        } else if (!ended || stats.errors) {
+            sgx_render_failed(s, r->number, stats.errors ? stats.last_error : "vdm stream not walked to its end");
+        }
+        r->us += g_get_monotonic_time() - start;
+        s->render_us += r->us;
+        s->overlap_waits += r->job.beside && qatomic_read(&r->guard.hits);
+        sgx_host_note_slow(TYPE_S5L8950_SGX, r->number, &r->job, &stats, r->us, &s->slow_renders);
+        sgx_host_count(&s->host, &stats);
+    } else if (r->why) {
+        sgx_render_failed(s, r->number, r->why);
+    }
+    for (int i = 0; i < ARRAY_SIZE(r->stamps); i++) {
+        if (r->stamps[i]) {
+            sgx_write_stamp(s, r->pd, r->stamps[i], r->name);
+        }
+    }
+    sgx_mmu_store(r->pd, r->index + 4, r->read);
+    g_free(r);
+}
+
+/*
+ * runs a packet whose waits are over and moves the ring's read index past it, to read. false when it has to wait. a
+ * render's pixels may still be on their way when this returns
+ */
 static bool sgx_run_packet(S5L8950SGXState *s, const SGX543Channel *ch, const SGX543Layout *layout, uint32_t packet,
-                           uint32_t size)
+                           uint32_t size, uint32_t index, uint32_t read)
 {
     uint32_t flags, has_stamp, details = 0;
+    SGX543Render *r;
+    bool overlap = false;
 
-    if (!sgx_waits_over(ch->pd, packet + layout->waits, 0, layout->name)) {
-        return false;
+    if (ch->kind == SGX543_RENDER) {
+        sgx_mmu_load(ch->pd, packet + RENDER_DETAILS, &details);
+    }
+    while (!sgx_waits_over(ch->pd, packet + layout->waits, 0, layout->name) ||
+           (details && !sgx_waits_over(ch->pd, details + DETAILS_WAITS, packet + layout->stamp, "pixel"))) {
+        /* the render being finished may be what it waits for */
+        if (!sgx_worker_finishing(&s->worker)) {
+            return false;
+        }
+        sgx_worker_wait_finished(&s->worker);
     }
     if (ch->kind == SGX543_TRANSFER) {
+        sgx_worker_wait_finished(&s->worker);
+    }
+    r = g_new(SGX543Render, 1);
+    *r = (SGX543Render){ .s = s, .pd = ch->pd, .index = index, .read = read, .name = layout->name };
+    if (ch->kind == SGX543_TRANSFER) {
         s->transfers++;
-        sgx_capture_packet(s, ch, packet, size);
-        if (s->render) {
-            sgx_render_packet(s, ch, packet);
+        r->stamps[0] = packet + layout->stamp;
+    } else {
+        s->renders++;
+        if (sgx_mmu_load(ch->pd, packet + RENDER_FLAGS, &flags) && (flags & RENDER_FLAG_LAST) &&
+            sgx_mmu_load(ch->pd, packet + layout->stamp_flag, &has_stamp) && (has_stamp & 1)) {
+            r->stamps[0] = packet + layout->stamp;
+            r->stamps[1] = details + DETAILS_STAMP;
         }
-        sgx_write_stamp(s, ch->pd, packet + layout->stamp, layout->name);
-        return true;
     }
-    sgx_mmu_load(ch->pd, packet + RENDER_DETAILS, &details);
-    if (!sgx_waits_over(ch->pd, details + DETAILS_WAITS, packet + layout->stamp, "pixel")) {
-        return false;
+    r->number = s->renders;
+    if (qatomic_read(&s->dump_next)) {
+        /* a capture holds memory as the renders before it leave it */
+        sgx_worker_wait_finished(&s->worker);
     }
-    s->renders++;
     sgx_capture_packet(s, ch, packet, size);
     if (s->render) {
-        sgx_render_packet(s, ch, packet);
+        sgx_begin_render(s, ch, packet, r);
     }
-    if (sgx_mmu_load(ch->pd, packet + RENDER_FLAGS, &flags) && (flags & RENDER_FLAG_LAST) &&
-        sgx_mmu_load(ch->pd, packet + layout->stamp_flag, &has_stamp) && (has_stamp & 1)) {
-        sgx_write_stamp(s, ch->pd, packet + layout->stamp, "geometry");
-        sgx_write_stamp(s, ch->pd, details + DETAILS_STAMP, "pixel");
+    sgx_worker_wait_finished(&s->worker);
+    if (r->job.beside) {
+        sgx_guard_mem_open(&r->guard);
+        s->overlapped++;
     }
+    if (qatomic_read(&s->overlap) && s->worker.started && r->task && ch->kind == SGX543_RENDER) {
+        overlap = sgx_overlap_outputs(r->task, sgx_page_cb, &r->ctx, s->storing);
+    }
+    if (!overlap) {
+        sgx_complete_render(s, r);
+        return true;
+    }
+    s->ahead_pd = ch->pd;
+    s->ahead_context = ch->context;
+    s->ahead_read = read;
+    sgx_worker_hand(&s->worker, r);
     return true;
 }
 
@@ -408,13 +513,17 @@ static bool sgx_run_channel(S5L8950SGXState *s, SGX543Channel *ch, bool *waiting
 {
     const SGX543Layout *layout = &sgx543_layouts[ch->kind];
     uint32_t data, index, read, size;
-    bool ran = false;
+    bool ran = false, ahead = sgx_worker_finishing(&s->worker);
 
     *waiting = false;
     if (!sgx_mmu_load(ch->pd, ch->context + CONTEXT_RING, &data) ||
         !sgx_mmu_load(ch->pd, ch->context + CONTEXT_INDEX, &index) || !sgx_mmu_load(ch->pd, index + 4, &read)) {
         qemu_log_mask(LOG_GUEST_ERROR, "s5l8950-sgx543: %s context 0x%08x not mapped\n", layout->name, ch->context);
         return false;
+    }
+    /* memory does not have the index past a render that is still being finished. once it does, both are the same */
+    if (ahead && s->ahead_context == ch->context && s->ahead_pd == ch->pd) {
+        read = s->ahead_read;
     }
     read %= JOB_RING_SIZE;
     /* a packet never wraps, so every step moves forward; the bound only stops a corrupt ring */
@@ -425,17 +534,17 @@ static bool sgx_run_channel(S5L8950SGXState *s, SGX543Channel *ch, bool *waiting
             size > JOB_RING_SIZE - read) {
             qemu_log_mask(LOG_GUEST_ERROR, "s5l8950-sgx543: %s ring packet at 0x%04x size 0x%x\n", layout->name,
                           read, size);
+            sgx_worker_wait_finished(&s->worker);
             s->bad_packets++;
             read = ch->write;
             sgx_mmu_store(ch->pd, index + 4, read);
             break;
         }
-        if (!sgx_run_packet(s, ch, layout, packet, size)) {
+        if (!sgx_run_packet(s, ch, layout, packet, size, index, (read + size) % JOB_RING_SIZE)) {
             *waiting = true;
             break;
         }
         read = (read + size) % JOB_RING_SIZE;
-        sgx_mmu_store(ch->pd, index + 4, read);
         ran = true;
     }
     return ran;
@@ -530,6 +639,8 @@ static void sgx_run_item(void *opaque, void *data)
         sgx_run_channels(s);
         break;
     case ITEM_START:
+        /* the rings may be new ones, which the index of an old render must not reach any more */
+        sgx_worker_wait_finished(&s->worker);
         sgx_reload_channels(s);
         sgx_run_channels(s);
         break;
@@ -537,6 +648,7 @@ static void sgx_run_item(void *opaque, void *data)
         sgx_run_channels(s);
         break;
     case ITEM_POWER:
+        sgx_worker_wait_finished(&s->worker);
         done = item->power_cmd == POWER_CMD_OFF ? HOSTCTL_POWER_OFF : HOSTCTL_POWER_IDLE;
         if (!s->blocked) {
             done |= HOSTCTL_POWER_NO_WORK;
@@ -808,6 +920,8 @@ static void sgx_reset_hold(Object *obj, ResetType type)
     s->draws = 0;
     s->draws_skipped = 0;
     s->render_us = 0;
+    s->overlapped = 0;
+    s->overlap_waits = 0;
     sgx_host_reset_counters(&s->host);
 }
 
@@ -816,9 +930,21 @@ static void sgx_reset_exit(Object *obj, ResetType type)
     sgx_update_irq(S5L8950_SGX(obj));
 }
 
+static bool sgx_get_overlap(Object *obj, Error **errp)
+{
+    return qatomic_read(&S5L8950_SGX(obj)->overlap);
+}
+
+static void sgx_set_overlap(Object *obj, bool value, Error **errp)
+{
+    qatomic_set(&S5L8950_SGX(obj)->overlap, value);
+}
+
 static void sgx_init(Object *obj)
 {
     S5L8950SGXState *s = S5L8950_SGX(obj);
+
+    s->overlap = true;
 
     memory_region_init_io(&s->iomem, obj, &sgx_ops, s, TYPE_S5L8950_SGX, S5L8950_SGX_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
@@ -836,6 +962,9 @@ static void sgx_init(Object *obj)
     object_property_add_uint32_ptr(obj, "draws", &s->draws, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "draws-skipped", &s->draws_skipped, OBJ_PROP_FLAG_READ);
     object_property_add_uint64_ptr(obj, "render-us", &s->render_us, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "overlapped", &s->overlapped, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "overlap-waits", &s->overlap_waits, OBJ_PROP_FLAG_READ);
+    object_property_add_bool(obj, "overlap", sgx_get_overlap, sgx_set_overlap);
     sgx_host_add_counters(&s->host, obj);
     object_property_add_uint32_ptr(obj, "dump-next", &s->dump_next, OBJ_PROP_FLAG_READWRITE);
 }
@@ -848,7 +977,9 @@ static void sgx_realize(DeviceState *dev, Error **errp)
         return;
     }
     if (s->render_async) {
+        s->storing = g_new0(SGXPageSet, 1);
         sgx_worker_start(&s->worker, dev, sgx_run_item, sgx_items_finished, s);
+        sgx_worker_start_finisher(&s->worker, sgx_complete_render);
     }
 }
 
@@ -857,6 +988,7 @@ static void sgx_unrealize(DeviceState *dev)
     S5L8950SGXState *s = S5L8950_SGX(dev);
 
     sgx_worker_stop(&s->worker);
+    g_clear_pointer(&s->storing, g_free);
     sgx_dump_close(&s->dump);
     sgx_host_close(&s->host);
 }

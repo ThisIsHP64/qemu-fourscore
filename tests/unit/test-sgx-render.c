@@ -11,6 +11,7 @@
  */
 #include "qemu/osdep.h"
 #include <glib/gstdio.h>
+#include "../../hw/arm/s5l8930/sgx/overlap.h"
 #include "../../hw/arm/s5l8930/sgx/pbe.h"
 #include "../../hw/arm/s5l8930/sgx/pds-exec.h"
 #include "../../hw/arm/s5l8930/sgx/render-internal.h"
@@ -19,6 +20,8 @@
 #ifdef SGX_TEST_GPU
 #include "../../hw/arm/s5l8930/sgx/vk/vk-pixel.h"
 #include "../../hw/arm/s5l8930/sgx/vk/vk-stage.h"
+#include "../../hw/arm/s5l8930/sgx/vk/usse-shader.h"
+#include "../../hw/arm/s5l8930/sgx/vk/vk-vertex.h"
 
 static SGXVkPixel *gpu;
 #endif
@@ -228,6 +231,10 @@ static bool render_both(RenderFn fn, const SGXRenderJob *job, const SGXMem *mem,
             g_assert_cmpuint(gs.cpu_fallback_draws, ==, 0);
         }
         g_assert_cmpuint(gs.gpu_reruns, ==, 0);
+        if (gpu->wait) {
+            g_assert_cmpuint(gs.cpu_vertex_draws, ==, 0);
+        }
+        g_assert_cmpuint(gs.vertex_reruns, ==, 0);
     }
     if (fb) {
         assert_same("frame", cpu_px, fb->pixels, npx * 4);
@@ -243,6 +250,9 @@ static bool render_both(RenderFn fn, const SGXRenderJob *job, const SGXMem *mem,
     stats->cpu_fallback_draws = gs.cpu_fallback_draws;
     stats->cpu_unsupported_draws = gs.cpu_unsupported_draws;
     stats->gpu_reruns = gs.gpu_reruns;
+    stats->gpu_vertices = gs.gpu_vertices;
+    stats->cpu_vertex_draws = gs.cpu_vertex_draws;
+    stats->vertex_reruns = gs.vertex_reruns;
     return ok_gpu;
 }
 #endif
@@ -376,6 +386,10 @@ enum { Z_NEVER, Z_LESS, Z_EQUAL, Z_LEQUAL, Z_GREATER, Z_NOTEQUAL, Z_GEQUAL, Z_AL
 
 static const uint32_t syn_code[] = { 0xa0000000, 0x28a17001, 0xa0200000, 0xfb275000 };
 
+/* st [pa7 + 4 * (pa5 + 1)], pa6 in front of the same program, for draws whose colours are not colours */
+#define SYN_STORE_CODE (SYN_CODE + 0x100)
+static const uint32_t syn_store_code[] = { 0xa001c286, 0xf0000004, 0xa0000000, 0x28a17001, 0xa0200000, 0xfb275000 };
+
 /* a zls buffer for the whole frame: float depth for 640 x 960 (already padded), then a stencil byte each */
 #define SYN_ZLS_BASE 0x99000000u
 #define SYN_ZLS_DEPTH 0x1000u
@@ -389,12 +403,29 @@ typedef struct Synth {
     SGXZls job_zls;        /* the zls words syn_run gives its job; ctl 0 leaves zls off */
     uint32_t threads;      /* the job's host threads, 0 for syn_run's default of 2 */
     uint32_t index_lead;   /* entries of another object in front of each draw's indices */
+    uint32_t colours;      /* where syn_draw's vertices take their four colour floats, 0 for their own data */
+    bool pixel_stores;     /* the pixel program begins with a store to memory */
+    bool vertex_stores;    /* syn_draw's vertices run syn_store_code */
 } Synth;
+
+/* a second address of the target's pages, as another app's address space could have */
+#define SYN_ALIAS 0xd0000000u
+#define SYN_PIXEL_CODE 0x94000610u
 
 static bool syn_read(void *opaque, uint32_t dva, void *buf, size_t len)
 {
     Synth *s = opaque;
 
+    if (dva >= SYN_ALIAS && dva < TARGET) {
+        dva += TARGET - SYN_ALIAS;
+    }
+    if (s->pixel_stores && dva >= SYN_PIXEL_CODE && dva - SYN_PIXEL_CODE + len <= 16) {
+        /* a store, then the end */
+        const uint64_t code[2] = { 0x1eull << 59 | 1ull << 50, 0xf804014000000000ull };
+
+        memcpy(buf, (const uint8_t *)code + (dva - SYN_PIXEL_CODE), len);
+        return true;
+    }
     if (dva >= SYN_HEAP && dva - SYN_HEAP + len <= SYN_HEAP_BYTES) {
         memcpy(buf, s->heap + (dva - SYN_HEAP), len);
         return true;
@@ -405,6 +436,10 @@ static bool syn_read(void *opaque, uint32_t dva, void *buf, size_t len)
     }
     if (dva >= SYN_CODE && dva - SYN_CODE + len <= sizeof(syn_code)) {
         memcpy(buf, (const uint8_t *)syn_code + (dva - SYN_CODE), len);
+        return true;
+    }
+    if (dva >= SYN_STORE_CODE && dva - SYN_STORE_CODE + len <= sizeof(syn_store_code)) {
+        memcpy(buf, (const uint8_t *)syn_store_code + (dva - SYN_STORE_CODE), len);
         return true;
     }
     if (s->zls && dva >= SYN_ZLS_BASE && dva - SYN_ZLS_BASE + len <= SYN_ZLS_BYTES) {
@@ -527,7 +562,7 @@ static void syn_draw(Synth *s, uint32_t prim, bool fan, const SynVertex *v, uint
     uint32_t *data = g_new(uint32_t, n * 8);
     uint32_t lead = s->index_lead;
     uint16_t *idx = g_new0(uint16_t, lead + n + 2);
-    uint32_t vb, ib, pds_at;
+    uint32_t vb, ib, pds_at, code = s->vertex_stores ? SYN_STORE_CODE : SYN_CODE;
 
     for (uint32_t i = 0; i < n; i++) {
         uint32_t *w = data + i * 8;
@@ -548,7 +583,7 @@ static void syn_draw(Synth *s, uint32_t prim, bool fan, const SynVertex *v, uint
     ib = syn_alloc(s, idx, (lead + n + 2) * 2) + lead * 2;
     /* the fixture's vertex pds with two 4 dword blocks at a 32 byte stride and the pass through task, which
      * is whole in one phase (the fixture's w1 0xb7 would start its colour shader as a second phase) */
-    const uint32_t pds[] = { vb, 0x0003, vb + 16, 0x0403, (SYN_CODE - 0x94000000u) << 4 | 2, 0, 0, 0, 0x20, 0, 0, 0,
+    const uint32_t pds[] = { vb, 0x0003, s->colours ? s->colours : vb + 16, 0x0403, (code - 0x94000000u) << 4 | 2, 0, 0, 0, 0x20, 0, 0, 0,
                              0x67800072, 0x2f032343, 0x2f072343, 0x030803e5, 0xaf000000 };
 
     pds_at = syn_alloc(s, pds, sizeof(pds));
@@ -928,6 +963,41 @@ static void test_synth_parallel_vertices(void)
     g_assert_cmpuint(stats[0].parallel_vertices, ==, 0);
     g_assert_cmpuint(stats[1].parallel_vertices, ==, N);
     g_assert_cmpuint(stats[0].prims, ==, stats[1].prims);
+    g_assert_cmpuint(stats[0].pixels, ==, stats[1].pixels);
+    g_assert_cmpmem(frames[0], WIDTH * HEIGHT * 4, frames[1], WIDTH * HEIGHT * 4);
+    g_free(frames[0]);
+    g_free(frames[1]);
+}
+
+/*
+ * a list of 300 triangles, a third of them with no area, set up on one thread and on eight: the gpu build sets
+ * primitives up on the worker pool and closes the gaps the dropped ones leave
+ */
+static void test_synth_parallel_setup(void)
+{
+    enum { N = 300 };
+    uint32_t *frames[2];
+    SGXRenderStats stats[2];
+
+    for (int run = 0; run < 2; run++) {
+        Synth *s = syn_new();
+        SynVertex *v = g_new(SynVertex, N * 3);
+
+        for (uint32_t i = 0; i < N; i++) {
+            float px = 20.0f + (float)(i % 20) * 30.0f, py = 20.0f + (float)(i / 20) * 40.0f;
+            uint32_t bgra = 0xff000000u | (i * 2654435761u >> 8 & 0xffffffu);
+
+            v[3 * i] = syn_px(px, py, 0.5f, bgra);
+            v[3 * i + 1] = syn_px(px + 45.0f, py + 5.0f, 0.5f, bgra);
+            v[3 * i + 2] = i % 3 == 1 ? v[3 * i + 1] : syn_px(px + 10.0f, py + 55.0f, 0.5f, bgra);
+        }
+        s->threads = run ? 8 : 1;
+        syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+        syn_draw(s, 0, false, v, N * 3);
+        frames[run] = syn_run(s, &stats[run]);
+        g_free(v);
+        syn_free(s);
+    }
     g_assert_cmpuint(stats[0].pixels, ==, stats[1].pixels);
     g_assert_cmpmem(frames[0], WIDTH * HEIGHT * 4, frames[1], WIDTH * HEIGHT * 4);
     g_free(frames[0]);
@@ -1336,7 +1406,7 @@ static void test_synth_zls_reload(void)
 #define IN_FLAT 32u  /* rows above it have constant inputs, rows below varying ones in perspective */
 #define IN_CODE 0x1000u
 #define IN_TEX 0x8000u
-#define IN_BYTES 0x9000u
+#define IN_BYTES 0xf000u
 
 typedef struct Inputs {
     uint8_t mem[IN_BYTES];
@@ -1686,6 +1756,97 @@ static void test_543_float_samples(void)
     }
 }
 
+/* a 64 x 64 8888 texture with all seven levels: level 0 is noise, level n is n * 32 + 16 to + 23 in every byte */
+#define IN_MIPS 0x9000u
+#define IN_MIP_LEVELS 7u
+
+static void in_mip_texture(Inputs *in)
+{
+    uint8_t *p = in->mem + IN_MIPS;
+    uint32_t seed = 1;
+
+    for (uint32_t l = 0; l < IN_MIP_LEVELS; l++) {
+        uint32_t side = 64u >> l;
+
+        for (uint32_t i = 0; i < side * side * 4; i++) {
+            seed = seed * 1103515245u + 12345u;
+            *p++ = l ? (uint8_t)(l * 32 + 16 + (seed >> 16 & 7)) : (uint8_t)(seed >> 16);
+        }
+    }
+    g_assert_cmpuint(p - in->mem, <=, IN_BYTES);
+}
+
+/* every byte of the pixel comes from level l alone */
+static bool in_from_level(uint32_t pixel, uint32_t l)
+{
+    for (int c = 0; c < 4; c++) {
+        uint32_t b = pixel >> (8 * c) & 0xff;
+
+        if (b < l * 32 + 16 || b > l * 32 + 23) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * mipmapped sampling with the nearest level and between two, at lod biases that reach different levels of the
+ * chain (the field is 31 plus eight times the bias)
+ */
+static void test_543_mipmaps(void)
+{
+    static const uint32_t bias[4] = { 15, 31, 39, 55 };
+    uint32_t words[IN_COLS][4];
+    Inputs *in = in_new();
+    uint32_t nearest_level[IN_MIP_LEVELS] = { 0 };
+
+    in_mip_texture(in);
+    for (uint32_t i = 0; i < IN_COLS; i++) {
+        words[i][0] = bias[i / 2] << 21 | (IN_MIP_LEVELS - 1) << 17 | 1u << 12 | 1u << 10 | (i & 1) << 9;
+        words[i][1] = 0x0cu << 24 | 6u << 16 | 6u;
+        words[i][2] = IN_MIPS;
+        words[i][3] = 1u << 31;
+        in_sample(in, in_draw(in, NULL, 0, 0), words[i], PDS_SAMPLE_NATIVE);
+    }
+    in_run(in, 0);
+    for (uint32_t i = 0; i < IN_W * IN_H; i++) {
+        for (uint32_t l = 1; !(i % IN_W / IN_COL & 1) && l < IN_MIP_LEVELS; l++) {
+            nearest_level[l] += in_from_level(in->cpu[i], l);
+        }
+    }
+    /* the nearest level columns reach the levels the gradients and biases name */
+    g_assert_cmpuint(nearest_level[1], >, 0);
+    g_assert_cmpuint(nearest_level[2], >, 0);
+    g_assert_cmpuint(nearest_level[3], >, 0);
+    in_free(in);
+}
+
+/* the gpu is sent only as much of each vertex as the render's draws read */
+static void test_543_short_vertices(void)
+{
+    static const struct { OutputLayout layout; uint32_t src, want; } cases[] = {
+        { { .count = 6, .colour0 = -1, .psize = -1, .set_off = { 4 }, .set_size = { 2 }, .nsets = 1 }, 0, 0x3f000000 },
+        { { .count = 4, .colour0 = 4, .psize = -1 }, 0xa, 0x3f000000 },
+    };
+
+    for (size_t c = 0; c < ARRAY_SIZE(cases); c++) {
+        Inputs *in = in_new();
+
+        for (uint32_t i = 0; i < IN_COLS; i++) {
+            PixelProgram *p = in_draw(in, NULL, 0, i & 1);
+
+            in->draws[i].layout = cases[c].layout;
+            in_iterate(p, cases[c].src, 2, ITER_F32);
+        }
+        in_run(in, 0);
+        for (uint32_t i = 0; i < IN_COLS; i++) {
+            g_test_message("case %zu column %u", c, i);
+            g_assert_cmphex(in_at(in, i), ==, cases[c].want);
+        }
+        in_free(in);
+    }
+}
+
 /* a frame of half floats has two words a pixel, and a mask covers half a word a channel */
 static void test_543_half_float_frame(void)
 {
@@ -1784,6 +1945,264 @@ static void test_543_refused_samples(void)
     }
 }
 
+/*
+ * two renders of one target the way the sgx543 overlaps them: the second one's front runs before the first is finished.
+ * here the first is finished as late as it can be, when the second reaches for something the first has yet to store, or
+ * else after the second's front
+ */
+typedef struct Pair {
+    Synth *syn[2];
+    SGXRenderJob job[2];
+    SGXRenderTask *first;
+    pthread_mutex_t lock;
+    SGXRenderStats stats[2];
+    bool stored[2], hit;
+    bool unknown;            /* the first's outputs could not be told */
+} Pair;
+
+static bool pair_page(void *opaque, uint32_t dva, uint32_t *page)
+{
+    *page = (dva >= SYN_ALIAS && dva < TARGET ? dva + (TARGET - SYN_ALIAS) : dva) >> SGX_OVERLAP_PAGE_BITS;
+    return true;
+}
+
+static void pair_finish_first(void *opaque)
+{
+    Pair *p = opaque;
+    bool ended;
+
+    pthread_mutex_lock(&p->lock);
+    if (p->first) {
+        p->stored[0] = sgx_job_finish(p->first, &p->stats[0], &ended, NULL);
+        p->first = NULL;
+    }
+    pthread_mutex_unlock(&p->lock);
+}
+
+static void *pair_finish_thread(void *opaque)
+{
+    pair_finish_first(opaque);
+    return NULL;
+}
+
+static void pair_overlapped(Pair *p, bool threaded)
+{
+    g_autofree SGXPageSet *set = g_new(SGXPageSet, 1);
+    SGXMem mem[2];
+    SGXRenderTask *second;
+    SGXGuardMem guard;
+    GThread *t = NULL;
+    bool ended;
+
+    for (int i = 0; i < 2; i++) {
+        mem[i] = (SGXMem){ .opaque = p->syn[i], .read = syn_read, .write = syn_write };
+    }
+    p->first = sgx_job_begin(&p->job[0], &mem[0]);
+    g_assert_nonnull(p->first);
+    p->unknown = !sgx_overlap_outputs(p->first, pair_page, NULL, set);
+    if (p->unknown) {
+        pair_finish_first(p);
+    } else if (threaded) {
+        t = g_thread_new("finish", pair_finish_thread, p);
+    }
+    p->job[1].beside = true;
+    second = sgx_job_begin(&p->job[1], sgx_guard_mem_init(&guard, &mem[1], pair_page, NULL, set, pair_finish_first, p));
+    g_assert_nonnull(second);
+    if (t) {
+        g_thread_join(t);
+    }
+    pair_finish_first(p);
+    sgx_guard_mem_open(&guard);
+    p->hit = guard.hits;
+    p->stored[1] = sgx_job_finish(second, &p->stats[1], &ended, NULL);
+    p->job[1].beside = false;
+}
+
+/* renders the pair one after the other and overlapped, on each back end, and expects the same memory every time. the
+ * scenes share the first one's surface and depth */
+static void pair_run(Pair *p, bool threaded)
+{
+    Synth *a = p->syn[0], *b = p->syn[1];
+    uint8_t *start, *start_zls = NULL, *want, *want_zls = NULL;
+
+    pthread_mutex_init(&p->lock, NULL);
+    g_free(b->surface);
+    b->surface = a->surface;
+    b->zls = a->zls;
+    for (int i = 0; i < 2; i++) {
+        syn_vdm(p->syn[i], 0xc0000000u);
+        p->job[i] = (SGXRenderJob){ .vdm_start = SYN_VDM, .pbe = { 0, 0x003bf27f, 0x01ff8000, TARGET }, .threads = 2,
+                                    .scale = 1, .zls = p->syn[i]->job_zls };
+        p->job[i].code_base[2] = 0x94000000;
+    }
+    memset(a->surface, 0, TARGET_BYTES);
+    start = g_memdup2(a->surface, TARGET_BYTES);
+    start_zls = a->zls ? g_memdup2(a->zls, SYN_ZLS_BYTES) : NULL;
+    for (int i = 0; i < 2; i++) {
+        SGXMem mem = { .opaque = p->syn[i], .read = syn_read, .write = syn_write };
+        SGXRenderStats stats;
+        bool ended;
+
+        g_assert_true(sgx_job_execute(&p->job[i], &mem, &stats, &ended, NULL));
+        g_assert_cmpuint(stats.errors, ==, 0);
+    }
+    want = g_memdup2(a->surface, TARGET_BYTES);
+    want_zls = a->zls ? g_memdup2(a->zls, SYN_ZLS_BYTES) : NULL;
+    for (int back = 0; back < 2; back++) {
+#ifdef SGX_TEST_GPU
+        p->job[0].gpu = p->job[1].gpu = back ? gpu : NULL;
+        if (back && !gpu) {
+            break;
+        }
+#else
+        if (back) {
+            break;
+        }
+#endif
+        memcpy(a->surface, start, TARGET_BYTES);
+        if (a->zls) {
+            memcpy(a->zls, start_zls, SYN_ZLS_BYTES);
+        }
+        pair_overlapped(p, threaded);
+        g_assert_true(p->stored[0] && p->stored[1]);
+        g_assert_cmpuint(p->stats[0].errors, ==, 0);
+        g_assert_cmpuint(p->stats[1].errors, ==, 0);
+        g_assert_cmpint(memcmp(want, a->surface, TARGET_BYTES), ==, 0);
+        if (a->zls) {
+            g_assert_cmpint(memcmp(want_zls, a->zls, SYN_ZLS_BYTES), ==, 0);
+        }
+    }
+    g_free(start);
+    g_free(start_zls);
+    g_free(want);
+    g_free(want_zls);
+    pthread_mutex_destroy(&p->lock);
+    b->surface = NULL;
+}
+
+static uint32_t pair_at(const Pair *p, uint32_t x, uint32_t y)
+{
+    return ((const uint32_t *)p->syn[0]->surface)[y * 1024 + x];
+}
+
+static void pair_free(Pair *p)
+{
+    syn_free(p->syn[1]);
+    syn_free(p->syn[0]);
+}
+
+/* the first render draws pixels that are the float 1, and the second takes its vertex colours from them */
+#define ONE 0x3f800000u
+
+static void pair_dependent(Pair *p, uint32_t colours)
+{
+    *p = (Pair){ .syn = { syn_new(), syn_new() } };
+    syn_state(p->syn[0], Z_ALWAYS << 22, 0xf0, 0, 0);
+    syn_rect(p->syn[0], 0, 0, 128, 32, 0.5f, ONE);
+    p->syn[1]->colours = colours;
+    syn_state(p->syn[1], Z_ALWAYS << 22, 0xf0, 0, 0);
+    syn_rect(p->syn[1], 300, 300, 400, 400, 0.5f, 0);
+}
+
+static void test_overlap_reads_target(void)
+{
+    static const uint32_t colours[] = { TARGET, SYN_ALIAS };
+
+    for (int i = 0; i < 2; i++) {
+        for (int threaded = 0; threaded < 2; threaded++) {
+            Pair p;
+
+            pair_dependent(&p, colours[i]);
+            pair_run(&p, threaded);
+            g_assert_false(p.unknown);
+            g_assert_true(p.hit);
+            g_assert_cmphex(pair_at(&p, 10, 10), ==, ONE);
+            g_assert_cmphex(pair_at(&p, 350, 350), ==, 0xffffffffu);
+            pair_free(&p);
+        }
+    }
+}
+
+/* nothing holds the second one's front back: its pixels cover the first one's, and its depth comes from it */
+static void test_overlap_loads_depth(void)
+{
+    uint8_t *zls = g_malloc0(SYN_ZLS_BYTES);
+
+    for (int threaded = 0; threaded < 2; threaded++) {
+        Pair p = { .syn = { syn_new(), syn_new() } };
+        SGXZls store = { .ctl = 0x3d9, .depth = SYN_ZLS_BASE + SYN_ZLS_DEPTH, .stencil = SYN_ZLS_BASE + SYN_ZLS_STENCIL,
+                         .bg_depth = 1.0f };
+
+        p.syn[0]->zls = zls;
+        p.syn[0]->job_zls = store;
+        syn_state(p.syn[0], Z_LESS << 22, 0xf0, 0, 0);
+        syn_rect(p.syn[0], 100, 100, 300, 300, 0.25f, RED);
+        store.ctl = 0x3ff;
+        p.syn[1]->job_zls = store;
+        syn_state(p.syn[1], Z_LESS << 22, 0xf0, 0, 0);
+        syn_rect(p.syn[1], 0, 0, 640, 480, 0.5f, GREEN);
+        pair_run(&p, threaded);
+        g_assert_false(p.unknown);
+        g_assert_false(p.hit);
+        g_assert_cmphex(pair_at(&p, 200, 200), ==, RED);
+        g_assert_cmphex(pair_at(&p, 400, 400), ==, GREEN);
+        pair_free(&p);
+    }
+    g_free(zls);
+}
+
+/* the second one's vertex program stores to a pixel the first one draws, and its value has to stay */
+static void test_overlap_vertex_stores(void)
+{
+    const uint32_t value = 0x12345678, x = 20, y = 10;
+
+    for (int threaded = 0; threaded < 2; threaded++) {
+        Pair p;
+        uint32_t data[6][8] = { { 0 } };
+
+        for (int i = 0; i < 6; i++) {
+            data[i][2] = value;
+            data[i][3] = TARGET + (y * 1024 + x) * 4 - 4;
+        }
+        pair_dependent(&p, 0);
+        p.syn[1]->colours = syn_alloc(p.syn[1], data, sizeof(data));
+        p.syn[1]->vertex_stores = true;
+        syn_rect(p.syn[1], 300, 500, 400, 600, 0.5f, 0);
+        pair_run(&p, threaded);
+        g_assert_true(p.hit);
+        g_assert_cmphex(pair_at(&p, x, y), ==, value);
+        g_assert_cmphex(pair_at(&p, x + 1, y), ==, ONE);
+        pair_free(&p);
+    }
+}
+
+/* a pixel program that stores could write anywhere, so nothing may run beside it */
+static void test_overlap_pixel_stores(void)
+{
+    g_autofree SGXPageSet *set = g_new(SGXPageSet, 1);
+
+    for (int stores = 0; stores < 2; stores++) {
+        Synth *s = syn_new();
+        SGXMem mem = { .opaque = s, .read = syn_read, .write = syn_write };
+        SGXRenderJob job = { .vdm_start = SYN_VDM, .pbe = { 0, 0x003bf27f, 0x01ff8000, TARGET }, .threads = 1,
+                             .scale = 1 };
+        SGXRenderStats stats;
+        SGXRenderTask *t;
+        bool ended;
+
+        s->pixel_stores = stores;
+        job.code_base[2] = 0x94000000;
+        syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+        syn_rect(s, 0, 0, 32, 32, 0.5f, RED);
+        syn_vdm(s, 0xc0000000u);
+        t = sgx_job_begin(&job, &mem);
+        g_assert_nonnull(t);
+        g_assert_cmpint(sgx_overlap_outputs(t, pair_page, NULL, set), ==, !stores);
+        sgx_job_finish(t, &stats, &ended, NULL);
+        syn_free(s);
+    }
+}
+
 #ifdef SGX_TEST_GPU
 /* five draws that hand depth, stencil and colour on to each other: a stencil mask, depth tests both ways */
 static uint32_t *syn_layered(uint32_t flags, SGXRenderStats *stats)
@@ -1876,6 +2295,165 @@ static void test_gpu_layered(void)
     g_free(f);
 }
 
+/*
+ * the vertex programs of the layered scene (five draws of six vertices) and of a scene with clipped triangles run
+ * on the gpu, and render_both holds the pictures to the cpu's
+ */
+static void test_gpu_vertices(void)
+{
+    SGXRenderStats stats;
+    uint32_t *f;
+    Synth *s;
+
+    if (!gpu) {
+        g_test_skip("no software vulkan device");
+        return;
+    }
+    f = syn_layered(0, &stats);
+    g_assert_cmpuint(stats.gpu_vertices, ==, 30);
+    g_free(f);
+
+    s = syn_new();
+    syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+    /* cut by the near plane, and with a vertex behind the eye */
+    syn_draw(s, 0, false, (const SynVertex[3]){ { -1.0f, -0.6f, -0.5f, 1.0f, RED }, { 1.0f, -0.6f, -1.5f, 1.0f, RED },
+                                                { 1.0f, -0.4f, -1.5f, 1.0f, RED } }, 3);
+    syn_draw(s, 0, false, (const SynVertex[3]){ { -0.5f, 0.4f, 0.0f, 1.0f, GREEN }, { 0.5f, 0.4f, 0.0f, 1.0f, GREEN },
+                                                { 0.0f, 0.6f, 0.0f, -1.0f, GREEN } }, 3);
+    f = syn_run(s, &stats);
+    g_assert_cmpuint(stats.gpu_vertices, ==, 6);
+    g_assert_cmphex(AT(f, 310, 200), ==, RED);
+    g_assert_cmphex(AT(f, 330, 200), ==, SYN_CLEAR);
+    g_assert_cmphex(AT(f, 320, 680), ==, GREEN);
+    g_free(f);
+    syn_free(s);
+}
+
+/* draws the gpu could not shade are shaded again on the cpu */
+static void test_gpu_vertex_rerun(void)
+{
+    SGXRenderStats stats;
+    uint32_t *f;
+
+    if (!gpu) {
+        g_test_skip("no software vulkan device");
+        return;
+    }
+    f = syn_layered(SGX_VK_TEST_VERTEX_RERUN, &stats);
+    g_assert_cmpuint(stats.vertex_reruns, ==, stats.draws);
+    g_assert_cmpuint(stats.gpu_vertices, ==, 0);
+    g_assert_cmphex(AT(f, 200, 200), ==, RED);
+    g_free(f);
+}
+
+/*
+ * draws too small for the gpu are shaded on the cpu between ones that are not, and keep their place; the queue
+ * also empties in the middle of the render
+ */
+static void test_gpu_vertex_mixed(void)
+{
+    static const uint32_t flags[] = { 0, SGX_VK_TEST_SMALL_QUEUE, SGX_VK_TEST_SMALL_QUEUE | SGX_VK_TEST_VERTEX_RERUN };
+
+    if (!gpu) {
+        g_test_skip("no software vulkan device");
+        return;
+    }
+    for (int run = 0; run < (int)G_N_ELEMENTS(flags); run++) {
+        SGXRenderStats stats;
+        uint32_t *f;
+        Synth *s = syn_new();
+
+        /* later triangles and rectangles cover earlier ones, so a draw assembled out of turn shows */
+        syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+        for (int i = 0; i < 12; i++) {
+            float x = 20.0f + 40.0f * (float)i;
+            uint32_t colour = i % 3 == 0 ? RED : (i % 3 == 1 ? GREEN : BLUE);
+
+            if (i & 1) {
+                syn_rect(s, x, 100, x + 120, 300, 0.5f, colour);
+            } else {
+                syn_draw(s, 0, false, (const SynVertex[3]){ syn_px(x, 100, 0.5f, colour),
+                                                            syn_px(x + 120, 100, 0.5f, colour),
+                                                            syn_px(x + 120, 300, 0.5f, colour) }, 3);
+            }
+        }
+        gpu->vertex_min = 4;
+        gpu->test_flags = flags[run];
+        f = syn_run(s, &stats);
+        gpu->test_flags = 0;
+        gpu->vertex_min = 1;
+        if (flags[run] & SGX_VK_TEST_VERTEX_RERUN) {
+            g_assert_cmpuint(stats.vertex_reruns, ==, 6);
+        } else {
+            g_assert_cmpuint(stats.gpu_vertices, ==, 36);
+        }
+        g_assert_cmphex(AT(f, 470, 110), ==, BLUE);
+        g_free(f);
+        syn_free(s);
+    }
+}
+
+/*
+ * programs that could run for ever, or that the shader cannot run as the cpu does, never reach the gpu: a branch,
+ * a second phase behind the first, a store, and a load from memory
+ */
+static void test_gpu_vertex_refused(void)
+{
+    static const struct {
+        const char *what;
+        uint64_t insn[2];
+        bool stores, straight;
+    } cases[] = {
+        { "branch", { 0x1full << 59 | 1ull << 38, 0 }, false, false },
+        { "phase behind", { 0x1full << 59 | 4ull << 52 | 2ull << 56 | 1ull << 50 | 1, 1ull << 50 }, false, false },
+        { "store", { 0x1eull << 59 | 1ull << 50, 0 }, true, true },
+        { "load", { 0x1dull << 59 | 1ull << 50, 0 }, false, true },
+    };
+    SGXVkVertexShape shape;
+
+    if (!gpu) {
+        g_test_skip("no software vulkan device");
+        return;
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree USSEProgram *p = g_new0(USSEProgram, 1);
+
+        p->count = 2;
+        p->phase1 = UINT32_MAX;
+        p->mem_stores = cases[i].stores;
+        memcpy(p->insn, cases[i].insn, sizeof(cases[i].insn));
+        g_test_message("%s", cases[i].what);
+        g_assert_cmpint(sgx_usse_program_straight(p), ==, cases[i].straight);
+        g_assert_null(sgx_vk_vertex_pipeline(gpu, p, 4, 4, &shape));
+    }
+}
+
+/* the first render is drawn again on the cpu, or its vertices are, while the second one's front uses the other lane */
+static void test_gpu_overlap_rerun(void)
+{
+    static const uint32_t flags[] = { SGX_VK_TEST_RERUN, SGX_VK_TEST_ODD_DRAWS_CPU, SGX_VK_TEST_VERTEX_RERUN };
+
+    if (!gpu) {
+        g_test_skip("no software vulkan device");
+        return;
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(flags); i++) {
+        Pair p;
+
+        pair_dependent(&p, 0);
+        syn_rect(p.syn[0], 200, 200, 500, 500, 0.5f, GREEN);
+        syn_rect(p.syn[0], 210, 210, 450, 450, 0.5f, BLUE);
+        gpu->test_flags = flags[i];
+        pair_run(&p, true);
+        gpu->test_flags = 0;
+        g_assert_false(p.hit);
+        if (flags[i] == SGX_VK_TEST_RERUN) {
+            g_assert_cmpuint(p.stats[0].gpu_reruns, ==, 1);
+        }
+        pair_free(&p);
+    }
+}
+
 /* removes a directory of plain files, the spir-v cache a test made */
 static void remove_tree(const char *path)
 {
@@ -1923,6 +2501,7 @@ static void test_gpu_cached_no_wait(void)
         g_assert_nonnull(gpu);
         /* the first run waits so the modules reach the disk; the second starts with nothing in memory */
         sgx_vk_pixel_set_wait(gpu, run == 0);
+        gpu->vertex_min = 1;
         f = syn_layered(0, &stats);
         g_assert_cmpuint(stats.gpu_draws + stats.cpu_fallback_draws, ==, stats.draws);
         if (run == 0) {
@@ -1935,6 +2514,8 @@ static void test_gpu_cached_no_wait(void)
             f = syn_layered(0, &stats);
             g_assert_cmpuint(stats.gpu_draws, ==, stats.draws);
             g_assert_cmpuint(stats.cpu_fallback_draws, ==, 0);
+            g_assert_cmpuint(stats.cpu_vertex_draws, ==, 0);
+            g_assert_cmpuint(stats.gpu_vertices, ==, 30);
             g_free(f);
         }
         sgx_vk_pixel_free(gpu);
@@ -1957,6 +2538,8 @@ int main(int argc, char **argv)
         gpu = sgx_vk_pixel_new("cpu", NULL, err, sizeof(err));
         if (gpu) {
             sgx_vk_pixel_set_wait(gpu, true);
+            /* draws this small would stay on the cpu, and every test should take the gpu's vertex path */
+            gpu->vertex_min = 1;
         } else {
             g_printerr("# no gpu pixel stage, cpu only: %s\n", err);
         }
@@ -1966,6 +2549,11 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/gpu/mixed", test_gpu_mixed);
     g_test_add_func("/sgx/render/gpu/mixed-rerun", test_gpu_mixed_rerun);
     g_test_add_func("/sgx/render/gpu/cached-no-wait", test_gpu_cached_no_wait);
+    g_test_add_func("/sgx/render/gpu/vertices", test_gpu_vertices);
+    g_test_add_func("/sgx/render/gpu/vertex-rerun", test_gpu_vertex_rerun);
+    g_test_add_func("/sgx/render/gpu/vertex-mixed", test_gpu_vertex_mixed);
+    g_test_add_func("/sgx/render/gpu/vertex-refused", test_gpu_vertex_refused);
+    g_test_add_func("/sgx/render/gpu/overlap-rerun", test_gpu_overlap_rerun);
 #endif
     g_test_add_func("/sgx/render/black-quad-split-constants", test_black_quad_with_split_constants);
     g_test_add_func("/sgx/render/twiddle-index", test_twiddle_index);
@@ -1981,6 +2569,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/synth/strip-fan", test_synth_strip_fan);
     g_test_add_func("/sgx/render/synth/index-start", test_synth_index_start);
     g_test_add_func("/sgx/render/synth/parallel-vertices", test_synth_parallel_vertices);
+    g_test_add_func("/sgx/render/synth/parallel-setup", test_synth_parallel_setup);
     g_test_add_func("/sgx/render/synth/lines-points", test_synth_lines_points);
     g_test_add_func("/sgx/render/synth/clipping", test_synth_clipping);
     g_test_add_func("/sgx/render/synth/guard-band", test_synth_guard_band);
@@ -1992,10 +2581,16 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/synth/zls-reload", test_synth_zls_reload);
     g_test_add_func("/sgx/render/synth/execute-partial", test_synth_execute_partial);
     g_test_add_func("/sgx/render/synth/execute-empty", test_synth_execute_empty);
+    g_test_add_func("/sgx/render/overlap/reads-target", test_overlap_reads_target);
+    g_test_add_func("/sgx/render/overlap/loads-depth", test_overlap_loads_depth);
+    g_test_add_func("/sgx/render/overlap/vertex-stores", test_overlap_vertex_stores);
+    g_test_add_func("/sgx/render/overlap/pixel-stores", test_overlap_pixel_stores);
     g_test_add_func("/sgx/render/543/iterated-c10", test_543_iterated_c10);
     g_test_add_func("/sgx/render/543/sample-formats", test_543_sample_formats);
     g_test_add_func("/sgx/render/543/dependent-samples", test_543_dependent_samples);
     g_test_add_func("/sgx/render/543/float-samples", test_543_float_samples);
+    g_test_add_func("/sgx/render/543/mipmaps", test_543_mipmaps);
+    g_test_add_func("/sgx/render/543/short-vertices", test_543_short_vertices);
     g_test_add_func("/sgx/render/543/refused-samples", test_543_refused_samples);
     g_test_add_func("/sgx/render/543/colour-mask", test_543_colour_mask);
     g_test_add_func("/sgx/render/543/half-float-frame", test_543_half_float_frame);

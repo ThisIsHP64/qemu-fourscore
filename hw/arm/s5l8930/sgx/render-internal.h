@@ -127,6 +127,8 @@ typedef struct DrawState {
     uint32_t cull;
     bool screen_space;       /* mte b16: positions are window coordinates, no viewport or clipping */
     int clip[4];             /* x0, y0, x1, y1 in pixels, half open */
+    float viewport[6];       /* the ta's when the draw was made: a queued draw is assembled after later state */
+    float wclamp;
     OutputLayout layout;
     PixelProgram pix;
 } DrawState;
@@ -155,6 +157,7 @@ typedef struct Renderer {
     uint32_t *vcache_slot, *vcache_stamp;  /* index to vertex pool slot, valid when stamp is draw + 1 */
     ProgramCache programs;
     SGXTexCache tex;
+    struct VertexQueue *queue;  /* draws waiting for the gpu's vertices (vertex.c), NULL until one does */
     USSEEnv env;
     /* the isp's per pixel state for the pixel stage, absent until render_isp_state */
     uint8_t *mask;           /* visible bit, set and reset by pass type 3 objects */
@@ -170,6 +173,11 @@ bool render_frame_pixels(Renderer *r);
 bool render_isp_state(Renderer *r);
 
 void note_error(Renderer *r, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* the job of a task whose front ran, and whether one of its pixel programs stores to memory */
+const SGXRenderJob *sgx_task_job(const SGXRenderTask *task);
+bool sgx_task_stores(const SGXRenderTask *task);
+/* a monotonic clock in microseconds, for the stats */
+uint64_t render_now_us(void);
 
 static inline float as_float(uint32_t v)
 {
@@ -198,6 +206,12 @@ bool vdm_walk(Renderer *r);
 
 /* vertex.c */
 bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6]);
+/* assembles the draws still waiting for their vertices. the walk ends with this */
+void vertex_flush(Renderer *r);
+void vertex_free(Renderer *r);
+/* runs item over 0 to n-1 on the vertex worker pool, or on the calling thread when the pool is not used. false when
+ * an item returned false, which stops the rest. only in builds with the gpu back end */
+bool vertex_run_items(const Renderer *r, bool (*item)(void *, uint32_t), void *ctx, uint32_t n);
 uint32_t vertex_add(Renderer *r, const Vertex *v);
 bool prim_add(Renderer *r, uint32_t a, uint32_t b, uint32_t c, uint32_t provoking, uint32_t draw, bool always_front);
 
@@ -210,6 +224,8 @@ bool tsp_draw_shades(const DrawState *ds);
 /* the registers a sample fills, 0 when its format is not modelled. its texture is decoded */
 uint32_t tsp_sample_regs(const TspEntry *e, SGXCore core);
 void tsp_layout(const TaState *ta, OutputLayout *out);
+/* one past the highest output register that clipping, setup, or the pixel stage reads */
+uint32_t tsp_outputs_read(const OutputLayout *l);
 /*
  * a primitive ready to rasterise: wound clockwise in memory, its edge functions, depth bias and the box of
  * pixels it can cover inside its draw's clip (half open). the cpu and gpu pixel stages share it and compute

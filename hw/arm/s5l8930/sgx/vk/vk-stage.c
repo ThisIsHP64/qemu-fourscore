@@ -24,7 +24,6 @@
 #include "hw/arm/s5l8930/sgx-glsl.h"
 
 /* the layouts of raster-head.glsl */
-#define VSTRIDE 68u
 #define V_VAR 6u
 #define DSTRIDE 256u
 #define DR_ISP 0u
@@ -67,6 +66,7 @@ _Static_assert(offsetof(GpuPrim, ea) == 24 && offsetof(GpuPrim, inv_area) == 48 
 typedef struct RasterPush {
     uint32_t draw, tiles, width, height;
     float scale;
+    uint32_t vstride;  /* words of a vertex */
 } RasterPush;
 
 /* one tsp input as the pipeline's code depends on it */
@@ -108,6 +108,7 @@ typedef struct Stage {
     Renderer *r;
     SGXVkPixel *px;
     uint32_t y0, y1, width, height;
+    uint32_t vstride;  /* words of a vertex: as far as any draw of this render reads */
     PrimSetup *setups;
     uint32_t nsetups;
     Segment *segs;
@@ -702,6 +703,21 @@ static bool schedule(Stage *s, uint32_t ntiles)
     return true;
 }
 
+typedef struct SetupItems {
+    const Renderer *r;
+    PrimSetup *setups;
+    bool *drawn;
+} SetupItems;
+
+static bool setup_item(void *ctx, uint32_t i)
+{
+    SetupItems *c = ctx;
+    const Prim *p = &c->r->prims[i];
+
+    c->drawn[i] = !c->r->draws[p->draw].pix.failed && isp_setup(c->r, p, &c->setups[i]);
+    return true;
+}
+
 /* sets up the primitives, cuts them into segments and fills every buffer but the frame state */
 static bool plan(Stage *s)
 {
@@ -730,19 +746,28 @@ static bool plan(Stage *s)
             s->draw_pipe[d] = NULL;
         }
     }
-    for (uint32_t i = 0; i < r->nprims; i++) {
-        const Prim *p = &r->prims[i];
-        PrimSetup *ps = &s->setups[s->nsetups];
+    SetupItems setup = { .r = r, .setups = s->setups, .drawn = malloc((r->nprims ? r->nprims : 1) * sizeof(bool)) };
 
-        if (r->draws[p->draw].pix.failed || !isp_setup(r, p, ps)) {
+    if (!setup.drawn) {
+        return false;
+    }
+    vertex_run_items(r, setup_item, &setup, r->nprims);
+    for (uint32_t i = 0; i < r->nprims; i++) {
+        uint32_t draw = r->prims[i].draw;
+
+        if (!setup.drawn[i]) {
             continue;
         }
-        if (!s->nsegs || s->segs[s->nsegs - 1].draw != p->draw) {
-            s->segs[s->nsegs++] = (Segment){ .first = s->nsetups, .draw = p->draw, .pipe = s->draw_pipe[p->draw] };
+        if (i != s->nsetups) {
+            s->setups[s->nsetups] = s->setups[i];
+        }
+        if (!s->nsegs || s->segs[s->nsegs - 1].draw != draw) {
+            s->segs[s->nsegs++] = (Segment){ .first = s->nsetups, .draw = draw, .pipe = s->draw_pipe[draw] };
         }
         s->segs[s->nsegs - 1].count++;
         s->nsetups++;
     }
+    free(setup.drawn);
     for (uint32_t i = 0; i < s->nsegs; i++) {
         if (s->segs[i].pipe && !bin_segment(s, &s->segs[i])) {
             return false;
@@ -877,6 +902,24 @@ static bool download_state(Stage *s, uint32_t *bins_head, bool final)
     return true;
 }
 
+typedef struct VertexItems {
+    const Vertex *verts;
+    float *out;       /* the staging ring, which must not be read */
+    uint32_t stride;
+} VertexItems;
+
+static bool vertex_item(void *ctx, uint32_t i)
+{
+    VertexItems *c = ctx;
+    const Vertex *v = &c->verts[i];
+    const float head[V_VAR] = { v->x, v->y, v->z, v->w, v->pc[0], v->pc[1] };
+    float *o = c->out + (size_t)i * c->stride;
+
+    memcpy(o, head, sizeof(head));
+    memcpy(o + V_VAR, v->var, (c->stride - V_VAR) * sizeof(float));
+    return true;
+}
+
 /* the static buffers: primitives, vertices, draws, bins and textures */
 static bool upload_static(Stage *s)
 {
@@ -884,48 +927,53 @@ static bool upload_static(Stage *s)
     SGXVk *vk = s->px->vk;
     SGXVkBuffer *b = s->px->buf;
     size_t frame_bytes = (size_t)s->width * s->height * 4;
-    GpuPrim *prims = malloc((s->nsetups ? s->nsetups : 1) * sizeof(GpuPrim));
-    float *verts = calloc((size_t)(r->nverts ? r->nverts : 1) * VSTRIDE, sizeof(float));
-    bool ok;
+    size_t nprims = s->nsetups ? s->nsetups : 1, nverts = r->nverts ? r->nverts : 1, vbytes;
+    uint32_t top = 4;
+    GpuPrim *prims;
+    float *verts;
 
-    if (!prims || !verts) {
-        free(prims);
-        free(verts);
-        snprintf(s->err, sizeof(s->err), "out of memory");
+    for (uint32_t d = 0; d < r->ndraws; d++) {
+        if (s->draw_pipe[d]) {
+            uint32_t read = tsp_outputs_read(&r->draws[d].layout);
+
+            top = read > top ? read : top;
+        }
+    }
+    s->vstride = V_VAR + top - 4;
+    vbytes = nverts * s->vstride * sizeof(float);
+    if (!sgx_vk_buffer_reserve(vk, &b[PX_FRAME], frame_bytes, s->err, sizeof(s->err)) ||
+        !sgx_vk_buffer_reserve(vk, &b[PX_DEPTH], frame_bytes, s->err, sizeof(s->err)) ||
+        !sgx_vk_buffer_reserve(vk, &b[PX_ISP], frame_bytes, s->err, sizeof(s->err)) ||
+        !sgx_vk_buffer_reserve(vk, &b[PX_PRIMS], nprims * sizeof(GpuPrim), s->err, sizeof(s->err)) ||
+        !sgx_vk_buffer_reserve(vk, &b[PX_VERTS], vbytes, s->err, sizeof(s->err)) ||
+        !sgx_vk_buffer_reserve(vk, &b[PX_DRAWS], s->draws.n * 4, s->err, sizeof(s->err)) ||
+        !sgx_vk_buffer_reserve(vk, &b[PX_BINS], s->bins.n * 4, s->err, sizeof(s->err))) {
         return false;
     }
-    for (uint32_t i = 0; i < s->nsetups; i++) {
-        pack_prim(&s->setups[i], &prims[i]);
-    }
-    for (uint32_t i = 0; i < r->nverts; i++) {
-        const Vertex *v = &r->verts[i];
-        float *o = verts + (size_t)i * VSTRIDE;
+    if (s->nsetups) {
+        prims = sgx_vk_upload_map(vk, &b[PX_PRIMS], 0, s->nsetups * sizeof(GpuPrim), s->err, sizeof(s->err));
+        if (!prims) {
+            return false;
+        }
+        for (uint32_t i = 0; i < s->nsetups; i++) {
+            GpuPrim g;
 
-        o[0] = v->x;
-        o[1] = v->y;
-        o[2] = v->z;
-        o[3] = v->w;
-        o[4] = v->pc[0];
-        o[5] = v->pc[1];
-        memcpy(o + V_VAR, v->var, sizeof(v->var));
+            pack_prim(&s->setups[i], &g);
+            memcpy(&prims[i], &g, sizeof(g));
+        }
     }
-    ok = sgx_vk_buffer_reserve(vk, &b[PX_FRAME], frame_bytes, s->err, sizeof(s->err)) &&
-         sgx_vk_buffer_reserve(vk, &b[PX_DEPTH], frame_bytes, s->err, sizeof(s->err)) &&
-         sgx_vk_buffer_reserve(vk, &b[PX_ISP], frame_bytes, s->err, sizeof(s->err)) &&
-         sgx_vk_buffer_reserve(vk, &b[PX_PRIMS], (s->nsetups ? s->nsetups : 1) * sizeof(GpuPrim), s->err,
-                               sizeof(s->err)) &&
-         sgx_vk_buffer_reserve(vk, &b[PX_VERTS], (size_t)(r->nverts ? r->nverts : 1) * VSTRIDE * 4, s->err,
-                               sizeof(s->err)) &&
-         sgx_vk_buffer_reserve(vk, &b[PX_DRAWS], s->draws.n * 4, s->err, sizeof(s->err)) &&
-         sgx_vk_buffer_reserve(vk, &b[PX_BINS], s->bins.n * 4, s->err, sizeof(s->err)) &&
-         sgx_vk_upload(vk, &b[PX_PRIMS], 0, prims, s->nsetups * sizeof(GpuPrim), s->err, sizeof(s->err)) &&
-         sgx_vk_upload(vk, &b[PX_VERTS], 0, verts, (size_t)r->nverts * VSTRIDE * 4, s->err, sizeof(s->err)) &&
-         sgx_vk_upload(vk, &b[PX_DRAWS], 0, s->draws.w, s->draws.n * 4, s->err, sizeof(s->err)) &&
-         sgx_vk_upload(vk, &b[PX_BINS], 0, s->bins.w, s->bins.n * 4, s->err, sizeof(s->err)) &&
-         upload_textures(s);
-    free(prims);
-    free(verts);
-    return ok;
+    if (r->nverts) {
+        verts = sgx_vk_upload_map(vk, &b[PX_VERTS], 0, vbytes, s->err, sizeof(s->err));
+        if (!verts) {
+            return false;
+        }
+        VertexItems items = { .verts = r->verts, .out = verts, .stride = s->vstride };
+
+        vertex_run_items(r, vertex_item, &items, r->nverts);
+    }
+    return sgx_vk_upload(vk, &b[PX_DRAWS], 0, s->draws.w, s->draws.n * 4, s->err, sizeof(s->err)) &&
+           sgx_vk_upload(vk, &b[PX_BINS], 0, s->bins.w, s->bins.n * 4, s->err, sizeof(s->err)) &&
+           upload_textures(s);
 }
 
 /* alone: nothing recorded since the last barrier touches the segment's tiles */
@@ -933,7 +981,7 @@ static bool dispatch(Stage *s, const Segment *seg, bool alone)
 {
     SGXVkBuffer *bufs[PX_NBUFFERS];
     RasterPush push = { .draw = seg->draw, .tiles = seg->tiles, .width = s->width, .height = s->height,
-                        .scale = s->r->scale };
+                        .scale = s->r->scale, .vstride = s->vstride };
 
     if (!seg->gx) {
         return true;

@@ -1,6 +1,7 @@
 /*
  * vulkan compute context of the sgx535 renderer's gpu back end, see vk-context.h
  */
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,11 @@ struct SGXVk {
     VkDevice dev;
     VkQueue queue;
     uint32_t queue_family;
+    /* the queue of a second lane, which may be the first one's: the lock keeps submissions to it apart */
+    VkQueue lane_queue;
+    uint32_t lane_family;
+    pthread_mutex_t submit;
+    SGXVk *owner;        /* the context a lane shares its device with, itself for the one that opened it */
     VkPhysicalDeviceMemoryProperties memprops;
     VkCommandPool pool;
     VkCommandBuffer cmd;
@@ -442,7 +448,9 @@ bool sgx_vk_flush(SGXVk *vk, char *err, size_t errlen)
         res = vkResetFences(vk->dev, 1, &vk->fence);
     }
     if (res == VK_SUCCESS) {
+        pthread_mutex_lock(&vk->owner->submit);
         res = vkQueueSubmit(vk->queue, 1, &si, vk->fence);
+        pthread_mutex_unlock(&vk->owner->submit);
     }
     if (res == VK_SUCCESS) {
         res = vkWaitForFences(vk->dev, 1, &vk->fence, VK_TRUE, UINT64_MAX);
@@ -789,6 +797,34 @@ static uint32_t compute_family(VkPhysicalDevice pd)
     return best;
 }
 
+/*
+ * the family of the second lane's queue: one that only computes, so its batches run beside the first lane's instead of
+ * behind them, else another queue of the first family, else the first queue itself (*count is then 1)
+ */
+static uint32_t lane_family(VkPhysicalDevice pd, uint32_t first, uint32_t *count)
+{
+    uint32_t n = 0, best = first;
+    VkQueueFamilyProperties *q;
+
+    *count = 1;
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, NULL);
+    q = calloc(n ? n : 1, sizeof(*q));
+    if (!q) {
+        return first;
+    }
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, q);
+    for (uint32_t i = 0; i < n && best == first; i++) {
+        if (i != first && (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+            best = i;
+        }
+    }
+    if (best == first && first < n && q[first].queueCount > 1) {
+        *count = 2;
+    }
+    free(q);
+    return best;
+}
+
 static bool pick_device(SGXVk *vk, const char *want, char *err, size_t errlen)
 {
     uint32_t n = 0;
@@ -892,6 +928,51 @@ static void save_cache(SGXVk *vk)
     free(data);
 }
 
+/* the command buffer, fence, and staging rings that batches on vk->queue need */
+static bool open_lane(SGXVk *vk, char *err, size_t errlen)
+{
+    VkResult res;
+
+    VkCommandPoolCreateInfo pi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = vk->queue_family,
+    };
+    VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    res = vkCreateCommandPool(vk->dev, &pi, NULL, &vk->pool);
+    if (res == VK_SUCCESS) {
+        VkCommandBufferAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = vk->pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+
+        res = vkAllocateCommandBuffers(vk->dev, &ai, &vk->cmd);
+    }
+    if (res == VK_SUCCESS) {
+        res = vkCreateFence(vk->dev, &fi, NULL, &vk->fence);
+    }
+    if (res != VK_SUCCESS) {
+        return fail(err, errlen, "cannot create the command pool: %d", res);
+    }
+    return staging_init(vk, &vk->up, STAGING_MIN, false, err, errlen) &&
+           staging_init(vk, &vk->down, STAGING_MIN, true, err, errlen);
+}
+
+static void close_lane(SGXVk *vk)
+{
+    if (vk->up.buf) {
+        staging_destroy(vk, &vk->up);
+    }
+    if (vk->down.buf) {
+        staging_destroy(vk, &vk->down);
+    }
+    vkDestroyFence(vk->dev, vk->fence, NULL);
+    vkDestroyCommandPool(vk->dev, vk->pool, NULL);
+    free(vk->downloads);
+}
+
 static bool open_device(SGXVk *vk, char *err, size_t errlen)
 {
     VkPhysicalDeviceProperties props;
@@ -900,7 +981,7 @@ static bool open_device(SGXVk *vk, char *err, size_t errlen)
     VkPhysicalDeviceVulkan11Properties p11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES,
                                                .pNext = &p12 };
     VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p11 };
-    float prio = 1.0f;
+    float prio[2] = { 1.0f, 1.0f };
     const char *exts[2] = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME };
     uint32_t nexts = 1;
     VkPhysicalDevicePipelineCreationCacheControlFeatures cc = {
@@ -933,16 +1014,25 @@ static bool open_device(SGXVk *vk, char *err, size_t errlen)
     }
 
     VkPhysicalDeviceFeatures enable = { .shaderFloat64 = feats.shaderFloat64, .shaderInt64 = feats.shaderInt64 };
-    VkDeviceQueueCreateInfo qi = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = vk->queue_family,
-        .queueCount = 1,
-        .pQueuePriorities = &prio,
+    uint32_t count;
+    vk->lane_family = lane_family(vk->phys, vk->queue_family, &count);
+    VkDeviceQueueCreateInfo qi[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = vk->queue_family,
+            .queueCount = count,
+            .pQueuePriorities = prio,
+        }, {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = vk->lane_family,
+            .queueCount = 1,
+            .pQueuePriorities = prio,
+        },
     };
     VkDeviceCreateInfo di = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &qi,
+        .queueCreateInfoCount = vk->lane_family == vk->queue_family ? 1 : 2,
+        .pQueueCreateInfos = qi,
         .pNext = vk->info.cache_control ? &cc : NULL,
         .enabledExtensionCount = nexts,
         .ppEnabledExtensionNames = exts,
@@ -953,37 +1043,14 @@ static bool open_device(SGXVk *vk, char *err, size_t errlen)
         return fail(err, errlen, "vkCreateDevice on %s: %d", vk->info.name, res);
     }
     vkGetDeviceQueue(vk->dev, vk->queue_family, 0, &vk->queue);
+    vkGetDeviceQueue(vk->dev, vk->lane_family, count - 1, &vk->lane_queue);
     vk->push_descriptor = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(vk->dev, "vkCmdPushDescriptorSetKHR");
     if (!vk->push_descriptor) {
         return fail(err, errlen, "%s has no vkCmdPushDescriptorSetKHR", vk->info.name);
     }
 
-    VkCommandPoolCreateInfo pi = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = vk->queue_family,
-    };
-    VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    res = vkCreateCommandPool(vk->dev, &pi, NULL, &vk->pool);
-    if (res == VK_SUCCESS) {
-        VkCommandBufferAllocateInfo ai = {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .commandPool = vk->pool,
-            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = 1,
-        };
-
-        res = vkAllocateCommandBuffers(vk->dev, &ai, &vk->cmd);
-    }
-    if (res == VK_SUCCESS) {
-        res = vkCreateFence(vk->dev, &fi, NULL, &vk->fence);
-    }
-    if (res != VK_SUCCESS) {
-        return fail(err, errlen, "cannot create the command pool: %d", res);
-    }
     load_cache(vk);
-    return staging_init(vk, &vk->up, STAGING_MIN, false, err, errlen) &&
-           staging_init(vk, &vk->down, STAGING_MIN, true, err, errlen);
+    return open_lane(vk, err, errlen);
 }
 
 SGXVk *sgx_vk_new(const char *device, const char *cache_path, char *err, size_t errlen)
@@ -1002,6 +1069,8 @@ SGXVk *sgx_vk_new(const char *device, const char *cache_path, char *err, size_t 
         fail(err, errlen, "out of memory");
         return NULL;
     }
+    vk->owner = vk;
+    pthread_mutex_init(&vk->submit, NULL);
     /* the validation layer is opt in: it is slow and not always installed */
     if (getenv("SGX_VK_VALIDATE")) {
         ii.enabledLayerCount = 1;
@@ -1010,6 +1079,7 @@ SGXVk *sgx_vk_new(const char *device, const char *cache_path, char *err, size_t 
     res = vkCreateInstance(&ii, NULL, &vk->instance);
     if (res != VK_SUCCESS) {
         fail(err, errlen, "vkCreateInstance: %d", res);
+        pthread_mutex_destroy(&vk->submit);
         free(vk);
         return NULL;
     }
@@ -1037,15 +1107,8 @@ void sgx_vk_free(SGXVk *vk)
         }
         vkDeviceWaitIdle(vk->dev);
         save_cache(vk);
-        if (vk->up.buf) {
-            staging_destroy(vk, &vk->up);
-        }
-        if (vk->down.buf) {
-            staging_destroy(vk, &vk->down);
-        }
+        close_lane(vk);
         vkDestroyPipelineCache(vk->dev, vk->cache, NULL);
-        vkDestroyFence(vk->dev, vk->fence, NULL);
-        vkDestroyCommandPool(vk->dev, vk->pool, NULL);
         vkDestroyDevice(vk->dev, NULL);
     }
     if (vk->compiler) {
@@ -1054,7 +1117,43 @@ void sgx_vk_free(SGXVk *vk)
     if (vk->instance) {
         vkDestroyInstance(vk->instance, NULL);
     }
-    free(vk->downloads);
+    pthread_mutex_destroy(&vk->submit);
     free(vk->cache_path);
+    free(vk);
+}
+
+SGXVk *sgx_vk_lane_new(SGXVk *owner, char *err, size_t errlen)
+{
+    SGXVk *vk = calloc(1, sizeof(*vk));
+
+    if (!vk) {
+        fail(err, errlen, "out of memory");
+        return NULL;
+    }
+    vk->owner = owner;
+    vk->phys = owner->phys;
+    vk->dev = owner->dev;
+    vk->queue = owner->lane_queue;
+    vk->queue_family = owner->lane_family;
+    vk->memprops = owner->memprops;
+    vk->push_descriptor = owner->push_descriptor;
+    vk->info = owner->info;
+    if (!open_lane(vk, err, errlen)) {
+        sgx_vk_lane_free(vk);
+        return NULL;
+    }
+    return vk;
+}
+
+void sgx_vk_lane_free(SGXVk *vk)
+{
+    if (!vk) {
+        return;
+    }
+    /* every submitted batch was waited for, so only one still being recorded is left */
+    if (vk->recording) {
+        vkEndCommandBuffer(vk->cmd);
+    }
+    close_lane(vk);
     free(vk);
 }

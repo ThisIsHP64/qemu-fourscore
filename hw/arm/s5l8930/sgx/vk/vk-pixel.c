@@ -17,7 +17,7 @@
 #define COPY_GRID_X 4096u
 
 /* the raster pipelines' push constants: draw, first tile word, width, height, scale */
-#define RASTER_PUSH 20u
+#define RASTER_PUSH 24u
 
 #define BUCKETS 1024u
 #define MAX_WORKERS 4u
@@ -45,6 +45,7 @@ typedef struct Prog {
     uint64_t hash;
     size_t keylen;
     uint8_t *key;
+    uint32_t nbuffers, push_size;  /* the pipeline's layout */
     char *src;           /* until the compile ends */
     ProgState state;
     SGXVkPipeline pipe;
@@ -169,7 +170,7 @@ static bool compile_prog(SGXVkProgCache *c, Prog *p, char *err, size_t errlen)
         }
         spv_store(c, p->src, spv, nwords);
     }
-    ok = sgx_vk_pipeline_init(c->vk, &p->pipe, spv, nwords, PX_NBUFFERS, RASTER_PUSH, err, errlen);
+    ok = sgx_vk_pipeline_init(c->vk, &p->pipe, spv, nwords, p->nbuffers, p->push_size, err, errlen);
     free(spv);
     return ok;
 }
@@ -190,7 +191,7 @@ static bool build_cached(SGXVkProgCache *c, Prog *p, bool *ok)
     if (!spv_load(c, p->src, &spv, &nwords)) {
         return false;
     }
-    r = sgx_vk_pipeline_init_cached(c->vk, &p->pipe, spv, nwords, PX_NBUFFERS, RASTER_PUSH, err, sizeof(err));
+    r = sgx_vk_pipeline_init_cached(c->vk, &p->pipe, spv, nwords, p->nbuffers, p->push_size, err, sizeof(err));
     free(spv);
     if (r == SGX_VK_PIPE_NEEDS_COMPILE) {
         return false;
@@ -323,6 +324,12 @@ static SGXVkProgCache *prog_cache_new(SGXVk *vk, const char *cache_path, char *e
 const SGXVkPipeline *sgx_vk_pixel_pipeline(SGXVkPixel *px, const void *key, size_t keylen,
                                            char *(*make_source)(void *ctx), void *ctx)
 {
+    return sgx_vk_program_pipeline(px, key, keylen, PX_NBUFFERS, RASTER_PUSH, make_source, ctx);
+}
+
+const SGXVkPipeline *sgx_vk_program_pipeline(SGXVkPixel *px, const void *key, size_t keylen, uint32_t nbuffers,
+                                             uint32_t push_size, char *(*make_source)(void *ctx), void *ctx)
+{
     SGXVkProgCache *c = px->progs;
     uint64_t hash = fnv1a(key, keylen, FNV_SEED);
     uint32_t b = (uint32_t)(hash % BUCKETS);
@@ -355,6 +362,8 @@ const SGXVkPipeline *sgx_vk_pixel_pipeline(SGXVkPixel *px, const void *key, size
         memcpy(p->key, key, keylen);
         p->keylen = keylen;
         p->hash = hash;
+        p->nbuffers = nbuffers;
+        p->push_size = push_size;
         p->state = PROG_PENDING;
         built = build_cached(c, p, &built_ok);
         if (built) {
@@ -456,6 +465,13 @@ SGXVkPixel *sgx_vk_pixel_new(const char *device, const char *cache_path, char *e
         sgx_vk_pixel_free(px);
         return NULL;
     }
+    px->vertex[0].vk = px->vk;
+    px->vertex[1].vk = sgx_vk_lane_new(px->vk, err, errlen);
+    if (!px->vertex[1].vk) {
+        sgx_vk_pixel_free(px);
+        return NULL;
+    }
+    px->vertex_min = SGX_VK_VERTEX_MIN;
     px->progs = prog_cache_new(px->vk, cache_path, err, errlen);
     if (!px->progs) {
         sgx_vk_pixel_free(px);
@@ -472,6 +488,15 @@ void sgx_vk_pixel_free(SGXVkPixel *px)
     if (px->vk) {
         sgx_vk_flush(px->vk, NULL, 0);
         prog_cache_free(px->progs);
+        for (int i = 0; i < 2 && px->vertex[i].vk; i++) {
+            SGXVkVertexLane *l = &px->vertex[i];
+
+            sgx_vk_flush(l->vk, NULL, 0);
+            sgx_vk_buffer_destroy(l->vk, &l->vin);
+            sgx_vk_buffer_destroy(l->vk, &l->vout);
+            sgx_vk_buffer_destroy(l->vk, &l->vstatus);
+        }
+        sgx_vk_lane_free(px->vertex[1].vk);
         sgx_vk_buffer_destroy(px->vk, &px->frame);
         sgx_vk_buffer_destroy(px->vk, &px->scratch);
         for (int i = 0; i < PX_NBUFFERS; i++) {

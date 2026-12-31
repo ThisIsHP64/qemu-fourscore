@@ -16,7 +16,7 @@
 
 static pthread_mutex_t error_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static uint64_t now_us(void)
+uint64_t render_now_us(void)
 {
     struct timespec ts;
 
@@ -327,6 +327,7 @@ static void free_renderer(Renderer *r)
     free(r->programs.ent);
     pthread_mutex_destroy(&r->programs.lock);
     sgx_tex_cache_free(&r->tex);
+    vertex_free(r);
     free(r->vcache_slot);
     free(r->vcache_stamp);
     free(r->mask);
@@ -337,15 +338,20 @@ static void free_renderer(Renderer *r)
     free(r->prims);
 }
 
-bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SGXRenderStats *stats)
+static void renderer_free(Renderer *r)
+{
+    if (r) {
+        free_renderer(r);
+        free(r);
+    }
+}
+
+static Renderer *renderer_new(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SGXRenderStats *stats)
 {
     Renderer *r = calloc(1, sizeof(*r));
-    uint64_t t0, t1, t2, t3;
-    bool ended;
 
-    memset(stats, 0, sizeof(*stats));
     if (!r) {
-        return false;
+        return NULL;
     }
     pthread_mutex_init(&r->programs.lock, NULL);
     r->job = job;
@@ -359,24 +365,53 @@ bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SG
     r->vcache_slot = malloc(MAX_INDEX * sizeof(*r->vcache_slot));
     r->vcache_stamp = calloc(MAX_INDEX, sizeof(*r->vcache_stamp));
     if (!r->vcache_slot || !r->vcache_stamp) {
-        free_renderer(r);
-        free(r);
+        renderer_free(r);
+        return NULL;
+    }
+    return r;
+}
+
+/* the front of a render: the stream walk, the vertices, and the textures. it must not read what the render before it
+ * stores, which may not be in memory yet, so every load of a target, depth, or stencil belongs to render_back */
+static bool render_front(Renderer *r)
+{
+    uint64_t start = render_now_us(), flush;
+    bool ended = r->job->kind == SGX_JOB_TRANSFER ? xfer_objects(r) : vdm_walk(r);
+
+    flush = render_now_us();
+    vertex_flush(r);
+    r->stats->vertex_us += render_now_us() - flush;
+    r->stats->prims = r->nprims;
+    r->stats->front_us += render_now_us() - start;
+    return ended;
+}
+
+static void render_back(Renderer *r)
+{
+    uint64_t t0 = render_now_us(), t1, t2;
+
+    zls_load(r);
+    t1 = render_now_us();
+    run_pixel_stage(r);
+    t2 = render_now_us();
+    zls_store(r);
+    r->stats->io_us += t1 - t0 + render_now_us() - t2;
+    r->stats->pixel_us += t2 - t1;
+}
+
+bool sgx_render_run(const SGXRenderJob *job, const SGXMem *mem, SGXFrame *fb, SGXRenderStats *stats)
+{
+    Renderer *r;
+    bool ended;
+
+    memset(stats, 0, sizeof(*stats));
+    r = renderer_new(job, mem, fb, stats);
+    if (!r) {
         return false;
     }
-    t0 = now_us();
-    zls_load(r);
-    t1 = now_us();
-    ended = job->kind == SGX_JOB_TRANSFER ? xfer_objects(r) : vdm_walk(r);
-    stats->prims = r->nprims;
-    t2 = now_us();
-    run_pixel_stage(r);
-    t3 = now_us();
-    zls_store(r);
-    stats->io_us += t1 - t0 + now_us() - t3;
-    stats->front_us += t2 - t1;
-    stats->pixel_us += t3 - t2;
-    free_renderer(r);
-    free(r);
+    ended = render_front(r);
+    render_back(r);
+    renderer_free(r);
     return ended;
 }
 
@@ -410,95 +445,184 @@ typedef struct TargetLoad {
 static const char *load_target(void *opaque, uint32_t *pixels, uint32_t y0, uint32_t y1)
 {
     TargetLoad *l = opaque;
-    uint64_t start = now_us();
+    uint64_t start = render_now_us();
     const char *why;
 
     sgx_pbe_surface_load(l->mem, l->job->pbe, l->width, l->height, y0, y1, pixels, &why);
-    l->us += now_us() - start;
+    l->us += render_now_us() - start;
     return why;
+}
+
+struct SGXRenderTask {
+    SGXRenderJob job;
+    SGXBifMem bif;
+    const SGXMem *mem;       /* the caller's memory through the bif, which tiles the swap chain's range */
+    SGXFrame fb;
+    TargetLoad load;
+    Renderer *r;             /* NULL when err is set */
+    SGXRenderStats stats;
+    bool ended;
+    const char *err;
+};
+
+SGXRenderTask *sgx_job_begin(const SGXRenderJob *job, const SGXMem *mem)
+{
+    SGXRenderTask *t = calloc(1, sizeof(*t));
+    SGXPbeTarget layout;
+
+    if (!t) {
+        return NULL;
+    }
+    t->job = *job;
+    job = &t->job;
+    t->mem = sgx_bif_mem_init(&t->bif, mem, job->bif);
+    t->load = (TargetLoad){ .job = job, .mem = t->mem, .width = sgx_job_width(job), .height = sgx_job_height(job) };
+    t->fb = (SGXFrame){ .width = sgx_job_frame_width(job), .height = sgx_job_frame_height(job), .load = load_target,
+                        .opaque = &t->load, .words = sgx_pbe_pixel_words(job->pbe[2]) };
+    t->err = sgx_pbe_decode(job->pbe, &layout);
+    if (!t->err && sgx_job_downscale(job) > 1 && t->fb.words == 2) {
+        t->err = "half float target smaller than its frame";
+    }
+    if (t->err) {
+        return t;
+    }
+    t->r = renderer_new(job, t->mem, &t->fb, &t->stats);
+    if (!t->r) {
+        t->err = "out of memory";
+        return t;
+    }
+    t->ended = render_front(t->r);
+    return t;
+}
+
+const SGXRenderJob *sgx_task_job(const SGXRenderTask *task)
+{
+    return &task->job;
+}
+
+bool sgx_task_stores(const SGXRenderTask *task)
+{
+    const Renderer *r = task->r;
+
+    for (uint32_t i = 0; r && i < r->ndraws; i++) {
+        if (r->draws[i].pix.stores) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* a downscaled target's previous contents, every pixel twice across and down, as the frame a render starts from */
+static const char *load_upscaled(SGXRenderTask *t, uint32_t *target)
+{
+    uint32_t tw = t->load.width, down = sgx_job_downscale(&t->job);
+    SGXFrame *fb = &t->fb;
+    const char *err;
+
+    fb->pixels = malloc((size_t)fb->width * fb->height * sizeof(uint32_t));
+    if (!fb->pixels || !target) {
+        return "out of memory";
+    }
+    err = load_target(&t->load, target, 0, t->load.height);
+    if (err) {
+        return err;
+    }
+    for (uint32_t y = 0; y < fb->height; y++) {
+        for (uint32_t x = 0; x < fb->width; x++) {
+            fb->pixels[(size_t)y * fb->width + x] = target[(size_t)(y / down) * tw + x / down];
+        }
+    }
+    return NULL;
+}
+
+/* draws the pixels of a task whose front ran and stores them, false with the reason in *why */
+static bool draw_and_store(SGXRenderTask *t, uint32_t *target, const char **why)
+{
+    uint32_t tw = t->load.width, th = t->load.height, down = sgx_job_downscale(&t->job), y0, y1;
+    const uint32_t *rows;
+    SGXFrame *fb = &t->fb;
+    uint64_t start;
+    bool ok;
+
+    /* the tiles start as the target's previous contents, which partial draws rely on */
+    if (down > 1) {
+        *why = load_upscaled(t, target);
+        if (*why) {
+            return false;
+        }
+    }
+    render_back(t->r);
+    if (down == 1) {
+        /* the load ran inside the pixel stage */
+        t->stats.pixel_us -= t->load.us;
+        t->stats.gpu_us -= t->stats.gpu_us ? t->load.us : 0;
+    }
+    *why = fb->load_error;
+    if (!*why && !fb->pixels && !fb->drawn) {
+        /* nothing was drawn, so nothing was loaded, but a target that is not there is still worth a report */
+        uint32_t *row = malloc((size_t)tw * fb->words * sizeof(*row));
+
+        fb->dirty_y0 = fb->dirty_y1 = 0;
+        *why = row ? load_target(&t->load, row, 0, 1) : "out of memory";
+        free(row);
+    }
+    if (*why) {
+        return false;
+    }
+    if (fb->dirty_y1 <= fb->dirty_y0) {
+        return true;
+    }
+    y0 = fb->dirty_y0 / down;
+    y1 = (fb->dirty_y1 + down - 1) / down;
+    y1 = y1 < th ? y1 : th;
+    rows = down > 1 ? target : (fb->drawn ? fb->drawn : fb->pixels);
+    if (down > 1) {
+        downscale_rows(fb, target, tw, y0, y1);
+    }
+    start = render_now_us();
+    ok = sgx_pbe_surface_store(t->mem, t->job.pbe, tw, th, y0, y1, rows, why);
+    t->load.us += render_now_us() - start;
+    return ok;
+}
+
+bool sgx_job_finish(SGXRenderTask *t, SGXRenderStats *stats, bool *ended, const char **why)
+{
+    const char *err = t->err;
+    bool ok = false;
+
+    if (!err) {
+        uint32_t *target = NULL;
+
+        if (sgx_job_downscale(&t->job) > 1) {
+            target = malloc((size_t)t->load.width * t->load.height * sizeof(*target));
+        }
+        ok = draw_and_store(t, target, &err);
+        free(target);
+    }
+    t->stats.io_us += t->load.us;
+    *stats = t->stats;
+    *ended = t->ended;
+    if (why) {
+        *why = err;
+    }
+    renderer_free(t->r);
+    free(t->fb.pixels);
+    free(t);
+    return ok;
 }
 
 bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats *stats, bool *ended,
                      const char **why)
 {
-    uint32_t tw = sgx_job_width(job), th = sgx_job_height(job), down = sgx_job_downscale(job);
-    TargetLoad load = { .job = job, .width = tw, .height = th };
-    SGXFrame fb = { .width = sgx_job_frame_width(job), .height = sgx_job_frame_height(job), .load = load_target,
-                    .opaque = &load, .words = sgx_pbe_pixel_words(job->pbe[2]) };
-    uint32_t *target = NULL;
-    const char *err = NULL;
-    bool ok = false;
-    SGXPbeTarget layout;
-    SGXBifMem bif;
-    uint64_t start;
+    SGXRenderTask *t = sgx_job_begin(job, mem);
 
-    /* every gpu access goes through the bif, which tiles the swap chain's range */
-    mem = sgx_bif_mem_init(&bif, mem, job->bif);
-    load.mem = mem;
-    memset(stats, 0, sizeof(*stats));
-    *ended = false;
-    err = sgx_pbe_decode(job->pbe, &layout);
-    if (err) {
-        goto out;
-    }
-    if (down > 1 && fb.words == 2) {
-        err = "half float target smaller than its frame";
-        goto out;
-    }
-    /* the tiles start as the target's previous contents, which partial draws rely on */
-    if (down > 1) {
-        fb.pixels = malloc((size_t)fb.width * fb.height * sizeof(uint32_t));
-        target = malloc((size_t)tw * th * sizeof(uint32_t));
-        if (!fb.pixels || !target) {
-            err = "out of memory";
-            goto out;
+    if (!t) {
+        memset(stats, 0, sizeof(*stats));
+        *ended = false;
+        if (why) {
+            *why = "out of memory";
         }
-        err = load_target(&load, target, 0, th);
-        if (err) {
-            goto out;
-        }
-        for (uint32_t y = 0; y < fb.height; y++) {
-            for (uint32_t x = 0; x < fb.width; x++) {
-                fb.pixels[(size_t)y * fb.width + x] = target[(size_t)(y / down) * tw + x / down];
-            }
-        }
+        return false;
     }
-    *ended = sgx_render_run(job, mem, &fb, stats);
-    if (down == 1) {
-        /* the load ran inside the pixel stage */
-        stats->pixel_us -= load.us;
-        stats->gpu_us -= stats->gpu_us ? load.us : 0;
-    }
-    err = fb.load_error;
-    if (!err && !fb.pixels && !fb.drawn) {
-        /* nothing was drawn, so nothing was loaded, but a target that is not there is still worth a report */
-        fb.dirty_y0 = fb.dirty_y1 = 0;
-        uint32_t *row = malloc((size_t)tw * fb.words * sizeof(*row));
-
-        err = row ? load_target(&load, row, 0, 1) : "out of memory";
-        free(row);
-    }
-    if (err) {
-        goto out;
-    }
-    ok = true;
-    if (fb.dirty_y1 > fb.dirty_y0) {
-        uint32_t y0 = fb.dirty_y0 / down, y1 = (fb.dirty_y1 + down - 1) / down;
-        const uint32_t *rows = down > 1 ? target : (fb.drawn ? fb.drawn : fb.pixels);
-
-        if (down > 1) {
-            downscale_rows(&fb, target, tw, y0, y1 < th ? y1 : th);
-        }
-        start = now_us();
-        ok = sgx_pbe_surface_store(mem, job->pbe, tw, th, y0, y1 < th ? y1 : th, rows, &err);
-        load.us += now_us() - start;
-    }
-out:
-    stats->io_us += load.us;
-    free(target);
-    free(fb.pixels);
-    if (why) {
-        *why = err;
-    }
-    return ok;
+    return sgx_job_finish(t, stats, ended, why);
 }

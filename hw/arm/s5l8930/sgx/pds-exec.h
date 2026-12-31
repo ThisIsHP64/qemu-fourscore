@@ -35,6 +35,28 @@ typedef struct PDSResult {
     uint32_t count;
 } PDSResult;
 
+typedef struct PDSState {
+    SGXCore core;
+    uint32_t ds0[0x40];
+    uint32_t ds1[0x40];
+    uint32_t in[2];
+    bool p0;
+} PDSState;
+
+/* a program as read from memory, to run once per input without reading it again */
+typedef struct PDSProgram {
+    PDSState state;  /* the data segment as loaded */
+    uint32_t code[PDS_CODE_BYTES / 4];
+    uint32_t ncode, data_words;
+} PDSProgram;
+
+/* false when the program at addr cannot be read */
+bool pds_prepare(const SGXMem *mem, SGXCore core, uint32_t addr, uint32_t data_words, PDSProgram *prog);
+
+/* runs a prepared program. false when it uses an unknown instruction or does not halt. any number of threads may
+ * run the same program at once */
+bool pds_execute(const PDSProgram *prog, uint32_t in0, uint32_t in1, PDSResult *out);
+
 /* runs the program at addr; data_words is the data segment size in dwords. false when the program
  * cannot be read, uses an unknown instruction or does not halt */
 bool pds_run(const SGXMem *mem, SGXCore core, uint32_t addr, uint32_t data_words, uint32_t in0, uint32_t in1,

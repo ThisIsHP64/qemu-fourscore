@@ -33,7 +33,7 @@ static void *sgx_worker_thread(void *opaque)
         while (g_queue_is_empty(w->q) && !w->quit) {
             qemu_cond_wait(&w->work, &w->lock);
         }
-        /* a quit still finishes what was queued, so no job is left half done */
+        /* a quit still runs what was queued, so no job is left half done */
         if (g_queue_is_empty(w->q)) {
             break;
         }
@@ -44,10 +44,41 @@ static void *sgx_worker_thread(void *opaque)
         g_free(item);
         qemu_mutex_lock(&w->lock);
         w->running = false;
-        w->done++;
+        if (w->part) {
+            w->held++;
+        } else {
+            w->done++;
+            qemu_bh_schedule(w->done_bh);
+        }
         if (g_queue_is_empty(w->q)) {
             qemu_cond_broadcast(&w->idle);
         }
+    }
+    qemu_mutex_unlock(&w->lock);
+    rcu_unregister_thread();
+    return NULL;
+}
+
+static void *sgx_worker_finisher(void *opaque)
+{
+    SGXWorker *w = opaque;
+
+    rcu_register_thread();
+    qemu_mutex_lock(&w->lock);
+    for (;;) {
+        while (!w->part && !w->finisher_quit) {
+            qemu_cond_wait(&w->handed, &w->lock);
+        }
+        if (!w->part) {
+            break;
+        }
+        qemu_mutex_unlock(&w->lock);
+        w->finish(w->opaque, w->part);
+        qemu_mutex_lock(&w->lock);
+        w->part = NULL;
+        w->done += w->held;
+        w->held = 0;
+        qemu_cond_broadcast(&w->idle);
         qemu_bh_schedule(w->done_bh);
     }
     qemu_mutex_unlock(&w->lock);
@@ -72,6 +103,53 @@ void sgx_worker_start(SGXWorker *w, DeviceState *dev, void (*run)(void *opaque, 
     w->started = true;
 }
 
+void sgx_worker_start_finisher(SGXWorker *w, void (*finish)(void *opaque, void *part))
+{
+    w->finish = finish;
+    w->finisher_quit = false;
+    w->part = NULL;
+    w->held = 0;
+    qemu_cond_init(&w->handed);
+    qemu_thread_create(&w->finisher, "sgx-finish", sgx_worker_finisher, w, QEMU_THREAD_JOINABLE);
+    w->has_finisher = true;
+}
+
+void sgx_worker_hand(SGXWorker *w, void *part)
+{
+    qemu_mutex_lock(&w->lock);
+    while (w->part) {
+        qemu_cond_wait(&w->idle, &w->lock);
+    }
+    w->part = part;
+    qemu_cond_signal(&w->handed);
+    qemu_mutex_unlock(&w->lock);
+}
+
+bool sgx_worker_finishing(SGXWorker *w)
+{
+    bool busy;
+
+    if (!w->started || !w->has_finisher) {
+        return false;
+    }
+    qemu_mutex_lock(&w->lock);
+    busy = w->part != NULL;
+    qemu_mutex_unlock(&w->lock);
+    return busy;
+}
+
+void sgx_worker_wait_finished(SGXWorker *w)
+{
+    if (!w->started || !w->has_finisher) {
+        return;
+    }
+    qemu_mutex_lock(&w->lock);
+    while (w->part) {
+        qemu_cond_wait(&w->idle, &w->lock);
+    }
+    qemu_mutex_unlock(&w->lock);
+}
+
 void sgx_worker_push(SGXWorker *w, void *item)
 {
     qemu_mutex_lock(&w->lock);
@@ -92,7 +170,7 @@ void sgx_worker_drain(SGXWorker *w)
         bql_unlock();
     }
     qemu_mutex_lock(&w->lock);
-    while (!g_queue_is_empty(w->q) || w->running) {
+    while (!g_queue_is_empty(w->q) || w->running || w->part) {
         qemu_cond_wait(&w->idle, &w->lock);
     }
     qemu_mutex_unlock(&w->lock);
@@ -122,6 +200,15 @@ void sgx_worker_stop(SGXWorker *w)
     qemu_cond_signal(&w->work);
     qemu_mutex_unlock(&w->lock);
     qemu_thread_join(&w->thread);
+    if (w->has_finisher) {
+        qemu_mutex_lock(&w->lock);
+        w->finisher_quit = true;
+        qemu_cond_signal(&w->handed);
+        qemu_mutex_unlock(&w->lock);
+        qemu_thread_join(&w->finisher);
+        qemu_cond_destroy(&w->handed);
+        w->has_finisher = false;
+    }
     w->started = false;
     g_clear_pointer(&w->done_bh, qemu_bh_delete);
     g_queue_free(w->q);

@@ -68,6 +68,19 @@ void tsp_layout(const TaState *ta, OutputLayout *o)
     }
 }
 
+uint32_t tsp_outputs_read(const OutputLayout *l)
+{
+    uint32_t top = l->count;
+
+    if (l->colour0 >= 0 && (uint32_t)l->colour0 + 4 > top) {
+        top = (uint32_t)l->colour0 + 4;
+    }
+    for (uint32_t k = 0; k < l->nsets; k++) {
+        top = l->set_off[k] + l->set_size[k] > top ? l->set_off[k] + l->set_size[k] : top;
+    }
+    return top > MAX_OUTPUTS ? MAX_OUTPUTS : top;
+}
+
 /* a pixel program word of the ta state: a size in rows and an offset from the core's pixel pds base */
 static uint32_t pixel_pds(const Renderer *r, uint32_t word, uint32_t *data_words)
 {

@@ -72,7 +72,17 @@ struct S5L8950SGXState {
     bool render;
     uint32_t render_threads;
     SGXHost host;
-    /* its counters, written by the worker */
+    /*
+     * lets the worker prepare a render while the one before it is drawn. it can be set while the phone runs. overlapped
+     * counts the renders prepared so, overlap_waits those of them that had to wait for the other's pixels
+     */
+    bool overlap;
+    uint32_t overlapped, overlap_waits;
+    /* the pages the render being finished will store, and the read index of its ring, which memory gets after them.
+     * the worker's own */
+    struct SGXPageSet *storing;
+    uint32_t ahead_pd, ahead_context, ahead_read;
+    /* its counters, written by the worker or its finishing thread, never by both at once */
     uint32_t render_errors, slow_renders;
     uint32_t draws, draws_skipped;
     uint64_t render_us;

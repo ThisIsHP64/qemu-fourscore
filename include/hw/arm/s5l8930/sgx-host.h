@@ -32,6 +32,10 @@ typedef struct SGXHost {
     /* draws the gpu pixel stage drew, left to the cpu (and of those, ones it cannot take at all), and stages it
      * drew again on the cpu after an error */
     uint32_t gpu_draws, cpu_fallback_draws, cpu_unsupported_draws, gpu_reruns;
+    /* the vertex stage's share of front_us, the vertices the gpu shaded, the draws large enough for it that the cpu
+     * shaded, and the gpu draws shaded again on the cpu after an error */
+    uint64_t vertex_us, gpu_vertices;
+    uint32_t cpu_vertex_draws, vertex_reruns;
 } SGXHost;
 
 /* draws whose pipeline is still compiling are left to the cpu, which is the default back end */

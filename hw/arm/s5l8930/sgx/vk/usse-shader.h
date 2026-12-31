@@ -26,6 +26,13 @@ char *sgx_usse_shader_source(const SGXUsseVariant *v, const char *prefix, const 
 
 struct USSEProgram;
 
+/* true when the program's instructions run in an order known before it runs, so that its source has no loop */
+bool sgx_usse_program_straight(const struct USSEProgram *prog);
+
+/* the word without the absolute address of a phas.i, its target's instruction index in its place: a straight
+ * program's words in this form decide its source wherever the code sits */
+uint64_t sgx_usse_portable_word(const struct USSEProgram *prog, uint64_t word);
+
 /*
  * the smallest variant a program fits: register files up to the highest register number its words name
  * plus room for 16 repeats, all 128 when it can index or offset registers at run time (index registers,

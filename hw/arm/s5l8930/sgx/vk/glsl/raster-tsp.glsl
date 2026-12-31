@@ -34,7 +34,7 @@ void tsp_begin(uint pi, float l[3])
 
 float vtx(uint v, uint k)
 {
-    return verts[v * VSTRIDE + k];
+    return verts[v * pc.vstride + k];
 }
 
 /* tsp.c source: component k of an output set at vertex v */

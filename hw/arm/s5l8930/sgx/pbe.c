@@ -452,6 +452,43 @@ static bool target_transfer(const SGXMem *mem, const SGXPbeTarget *t, uint32_t w
     return layout_transfer(mem, t, width, y0, y1, x0, x1, pixels, store);
 }
 
+bool sgx_pbe_target_spans(const SGXPbeTarget *t, uint32_t width, uint32_t height,
+                          bool (*span)(void *opaque, uint32_t dva, uint64_t len), void *opaque)
+{
+    uint64_t pitch = (uint64_t)t->pitch * t->bpp;
+    /* a rotated frame counts from the padded edge (sgx_pbe_rotate) */
+    uint32_t w = t->rotation ? (width + 15u) & ~15u : width, h = t->rotation ? (height + 15u) & ~15u : height;
+
+    if (t->rotation & 1) {
+        uint32_t swap = w;
+
+        w = h;
+        h = swap;
+    }
+    switch (t->layout) {
+    case SGX_PBE_TWIDDLED:
+        return span(opaque, t->addr, (uint64_t)t->tw_width * t->tw_height * t->bpp);
+    case SGX_PBE_BLOCKED:
+        w = (w + SGX_BLOCK_PIXELS - 1) / SGX_BLOCK_PIXELS * SGX_BLOCK_PIXELS;
+        h = (h + SGX_BLOCK_PIXELS - 1) / SGX_BLOCK_PIXELS * SGX_BLOCK_PIXELS;
+        pitch = (uint64_t)((t->pitch + SGX_BLOCK_PIXELS - 1) / SGX_BLOCK_PIXELS * SGX_BLOCK_PIXELS) * t->bpp;
+        /* a frame wider than the pitch runs into the blocks of the next rows */
+        return span(opaque, t->addr, pitch * h + (uint64_t)w * SGX_BLOCK_PIXELS * t->bpp);
+    case SGX_PBE_TILED:
+        h = (h + SGX_TILE_ROWS - 1) / SGX_TILE_ROWS * SGX_TILE_ROWS;
+        w = (w * t->bpp + SGX_TILE_ROW_BYTES - 1) / SGX_TILE_ROW_BYTES;
+        return span(opaque, t->addr, pitch * h + (uint64_t)w * SGX_TILE_BYTES);
+    default:
+        for (uint32_t y = 0; y < h; y++) {
+            if (t->addr + y * pitch >= 1ull << 32 ||
+                !span(opaque, (uint32_t)(t->addr + y * pitch), (uint64_t)w * t->bpp)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
 bool sgx_pbe_target_load(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t height,
                          uint32_t y0, uint32_t y1, uint32_t *pixels)
 {

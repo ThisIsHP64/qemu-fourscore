@@ -37,8 +37,8 @@ struct PrimRec {
 };
 layout(std430, binding = 3) readonly buffer Prims { PrimRec prims[]; };
 
-/* vertices: window x, y, z, clip w, the point sprite coordinate, then the varyings (o4 onwards) */
-const uint VSTRIDE = 68u;
+/* vertices: window x, y, z, clip w, the point sprite coordinate, then the varyings (o4 onwards) as far as any draw
+ * reads them, pc.vstride words in all */
 const uint V_VAR = 6u;
 const uint MAX_VARYINGS = 60u;
 layout(std430, binding = 4) readonly buffer Verts { float verts[]; };
@@ -86,6 +86,7 @@ layout(push_constant) uniform Push {
     uint width;   /* the frame */
     uint height;
     float scale;  /* frame pixels per viewport pixel */
+    uint vstride; /* words of a vertex */
 } pc;
 
 /* from the usse library, which comes after this part */
@@ -392,21 +393,39 @@ bool tex_sample(uint slot, uint dim, vec3 coord, int lod_mode, float lod, float 
         lambda = 0.0;
     }
 //@end
-    if ((flags & TF_MIPMAPPED) == 0u || lambda <= 0.0 || levels == 1u) {
-        sample_level(d, face, 0u, s, tt, linear, c0, rawv);
-    } else if ((flags & TF_MIP_LINEAR) == 0u) {
-        precise float dl = ceil(lambda + 0.5) - 1.0;
-        uint level = dl < 0.0 ? 0u : (dl > float(levels - 1u) ? levels - 1u : uint(dl));
+    uint lv0 = 0u, lv1 = 0u;
+    int nlevels = 1;
+    float f = 0.0;
 
-        sample_level(d, face, level, s, tt, linear, c0, rawv);
-    } else {
-        uint l0 = uint(floor(lambda)), l1;
-        precise float f = lambda - floor(lambda);
+    if (!((flags & TF_MIPMAPPED) == 0u || lambda <= 0.0 || levels == 1u)) {
+        if ((flags & TF_MIP_LINEAR) == 0u) {
+            precise float dl = ceil(lambda + 0.5) - 1.0;
 
-        l0 = l0 > levels - 1u ? levels - 1u : l0;
-        l1 = l0 + 1u > levels - 1u ? levels - 1u : l0 + 1u;
-        sample_level(d, face, l0, s, tt, linear, c0, rawv);
-        sample_level(d, face, l1, s, tt, linear, c1, rawv);
+            lv0 = dl < 0.0 ? 0u : (dl > float(levels - 1u) ? levels - 1u : uint(dl));
+        } else {
+            precise float ff = lambda - floor(lambda);
+
+            lv0 = uint(floor(lambda));
+            lv0 = lv0 > levels - 1u ? levels - 1u : lv0;
+            lv1 = lv0 + 1u > levels - 1u ? levels - 1u : lv0 + 1u;
+            f = ff;
+            nlevels = 2;
+        }
+    }
+    /* one call site: the compiler copies a whole texel filter into each */
+    for (int i = 0; i < nlevels; i++) {
+        float ci[4];
+
+        sample_level(d, face, i == 0 ? lv0 : lv1, s, tt, linear, ci, rawv);
+        for (int c = 0; c < 4; c++) {
+            if (i == 0) {
+                c0[c] = ci[c];
+            } else {
+                c1[c] = ci[c];
+            }
+        }
+    }
+    if (nlevels == 2) {
         for (int c = 0; c < 4; c++) {
             precise float v = c0[c] * (1.0 - f) + c1[c] * f;
 

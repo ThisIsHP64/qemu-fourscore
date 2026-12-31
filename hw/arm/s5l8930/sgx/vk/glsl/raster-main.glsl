@@ -69,9 +69,14 @@ void main()
     /* the pixel centre in 1/256 pixel */
     int64_t px = int64_t(x) * 256l + 128l, py = int64_t(y) * 256l + 128l;
     uint written = 0u;
+    int qx = x & ~1, qy = y & ~1;
 
     for (uint k = 0u; k < count; k++) {
         uint pi = bins[list + k];
+
+        if (qx + 2 <= prims[pi].x0 || qx >= prims[pi].x1 || qy + 2 <= prims[pi].y0 || qy >= prims[pi].y1) {
+            continue;
+        }
         uint flags = prims[pi].flags, group = flags >> 3 & 1u;
         uint ispa = draws[base + DR_ISP + 3u * group], ispb = draws[base + DR_ISP + 3u * group + 1u];
         uint ispc = draws[base + DR_ISP + 3u * group + 2u];
@@ -84,6 +89,10 @@ void main()
             if (e[i] < 0l || (e[i] == 0l && (flags >> i & 1u) == 0u)) {
                 inside = false;
             }
+        }
+        /* a quad with no covered pixel writes nothing */
+        if (!quad_any(inside && in_frame)) {
+            continue;
         }
         /* every lane's weights, outside the primitive too: helper lanes feed their quad's gradients */
         for (int i = 0; i < 3; i++) {
@@ -109,7 +118,7 @@ void main()
 
         if (inside && in_frame && (ispbuf[pix] & 0x100u) != 0u) {
             uint v0 = prims[pi].v0, v1 = prims[pi].v1, v2 = prims[pi].v2;
-            float z0 = verts[v0 * VSTRIDE + 2u], z1 = verts[v1 * VSTRIDE + 2u], z2 = verts[v2 * VSTRIDE + 2u];
+            float z0 = verts[v0 * pc.vstride + 2u], z1 = verts[v1 * pc.vstride + 2u], z2 = verts[v2 * pc.vstride + 2u];
             precise float zflat = z0 + prims[pi].bias;
             precise float zz = l[0] * z0 + l[1] * z1 + l[2] * z2 + prims[pi].bias;
             uint word = ispbuf[pix], s = word & 0xffu;

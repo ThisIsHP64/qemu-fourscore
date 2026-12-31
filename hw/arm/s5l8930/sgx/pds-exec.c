@@ -12,14 +12,6 @@
 #define MAX_CODE_WORDS (PDS_CODE_BYTES / 4)
 #define STEP_LIMIT 4096
 
-typedef struct PDSState {
-    SGXCore core;
-    uint32_t ds0[0x40];
-    uint32_t ds1[0x40];
-    uint32_t in[2];
-    bool p0;
-} PDSState;
-
 /* unified numbering of the arithmetic instructions: ds0 below 0x40, ds1 below 0x80, inputs above */
 static uint32_t u_read(const PDSState *st, uint32_t u)
 {
@@ -186,12 +178,19 @@ bool pds_scan_douts(const SGXMem *mem, SGXCore core, uint32_t addr, uint32_t dat
     return true;
 }
 
-bool pds_run(const SGXMem *mem, SGXCore core, uint32_t addr, uint32_t data_words, uint32_t in0, uint32_t in1,
-             PDSResult *out)
+bool pds_prepare(const SGXMem *mem, SGXCore core, uint32_t addr, uint32_t data_words, PDSProgram *prog)
 {
-    uint32_t code[MAX_CODE_WORDS];
-    PDSState st;
-    uint32_t ncode = pds_load(mem, core, addr, data_words, &st, code);
+    prog->data_words = data_words;
+    prog->ncode = pds_load(mem, core, addr, data_words, &prog->state, prog->code);
+    return prog->ncode != 0;
+}
+
+bool pds_execute(const PDSProgram *prog, uint32_t in0, uint32_t in1, PDSResult *out)
+{
+    const uint32_t *code = prog->code;
+    uint32_t ncode = prog->ncode, data_words = prog->data_words;
+    PDSState st = prog->state;
+    SGXCore core = st.core;
     uint32_t pc = 0, steps = 0;
 
     out->count = 0;
@@ -289,4 +288,13 @@ bool pds_run(const SGXMem *mem, SGXCore core, uint32_t addr, uint32_t data_words
         }
     }
     return false;
+}
+
+bool pds_run(const SGXMem *mem, SGXCore core, uint32_t addr, uint32_t data_words, uint32_t in0, uint32_t in1,
+             PDSResult *out)
+{
+    PDSProgram prog;
+
+    out->count = 0;
+    return pds_prepare(mem, core, addr, data_words, &prog) && pds_execute(&prog, in0, in1, out);
 }

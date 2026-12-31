@@ -1,8 +1,8 @@
 /*
  * vulkan compute context of the sgx535 renderer's gpu back end
  *
- * one device, one compute queue and one command batch that is recorded lazily and submitted by
- * sgx_vk_flush. every upload, dispatch and download goes through the batch in order with a full barrier
+ * one device, and for each lane (the context itself, and any sgx_vk_lane_new adds) a compute queue and one
+ * command batch that is recorded lazily and submitted by sgx_vk_flush. every upload, dispatch and download goes through the batch in order with a full barrier
  * between commands, so a later upload never races an earlier dispatch (renders are synchronous: the guest
  * sees the result only once the batch has been flushed). glsl is compiled to spir-v at runtime with
  * libshaderc; compiled pipelines go through a vulkan pipeline cache that can persist in a file.
@@ -56,6 +56,13 @@ typedef struct SGXVkInfo {
 SGXVk *sgx_vk_new(const char *device, const char *cache_path, char *err, size_t errlen);
 /* waits for the device, writes the pipeline cache file and releases everything */
 void sgx_vk_free(SGXVk *vk);
+/*
+ * a second lane on the same device, for a thread that works while another one uses vk: it has a batch, staging rings, and
+ * where the device allows a queue of its own. it takes every call that records or flushes. pipelines are shared, but a
+ * buffer belongs to the lane that first used it, and compiling goes through vk alone. free it before vk
+ */
+SGXVk *sgx_vk_lane_new(SGXVk *vk, char *err, size_t errlen);
+void sgx_vk_lane_free(SGXVk *lane);
 const SGXVkInfo *sgx_vk_info(const SGXVk *vk);
 
 /* buffer storage is rounded up and never shrinks; reserving more than the current size drops the contents */

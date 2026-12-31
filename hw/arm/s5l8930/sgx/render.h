@@ -101,6 +101,7 @@ typedef struct SGXRenderJob {
     uint32_t threads;                    /* worker threads for the pixel stage, 0 picks the cpu count */
     SGXVkPixel *gpu;                     /* gpu pixel stage, NULL draws on the cpu */
     struct SGXTexStore *texstore;        /* decoded textures kept between renders, NULL for none */
+    bool beside;                         /* an earlier render may still be finishing while this one begins */
 } SGXRenderJob;
 
 typedef struct SGXFrame {
@@ -131,9 +132,14 @@ typedef struct SGXRenderStats {
     uint32_t cpu_unsupported_draws;  /* the share of those it does not take at all, so waiting would not help */
     uint32_t gpu_reruns;          /* gpu pixel stages drawn again on the cpu after a fragment program error */
     uint32_t parallel_vertices;   /* vertices the vertex worker pool shaded */
+    uint32_t gpu_vertices;        /* vertices whose program the gpu ran */
+    /* draws with enough vertices for the gpu whose program the cpu ran (no pipeline yet, or one it does not
+     * take), and gpu draws shaded again on the cpu after an error */
+    uint32_t cpu_vertex_draws, vertex_reruns;
     /* microseconds spent: walking the stream and the vertex programs, the pixel stage (the gpu's share of it
      * in gpu_us), and loading and storing the target, depth and stencil */
     uint64_t front_us, pixel_us, gpu_us, io_us;
+    uint64_t vertex_us;  /* the share of front_us spent fetching, shading, and assembling vertices */
     /* the gpu stage's share split: planning (setups, bins, textures), the frame state copy for a rerun, host
      * copies into and out of the staging rings, and waiting for the device to finish a batch */
     uint64_t plan_us, save_us, copy_us, wait_us;
@@ -201,6 +207,18 @@ bool sgx_job_pixel_event(const SGXMem *mem, const uint32_t code_base[SGX_CODE_BA
  */
 bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats *stats, bool *ended,
                      const char **why);
+
+/*
+ * the two halves of sgx_job_execute, so the front of a render can run while the one before it is finished on another
+ * thread. begin copies the job, walks the stream, and shades the vertices. finish loads the target, depth, and
+ * stencil, draws, stores, and frees the task. begin is NULL when out of memory; every other failure waits in the task
+ * for finish. mem must outlive the task, tasks finish in the order they began, and one begin and one finish may run at
+ * a time (job.beside says so to begin). begin reads guest memory, so its caller sees to it that nothing it reads is
+ * still to be stored
+ */
+typedef struct SGXRenderTask SGXRenderTask;
+SGXRenderTask *sgx_job_begin(const SGXRenderJob *job, const SGXMem *mem);
+bool sgx_job_finish(SGXRenderTask *task, SGXRenderStats *stats, bool *ended, const char **why);
 
 /* draws the job into fb (which the caller fills with the initial tile contents); false when the
  * stream could not be walked to its end, stats say what was skipped */

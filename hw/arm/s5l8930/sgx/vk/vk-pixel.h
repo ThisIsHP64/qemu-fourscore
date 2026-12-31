@@ -18,21 +18,39 @@ typedef struct SGXVkProgCache SGXVkProgCache;
 /* the device buffers of a render, see vk/glsl/raster-head.glsl for their layouts */
 enum { PX_FRAME, PX_DEPTH, PX_ISP, PX_PRIMS, PX_VERTS, PX_DRAWS, PX_BINS, PX_TEX, PX_NBUFFERS };
 
+/*
+ * where the vertex stage (vk-vertex.h) runs its batches. a render on its own uses vk, whose queue is the faster one. while
+ * an earlier render's pixels own that, it uses a second lane, whose batches run beside them
+ */
+typedef struct SGXVkVertexLane {
+    SGXVk *vk;
+    SGXVkBuffer vin, vout, vstatus;
+} SGXVkVertexLane;
+
 struct SGXVkPixel {
     SGXVk *vk;
     SGXVkPipeline copy;
     SGXVkBuffer frame, scratch;
     SGXVkBuffer buf[PX_NBUFFERS];
+    SGXVkVertexLane vertex[2];  /* by SGXRenderJob.beside */
+    uint32_t vertex_min;  /* a draw with fewer vertices to shade stays on the cpu */
     SGXVkProgCache *progs;
     SGXVkTexArena tex;   /* the textures PX_TEX holds between renders, set up by the first render */
     bool wait;           /* lookups wait for a compile instead of leaving the draw to the cpu */
     uint32_t test_flags; /* SGX_VK_TEST_x, for the unit tests of the stage's cpu paths */
 };
 
+/* a smaller draw costs more to hand over than to shade */
+#define SGX_VK_VERTEX_MIN 64u
+
 /* every gpu stage counts as failed and is drawn again on the cpu */
 #define SGX_VK_TEST_RERUN 1u
 /* draws with an odd index run on the cpu, so frame state moves between the sides inside one render */
 #define SGX_VK_TEST_ODD_DRAWS_CPU 2u
+/* every draw the gpu shaded the vertices of counts as failed and is shaded again on the cpu */
+#define SGX_VK_TEST_VERTEX_RERUN 4u
+/* the vertex queue holds only a few vertices, so it empties in the middle of a render */
+#define SGX_VK_TEST_SMALL_QUEUE 8u
 
 /* opens the device (see sgx_vk_new for device and cache_path) and builds the fixed pipelines. with a
  * cache_path, compiled spir-v is also kept in the directory cache_path + "-spv" */
@@ -51,6 +69,11 @@ void sgx_vk_pixel_set_wait(SGXVkPixel *px, bool wait);
  */
 const SGXVkPipeline *sgx_vk_pixel_pipeline(SGXVkPixel *px, const void *key, size_t keylen,
                                            char *(*make_source)(void *ctx), void *ctx);
+
+/* the same for a shader with its own layout: nbuffers storage buffers and push_size bytes of push constants. key
+ * spaces of different shaders must not overlap */
+const SGXVkPipeline *sgx_vk_program_pipeline(SGXVkPixel *px, const void *key, size_t keylen, uint32_t nbuffers,
+                                             uint32_t push_size, char *(*make_source)(void *ctx), void *ctx);
 
 /* pipelines compiled, failed and still queued since the stage opened */
 void sgx_vk_pixel_compile_counts(SGXVkPixel *px, uint32_t *ready, uint32_t *failed, uint32_t *pending);

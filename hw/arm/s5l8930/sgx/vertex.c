@@ -9,6 +9,9 @@
 #include <unistd.h>
 #include "pds-exec.h"
 #include "render-internal.h"
+#ifdef CONFIG_SGX_VULKAN
+#include "vk/vk-vertex.h"
+#endif
 
 #define MAX_POINT_SIZE 511.0f
 /*
@@ -27,16 +30,16 @@ enum {
 #define MAX_POLY (3 + NPLANES)
 
 /* the signed distance of v to a plane, inside when >= 0 */
-static float plane_dist(const Renderer *r, const Vertex *v, int plane)
+static float plane_dist(const Renderer *r, const DrawState *ds, const Vertex *v, int plane)
 {
-    const float *vp = r->ta.viewport;
+    const float *vp = ds->viewport;
     /* window x is clip x / w times sx plus ox, so each guard side is a plane through the clip space origin */
     float sx = vp[1] * r->scale, ox = vp[0] * r->scale, sy = vp[3] * r->scale, oy = vp[2] * r->scale;
 
     switch (plane) {
     case PLANE_W:
         /* the ta's w clamp word (1e-5 in every capture) keeps the divide finite */
-        return v->clip[3] - (r->ta.wclamp > 0.0f ? r->ta.wclamp : 1e-5f);
+        return v->clip[3] - (ds->wclamp > 0.0f ? ds->wclamp : 1e-5f);
     case PLANE_NEAR:
         return v->clip[2] + v->clip[3];
     case PLANE_FAR:
@@ -68,7 +71,7 @@ static void compute_outside(const Renderer *r, const DrawState *ds, Vertex *v)
         return;
     }
     for (int p = 0; p < NPLANES; p++) {
-        if ((planes >> p & 1) && !(plane_dist(r, v, p) >= 0.0f)) {
+        if ((planes >> p & 1) && !(plane_dist(r, ds, v, p) >= 0.0f)) {
             v->outside |= 1u << p;
         }
     }
@@ -89,7 +92,7 @@ static uint32_t clip_planes(uint32_t planes)
 /* window position from the clip position; vertices outside the w plane are never drawn unclipped */
 static void project(const Renderer *r, const DrawState *ds, Vertex *v)
 {
-    const float *vp = r->ta.viewport;
+    const float *vp = ds->viewport;
     float w = v->clip[3];
 
     if (ds->screen_space) {
@@ -145,96 +148,20 @@ bool prim_add(Renderer *r, uint32_t a, uint32_t b, uint32_t c, uint32_t provokin
 }
 
 /*
- * one vertex through the vertex pds program and its usse tasks. with serial_only set (the worker pool) a task
- * that stores to memory is not run: it sets the flag and fails, before any store, so the caller can shade the
- * whole draw again in order on one thread
- */
-static bool run_vertex(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t data_words, uint32_t index,
-                       Vertex *out, bool *serial_only)
-{
-    PDSResult res;
-    USSEState st;
-    uint32_t tasks[PDS_MAX_EVENTS][2], ntasks = 0;
-
-    if (!pds_run(r->mem, r->job->core, vpds, data_words, index, 0, &res)) {
-        note_error(r, "vertex program %#x did not run", vpds);
-        return false;
-    }
-    usse_state_init(&st);
-    st.env = &r->env;
-    memcpy(st.sa, r->sa, sizeof(st.sa));
-    for (uint32_t i = 0; i < res.count; i++) {
-        const PDSEvent *e = &res.ev[i];
-
-        if (e->dest == PDS_DOUTD) {
-            uint32_t n = (e->w[1] & 0xff) + 1, reg = e->w[1] >> 8 & DOUTD_REG_MASK;
-            uint32_t addr = e->w[0] + (e->x2 ? e->w[2] : 0);
-
-            if (reg + n > USSE_REGS || !sgx_mem_read(r->mem, addr, &st.pa[reg], n * 4)) {
-                note_error(r, "vertex fetch at %#x failed", addr);
-                return false;
-            }
-        } else if (e->dest == PDS_DOUTU) {
-            tasks[ntasks][0] = e->w[0];
-            tasks[ntasks++][1] = e->w[1];
-        }
-    }
-    for (uint32_t i = 0; i < ntasks; i++) {
-        const USSEProgram *code = load_program(r, tasks[i][0], tasks[i][1]);
-        USSEStatus s;
-
-        if (!code) {
-            note_error(r, "vertex code %#x unreadable", usse_task_address(r->job, tasks[i][0]));
-            return false;
-        }
-        if (serial_only && code->mem_stores) {
-            *serial_only = true;
-            return false;
-        }
-        s = usse_run(&st, code);
-        if (s != USSE_OK) {
-            note_error(r, "vertex usse %#x: %s (insn %u word %016llx)", usse_task_address(r->job, tasks[i][0]),
-                       usse_status_name(s), st.fault_pc, (unsigned long long)st.fault_word);
-            return false;
-        }
-    }
-    memset(out, 0, sizeof(*out));
-    for (int k = 0; k < 4; k++) {
-        out->clip[k] = as_float(st.o[k]);
-    }
-    for (int i = 0; i < MAX_VARYINGS; i++) {
-        out->var[i] = as_float(st.o[4 + i]);
-    }
-    for (int k = 0; k < MAX_CLIP_PLANES; k++) {
-        out->dist[k] = as_float(st.clip[k]);
-    }
-    /* the point size output is f32: glprobe case 21's `mov o6, sa7` moves a constant its vdm constants task
-     * has already clamped and widened from f16 (`fmaxmin pa7, r0, pa8.f16.lo, pa7.f16.lo [fmt]`) */
-    out->psize = ds->layout.psize >= 0 ? as_float(st.o[ds->layout.psize]) : 1.0f;
-    compute_outside(r, ds, out);
-    project(r, ds, out);
-    return true;
-}
-
-/*
  * the vertex worker pool: started once per process and kept, since a frame has tens of draws and a thread
- * start per draw would cost more than the shading it splits. one draw at a time uses it; a second caller
- * (another renderer in a test or the replay tool) finds it busy and shades on its own thread
+ * start per draw would cost more than the work it splits. one draw at a time uses it; a second caller
+ * (another renderer in a test or the replay tool) finds it busy and works on its own thread
  */
 #define VERTEX_MAX_THREADS 32
 #define VERTEX_CHUNK 16          /* vertices a worker takes at once: few atomics, still even at the end */
-#define VERTEX_PARALLEL_MIN 64   /* fewer unique vertices than this are shaded on the calling thread */
+#define VERTEX_PARALLEL_MIN 64   /* fewer unique vertices than this are done on the calling thread */
 
 typedef struct VertexBatch {
-    Renderer *r;
-    const DrawState *ds;
-    uint32_t vpds, data_words;
-    const uint32_t *idx;
-    Vertex *out;
+    bool (*item)(void *ctx, uint32_t i);  /* false stops the batch */
+    void *ctx;
     uint32_t n;
-    uint32_t next;               /* atomic: first vertex not yet taken */
-    bool failed;                 /* atomic: a vertex failed, the others stop */
-    bool serial_only;            /* atomic: a task stores to memory */
+    uint32_t next;               /* atomic: first item not yet taken */
+    bool failed;                 /* atomic: an item failed, the others stop */
 } VertexBatch;
 
 typedef struct VertexPool {
@@ -257,7 +184,7 @@ static VertexPool vpool = {
 };
 static pthread_once_t vpool_once = PTHREAD_ONCE_INIT;
 
-static void shade_batch(VertexBatch *b)
+static void take_items(VertexBatch *b)
 {
     for (;;) {
         uint32_t first = __atomic_fetch_add(&b->next, VERTEX_CHUNK, __ATOMIC_RELAXED);
@@ -267,15 +194,10 @@ static void shade_batch(VertexBatch *b)
             return;
         }
         for (uint32_t i = first; i < end; i++) {
-            bool serial = false;
-
             if (__atomic_load_n(&b->failed, __ATOMIC_RELAXED)) {
                 return;
             }
-            if (!run_vertex(b->r, b->ds, b->vpds, b->data_words, b->idx[i], &b->out[i], &serial)) {
-                if (serial) {
-                    __atomic_store_n(&b->serial_only, true, __ATOMIC_RELAXED);
-                }
+            if (!b->item(b->ctx, i)) {
                 __atomic_store_n(&b->failed, true, __ATOMIC_RELAXED);
                 return;
             }
@@ -303,7 +225,7 @@ static void *vpool_main(void *arg)
         vpool.joined++;
         vpool.running++;
         pthread_mutex_unlock(&vpool.lock);
-        shade_batch(b);
+        take_items(b);
         pthread_mutex_lock(&vpool.lock);
         if (--vpool.running == 0) {
             pthread_cond_signal(&vpool.done);
@@ -341,21 +263,18 @@ static uint32_t vertex_helpers(const Renderer *r)
     return want < vpool.nthreads ? want : vpool.nthreads;
 }
 
-/*
- * shades idx[0..n) into out with the pool. false with *serial_only when a task stores to memory (nothing
- * stored yet), false on its own when a vertex failed (its error is noted), true when every vertex shaded
- */
-static bool shade_parallel(Renderer *r, const DrawState *ds, uint32_t vpds, uint32_t data_words,
-                           const uint32_t *idx, uint32_t n, Vertex *out, bool *serial_only)
+/* runs item over 0 to n-1 on the pool. false, with nothing run, when there is no pool for this caller */
+static bool pool_run(const Renderer *r, bool (*item)(void *, uint32_t), void *ctx, uint32_t n, bool *ok)
 {
-    VertexBatch b = { .r = r, .ds = ds, .vpds = vpds, .data_words = data_words, .idx = idx, .out = out, .n = n };
+    VertexBatch b = { .item = item, .ctx = ctx, .n = n };
     uint32_t helpers;
 
-    *serial_only = false;
+    if (n < VERTEX_PARALLEL_MIN || getenv("SGX_VERTEX_SERIAL")) {
+        return false;
+    }
     pthread_once(&vpool_once, vpool_start);
     helpers = vertex_helpers(r);
     if (helpers == 0 || pthread_mutex_trylock(&vpool.use) != 0) {
-        *serial_only = true;
         return false;
     }
     pthread_mutex_lock(&vpool.lock);
@@ -365,7 +284,7 @@ static bool shade_parallel(Renderer *r, const DrawState *ds, uint32_t vpds, uint
     vpool.gen++;
     pthread_cond_broadcast(&vpool.work);
     pthread_mutex_unlock(&vpool.lock);
-    shade_batch(&b);
+    take_items(&b);
     /* the batch lives on this stack: wait until every worker that joined has left it, and stop late joiners */
     pthread_mutex_lock(&vpool.lock);
     vpool.wanted = 0;
@@ -375,67 +294,178 @@ static bool shade_parallel(Renderer *r, const DrawState *ds, uint32_t vpds, uint
     vpool.batch = NULL;
     pthread_mutex_unlock(&vpool.lock);
     pthread_mutex_unlock(&vpool.use);
-    *serial_only = b.serial_only;
-    return !b.failed;
+    *ok = !b.failed;
+    return true;
+}
+
+#ifdef CONFIG_SGX_VULKAN
+bool vertex_run_items(const Renderer *r, bool (*item)(void *, uint32_t), void *ctx, uint32_t n)
+{
+    bool ok = true;
+
+    if (pool_run(r, item, ctx, n, &ok)) {
+        return ok;
+    }
+    for (uint32_t i = 0; ok && i < n; i++) {
+        ok = item(ctx, i);
+    }
+    return ok;
+}
+#endif
+
+/* one draw's vertex fetch, and the program that shades what it fetched */
+typedef struct DrawShader {
+    Renderer *r;
+    const DrawState *ds;
+    PDSProgram pds;
+    uint32_t vpds;
+    const uint32_t *idx;     /* the unique indices */
+} DrawShader;
+
+/* registers the program's dma fills and its tasks, for one index */
+typedef struct Fetch {
+    uint32_t tasks[PDS_MAX_EVENTS][2];
+    uint32_t ntasks;
+    uint32_t pa_top;         /* one past the highest register filled */
+} Fetch;
+
+/* the fetch of one index into pa, which holds cap registers, all zero */
+static bool fetch_vertex(const DrawShader *s, uint32_t index, uint32_t *pa, uint32_t cap, Fetch *f)
+{
+    Renderer *r = s->r;
+    PDSResult res;
+
+    f->ntasks = 0;
+    f->pa_top = 0;
+    if (!pds_execute(&s->pds, index, 0, &res)) {
+        note_error(r, "vertex program %#x did not run", s->vpds);
+        return false;
+    }
+    for (uint32_t i = 0; i < res.count; i++) {
+        const PDSEvent *e = &res.ev[i];
+
+        if (e->dest == PDS_DOUTD) {
+            uint32_t n = (e->w[1] & 0xff) + 1, reg = e->w[1] >> 8 & DOUTD_REG_MASK;
+            uint32_t addr = e->w[0] + (e->x2 ? e->w[2] : 0);
+
+            if (reg + n > cap || !sgx_mem_read(r->mem, addr, &pa[reg], n * 4)) {
+                note_error(r, "vertex fetch at %#x failed", addr);
+                return false;
+            }
+            f->pa_top = reg + n > f->pa_top ? reg + n : f->pa_top;
+        } else if (e->dest == PDS_DOUTU) {
+            f->tasks[f->ntasks][0] = e->w[0];
+            f->tasks[f->ntasks++][1] = e->w[1];
+        }
+    }
+    return true;
+}
+
+/* the vertex of a program's output registers and clip distances */
+static void vertex_from_outputs(const Renderer *r, const DrawState *ds, const uint32_t *o, uint32_t no,
+                                const uint32_t *clip, Vertex *out)
+{
+    memset(out, 0, sizeof(*out));
+    for (uint32_t k = 0; k < 4; k++) {
+        out->clip[k] = as_float(k < no ? o[k] : 0);
+    }
+    for (uint32_t i = 0; i < MAX_VARYINGS && 4 + i < no; i++) {
+        out->var[i] = as_float(o[4 + i]);
+    }
+    for (int k = 0; k < MAX_CLIP_PLANES; k++) {
+        out->dist[k] = as_float(clip[k]);
+    }
+    /* the point size output is f32: glprobe case 21's `mov o6, sa7` moves a constant its vdm constants task
+     * has already clamped and widened from f16 (`fmaxmin pa7, r0, pa8.f16.lo, pa7.f16.lo [fmt]`) */
+    out->psize = ds->layout.psize < 0 ? 1.0f : as_float((uint32_t)ds->layout.psize < no ? o[ds->layout.psize] : 0);
+    compute_outside(r, ds, out);
+    project(r, ds, out);
 }
 
 /*
- * runs the draw's vertices not yet in the cache and gives each index its pool slot. vertices are added to
- * the pool in first use order whichever thread shaded them, so the primitives match a serial run exactly
+ * one vertex through the vertex pds program and its usse tasks. with serial_only set (the worker pool) a task
+ * that stores to memory is not run: it sets the flag and fails, before any store, so the caller can shade the
+ * whole draw again in order on one thread
  */
-static bool shade_draw(Renderer *r, const DrawState *ds, uint32_t draw_id, uint32_t vpds, uint32_t data_words,
-                       const uint32_t *indices, uint32_t count)
+static bool run_vertex(const DrawShader *s, uint32_t index, Vertex *out, bool *serial_only)
 {
-    uint32_t *fresh = malloc((size_t)count * sizeof(*fresh)), n = 0;
-    Vertex *out = NULL;
-    bool ok = true, serial = true;
+    Renderer *r = s->r;
+    USSEState st;
+    Fetch f;
 
-    if (!fresh) {
-        note_error(r, "out of memory shading draw %u", draw_id);
+    usse_state_init(&st);
+    st.env = &r->env;
+    memcpy(st.sa, r->sa, sizeof(st.sa));
+    if (!fetch_vertex(s, index, st.pa, USSE_REGS, &f)) {
         return false;
     }
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t idx = indices[i];
+    for (uint32_t i = 0; i < f.ntasks; i++) {
+        const USSEProgram *code = load_program(r, f.tasks[i][0], f.tasks[i][1]);
+        USSEStatus status;
 
-        if (r->vcache_stamp[idx] != draw_id + 1) {
-            r->vcache_stamp[idx] = draw_id + 1;
-            fresh[n++] = idx;
+        if (!code) {
+            note_error(r, "vertex code %#x unreadable", usse_task_address(r->job, f.tasks[i][0]));
+            return false;
+        }
+        if (serial_only && code->mem_stores) {
+            *serial_only = true;
+            return false;
+        }
+        status = usse_run(&st, code);
+        if (status != USSE_OK) {
+            note_error(r, "vertex usse %#x: %s (insn %u word %016llx)", usse_task_address(r->job, f.tasks[i][0]),
+                       usse_status_name(status), st.fault_pc, (unsigned long long)st.fault_word);
+            return false;
         }
     }
-    if (n >= VERTEX_PARALLEL_MIN && !getenv("SGX_VERTEX_SERIAL")) {
-        out = malloc((size_t)n * sizeof(*out));
-        if (out) {
-            bool serial_only;
+    vertex_from_outputs(r, s->ds, st.o, USSE_REGS, st.clip, out);
+    return true;
+}
 
-            ok = shade_parallel(r, ds, vpds, data_words, fresh, n, out, &serial_only);
-            serial = !ok && serial_only;
-            if (ok) {
-                r->stats->parallel_vertices += n;
-            }
-            ok = ok || serial;
-        }
-    }
-    for (uint32_t i = 0; ok && i < n; i++) {
-        Vertex v;
-        uint32_t slot;
+typedef struct ShadeItems {
+    const DrawShader *s;
+    Vertex *out;
+    bool serial_only;        /* atomic: a task stores to memory */
+} ShadeItems;
 
-        if (serial && !run_vertex(r, ds, vpds, data_words, fresh[i], &v, NULL)) {
-            ok = false;
-        } else if ((slot = vertex_add(r, serial ? &v : &out[i])) == UINT32_MAX) {
-            ok = false;
-        } else {
-            r->vcache_slot[fresh[i]] = slot;
+static bool shade_item(void *ctx, uint32_t i)
+{
+    ShadeItems *c = ctx;
+    bool serial = false;
+
+    if (run_vertex(c->s, c->s->idx[i], &c->out[i], &serial)) {
+        return true;
+    }
+    if (serial) {
+        __atomic_store_n(&c->serial_only, true, __ATOMIC_RELAXED);
+    }
+    return false;
+}
+
+/*
+ * shades the draw's n unique vertices on the cpu into out, which is in first use order whichever thread
+ * shaded them, so the primitives match a serial run exactly
+ */
+static bool shade_cpu(const DrawShader *s, uint32_t n, Vertex *out)
+{
+    ShadeItems c = { .s = s, .out = out };
+    bool ok = true;
+
+    if (pool_run(s->r, shade_item, &c, n, &ok)) {
+        if (ok) {
+            s->r->stats->parallel_vertices += n;
+            return true;
+        }
+        if (!c.serial_only) {
+            return false;
         }
     }
-    if (!ok) {
-        /* a draw that stops part way leaves no index claiming a slot it never got */
-        for (uint32_t i = 0; i < n; i++) {
-            r->vcache_stamp[fresh[i]] = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!run_vertex(s, s->idx[i], &out[i], NULL)) {
+            return false;
         }
     }
-    free(out);
-    free(fresh);
-    return ok;
+    return true;
 }
 
 static void lerp_vertex(const Vertex *a, const Vertex *b, float t, Vertex *out)
@@ -468,7 +498,7 @@ static uint32_t clip_polygon(Renderer *r, const DrawState *ds, uint32_t planes, 
         }
         for (uint32_t i = 0; i < n; i++) {
             uint32_t ia = poly[i], ib = poly[(i + 1) % n];
-            float da = plane_dist(r, &r->verts[ia], p), db = plane_dist(r, &r->verts[ib], p);
+            float da = plane_dist(r, ds, &r->verts[ia], p), db = plane_dist(r, ds, &r->verts[ib], p);
 
             if (da >= 0.0f) {
                 tmp[m++] = ia;
@@ -636,49 +666,75 @@ static bool read_indices(Renderer *r, const uint32_t w[6], uint32_t count, uint3
     return true;
 }
 
-bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6])
-{
-    const DrawState *ds = &r->draws[draw_id];
-    uint32_t prim = w[0] >> 26 & 3, count = w[0] & 0x3fffff, vpds = (w[4] & 0x0fffffffu) << 4;
-    bool fan = prim == PRIM_LIST && (w[0] >> 28 & 1);
-    uint32_t min_count = prim == PRIM_POINTS ? 1 : (prim == PRIM_LINES ? 2 : 3);
-    uint32_t *indices, *slots;
-    bool ok = true;
+/* a draw between its shading and its assembly */
+typedef struct Pending {
+    uint32_t draw, prim, count;
+    bool fan;
+    uint32_t vpds, data_words;
+    uint32_t output_select, tsp0;  /* the ta's, for the verbose draw summary */
+    uint32_t *ord;           /* count words: each index's place among the draw's unique vertices */
+    uint32_t n;              /* unique vertices */
+    uint32_t *fresh;         /* their indices */
+    Vertex *out;             /* the n vertices as the cpu shaded them, NULL for a gpu draw */
+#ifdef CONFIG_SGX_VULKAN
+    SGXVkVertexDraw gpu;
+    uint32_t sa[USSE_REGS];  /* the constants at the draw, for shading it again on the cpu */
+#endif
+} Pending;
 
-    if (count < min_count) {
-        return true;  /* nothing to draw */
+static void pending_free(Pending *p)
+{
+    free(p->ord);
+    free(p->fresh);
+    free(p->out);
+}
+
+/* reserves n vertices at the end of the pool, UINT32_MAX when out of memory */
+static uint32_t vertex_reserve(Renderer *r, uint32_t n)
+{
+    uint32_t base = r->nverts;
+
+    if (n > r->cap_verts - base) {
+        uint32_t cap = r->cap_verts ? r->cap_verts : 1024;
+        Vertex *v;
+
+        while (n > cap - base) {
+            cap *= 2;
+        }
+        v = realloc(r->verts, (size_t)cap * sizeof(*v));
+        if (!v) {
+            return UINT32_MAX;
+        }
+        r->verts = v;
+        r->cap_verts = cap;
     }
-    if (count > MAX_INDEX * 4) {
-        note_error(r, "draw of %u indices is too large", count);
-        return false;
+    r->nverts += n;
+    return base;
+}
+
+/* emits the primitives of a draw whose unique vertices sit in the pool from base on */
+static bool assemble(Renderer *r, const Pending *p, uint32_t base)
+{
+    const DrawState *ds = &r->draws[p->draw];
+    uint32_t count = p->count, draw_id = p->draw;
+    uint32_t *slots = malloc((size_t)count * sizeof(*slots));
+    bool ok = slots != NULL;
+
+    for (uint32_t i = 0; ok && i < count; i++) {
+        slots[i] = base + p->ord[i];
     }
-    indices = malloc((size_t)count * sizeof(*indices));
-    slots = malloc((size_t)count * sizeof(*slots));
-    if (!indices || !slots || !read_indices(r, w, count, indices)) {
-        free(indices);
-        free(slots);
-        return false;
-    }
-    if (!shade_draw(r, ds, draw_id, vpds, vdm_vertex_data_words(w[5]), indices, count)) {
-        free(indices);
-        free(slots);
-        return false;
-    }
-    for (uint32_t i = 0; i < count; i++) {
-        slots[i] = r->vcache_slot[indices[i]];
-    }
-    if (getenv("SGX_RENDER_VERBOSE")) {
+    if (ok && getenv("SGX_RENDER_VERBOSE")) {
         /* a one line summary per draw: enough to see where a draw lands */
         const Vertex *v0 = &r->verts[slots[0]], *v1 = &r->verts[slots[count > 2 ? 2 : 0]];
 
         fprintf(stderr, "sgx render: draw %u pds %#x prim %u count %u ispa %08x outsel %08x tsp %08x v0 (%.1f %.1f "
-                "%.2f w %.2f) v2 (%.1f %.1f) var0 %.3f %.3f %.3f %.3f\n", draw_id, vpds, prim, count, ds->isp[0][0],
-                r->ta.output_select, r->ta.tsp[0], v0->x, v0->y, v0->z, v0->w, v1->x, v1->y, v0->var[0], v0->var[1],
-                v0->var[2], v0->var[3]);
+                "%.2f w %.2f) v2 (%.1f %.1f) var0 %.3f %.3f %.3f %.3f\n", draw_id, p->vpds, p->prim, count,
+                ds->isp[0][0], p->output_select, p->tsp0, v0->x, v0->y, v0->z, v0->w, v1->x, v1->y, v0->var[0],
+                v0->var[1], v0->var[2], v0->var[3]);
     }
-    switch (prim) {
+    switch (ok ? p->prim : UINT32_MAX) {
     case PRIM_LIST:
-        if (fan) {
+        if (p->fan) {
             for (uint32_t i = 1; ok && i + 1 < count; i++) {
                 ok = emit_triangle(r, draw_id, slots[0], slots[i], slots[i + 1]);
             }
@@ -709,7 +765,389 @@ bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6])
     if (!ok) {
         note_error(r, "out of memory assembling draw %u", draw_id);
     }
-    free(indices);
     free(slots);
+    return ok;
+}
+
+/* puts the cpu shaded vertices of a draw in the pool and assembles it */
+static bool assemble_cpu(Renderer *r, const Pending *p)
+{
+    uint32_t base = vertex_reserve(r, p->n);
+
+    if (base == UINT32_MAX) {
+        note_error(r, "out of memory for the vertices of draw %u", p->draw);
+        return false;
+    }
+    memcpy(&r->verts[base], p->out, (size_t)p->n * sizeof(*p->out));
+    return assemble(r, p, base);
+}
+
+#ifdef CONFIG_SGX_VULKAN
+/*
+ * the gpu path. the walk fetches each draw's primary attributes and queues the draw; vertex_flush runs the
+ * programs of every queued draw in one batch and assembles them in walk order. a cpu shaded draw that comes
+ * while the queue holds any waits in it too, so primitives keep their order
+ */
+#define QUEUE_WORDS (1u << 23)     /* the most input, and output, words one batch holds */
+#define QUEUE_VERTICES (1u << 18)  /* the most vertices the queue holds, cpu shaded ones included */
+
+typedef struct VertexQueue {
+    Pending *ent;
+    uint32_t count, cap;
+    uint32_t ngpu;
+    uint32_t vertices;           /* n summed over the entries */
+    uint32_t *in;                /* the gpu draws' inputs */
+    size_t in_words, in_cap, out_words;
+} VertexQueue;
+
+static uint32_t queue_vertices(const Renderer *r)
+{
+    return r->job->gpu->test_flags & SGX_VK_TEST_SMALL_QUEUE ? 8 : QUEUE_VERTICES;
+}
+
+/* takes p over, false (p untouched) when out of memory */
+static bool queue_push(VertexQueue *q, const Pending *p)
+{
+    if (q->count == q->cap) {
+        uint32_t cap = q->cap ? q->cap * 2 : 64;
+        Pending *ent = realloc(q->ent, cap * sizeof(*ent));
+
+        if (!ent) {
+            return false;
+        }
+        q->ent = ent;
+        q->cap = cap;
+    }
+    q->ent[q->count++] = *p;
+    q->vertices += p->n;
+    return true;
+}
+
+typedef struct FetchItems {
+    const DrawShader *s;
+    const Fetch *first;      /* what the draw's first vertex filled and started */
+    uint32_t *pa;            /* stride words a vertex */
+    uint32_t stride;
+    bool differs;            /* atomic: a vertex's program did something else, which the gpu cannot take */
+} FetchItems;
+
+static bool fetch_item(void *ctx, uint32_t i)
+{
+    FetchItems *c = ctx;
+    uint32_t pa[USSE_REGS] = { 0 };
+    Fetch f;
+
+    if (!fetch_vertex(c->s, c->s->idx[i], pa, USSE_REGS, &f)) {
+        return false;
+    }
+    if (f.pa_top > c->stride || f.ntasks != 1 || memcmp(f.tasks[0], c->first->tasks[0], sizeof(f.tasks[0]))) {
+        __atomic_store_n(&c->differs, true, __ATOMIC_RELAXED);
+        return false;
+    }
+    memcpy(c->pa + (size_t)i * c->stride, pa, c->stride * sizeof(*pa));
+    return true;
+}
+
+typedef enum GpuDraw {
+    GPU_QUEUED,  /* the draw is in the queue, which owns p's arrays */
+    GPU_NOT,     /* the cpu shades it */
+    GPU_FAILED,  /* a vertex could not be fetched */
+} GpuDraw;
+
+static GpuDraw queue_gpu(Renderer *r, const DrawShader *s, const Fetch *first, const USSEProgram *code, Pending *p)
+{
+    SGXVkPixel *px = r->job->gpu;
+    SGXVkVertexShape shape;
+    const SGXVkPipeline *pipe = NULL;
+    VertexQueue *q;
+    size_t need, out;
+
+    if (!px || p->n < px->vertex_min || !p->n) {
+        return GPU_NOT;
+    }
+    if (first->ntasks == 1) {
+        pipe = sgx_vk_vertex_pipeline(px, code, first->pa_top, tsp_outputs_read(&s->ds->layout), &shape);
+    }
+    need = pipe ? shape.file + (size_t)p->n * shape.pa : 0;
+    out = pipe ? (size_t)p->n * (shape.o + SGX_VK_VERTEX_CLIPS) : 0;
+    if (!pipe || need > QUEUE_WORDS || out > QUEUE_WORDS) {
+        r->stats->cpu_vertex_draws++;
+        return GPU_NOT;
+    }
+    if (!r->queue && !(r->queue = calloc(1, sizeof(*r->queue)))) {
+        return GPU_NOT;
+    }
+    q = r->queue;
+    if (q->in_words + need > QUEUE_WORDS || q->out_words + out > QUEUE_WORDS ||
+        q->vertices + p->n > queue_vertices(r)) {
+        vertex_flush(r);
+    }
+    if (q->in_words + need > q->in_cap) {
+        size_t cap = q->in_cap ? q->in_cap : 1u << 16;
+        uint32_t *in;
+
+        while (cap < q->in_words + need) {
+            cap *= 2;
+        }
+        in = realloc(q->in, cap * sizeof(*in));
+        if (!in) {
+            return GPU_NOT;
+        }
+        q->in = in;
+        q->in_cap = cap;
+    }
+    p->gpu = (SGXVkVertexDraw){ .pipe = pipe, .shape = shape, .n = p->n, .sa_at = (uint32_t)q->in_words,
+                                .pa_at = (uint32_t)q->in_words + shape.file, .out_at = (uint32_t)q->out_words };
+    memcpy(p->sa, r->sa, sizeof(p->sa));
+    memcpy(q->in + p->gpu.sa_at, r->sa, shape.file * sizeof(*q->in));
+
+    FetchItems items = { .s = s, .first = first, .pa = q->in + p->gpu.pa_at, .stride = shape.pa };
+
+    if (!vertex_run_items(r, fetch_item, &items, p->n)) {
+        if (items.differs) {
+            r->stats->cpu_vertex_draws++;
+            return GPU_NOT;
+        }
+        return GPU_FAILED;
+    }
+    if (!queue_push(q, p)) {
+        return GPU_NOT;
+    }
+    q->ngpu++;
+    q->in_words += need;
+    q->out_words += out;
+    return GPU_QUEUED;
+}
+
+typedef struct ConvertItems {
+    const Renderer *r;
+    const DrawState *ds;
+    const uint32_t *words;   /* a vertex is o registers and then the clip distances */
+    uint32_t o;
+    Vertex *out;
+} ConvertItems;
+
+static bool convert_item(void *ctx, uint32_t i)
+{
+    ConvertItems *c = ctx;
+    const uint32_t *w = c->words + (size_t)i * (c->o + SGX_VK_VERTEX_CLIPS);
+
+    vertex_from_outputs(c->r, c->ds, w, c->o, w + c->o, &c->out[i]);
+    return true;
+}
+
+/* shades a gpu draw on the cpu after all, with the constants it had, into the pool from base on */
+static bool shade_again(Renderer *r, const Pending *p, uint32_t base)
+{
+    DrawShader s = { .r = r, .ds = &r->draws[p->draw], .vpds = p->vpds, .idx = p->fresh };
+    uint32_t sa[USSE_REGS];
+    bool ok;
+
+    if (!pds_prepare(r->mem, r->job->core, p->vpds, p->data_words, &s.pds)) {
+        note_error(r, "vertex program %#x did not run", p->vpds);
+        return false;
+    }
+    /* the walk may be at a later draw's constants */
+    memcpy(sa, r->sa, sizeof(sa));
+    memcpy(r->sa, p->sa, sizeof(r->sa));
+    ok = shade_cpu(&s, p->n, &r->verts[base]);
+    memcpy(r->sa, sa, sizeof(r->sa));
+    return ok;
+}
+
+void vertex_flush(Renderer *r)
+{
+    VertexQueue *q = r->queue;
+    const uint32_t *words = NULL;
+    SGXVkVertexDraw *draws = NULL;
+    uint32_t *status = NULL, k = 0;
+    bool ran = false;
+    char err[128];
+
+    if (!q || !q->count) {
+        return;
+    }
+    if (q->ngpu) {
+        draws = malloc(q->ngpu * sizeof(*draws));
+        status = malloc(q->ngpu * sizeof(*status));
+    }
+    if (draws && status) {
+        for (uint32_t i = 0; i < q->count; i++) {
+            if (!q->ent[i].out) {
+                draws[k++] = q->ent[i].gpu;
+            }
+        }
+        ran = sgx_vk_vertex_run(&r->job->gpu->vertex[r->job->beside], draws, k, q->in, q->in_words, q->out_words, &words, status, err,
+                                sizeof(err));
+        if (!ran) {
+            note_error(r, "gpu: %s", err);
+        }
+    }
+    k = 0;
+    for (uint32_t i = 0; i < q->count; i++) {
+        Pending *p = &q->ent[i];
+        bool ok;
+
+        if (p->out) {
+            ok = assemble_cpu(r, p);
+        } else {
+            uint32_t base = vertex_reserve(r, p->n);
+            bool good = ran && !status[k] && !(r->job->gpu->test_flags & SGX_VK_TEST_VERTEX_RERUN);
+
+            if (base == UINT32_MAX) {
+                note_error(r, "out of memory for the vertices of draw %u", p->draw);
+                ok = false;
+            } else if (good) {
+                ConvertItems c = { .r = r, .ds = &r->draws[p->draw], .words = words + p->gpu.out_at,
+                                   .o = p->gpu.shape.o, .out = &r->verts[base] };
+
+                vertex_run_items(r, convert_item, &c, p->n);
+                r->stats->gpu_vertices += p->n;
+                ok = assemble(r, p, base);
+            } else {
+                r->stats->vertex_reruns++;
+                ok = shade_again(r, p, base) && assemble(r, p, base);
+            }
+            k++;
+        }
+        if (!ok) {
+            r->stats->skipped_draws++;
+            r->draws[p->draw].pix.failed = true;
+        }
+        pending_free(p);
+    }
+    q->count = q->ngpu = q->vertices = 0;
+    q->in_words = q->out_words = 0;
+    free(draws);
+    free(status);
+}
+
+void vertex_free(Renderer *r)
+{
+    VertexQueue *q = r->queue;
+
+    if (!q) {
+        return;
+    }
+    for (uint32_t i = 0; i < q->count; i++) {
+        pending_free(&q->ent[i]);
+    }
+    free(q->ent);
+    free(q->in);
+    free(q);
+    r->queue = NULL;
+}
+#else
+void vertex_flush(Renderer *r)
+{
+    (void)r;
+}
+
+void vertex_free(Renderer *r)
+{
+    (void)r;
+}
+#endif
+
+/* shades a parsed draw and assembles it, now or once the gpu has its vertices. takes p's arrays over */
+static bool shade_and_assemble(Renderer *r, Pending *p)
+{
+    DrawShader s = { .r = r, .ds = &r->draws[p->draw], .vpds = p->vpds, .idx = p->fresh };
+    bool ok;
+
+    if (!pds_prepare(r->mem, r->job->core, p->vpds, p->data_words, &s.pds)) {
+        note_error(r, "vertex program %#x did not run", p->vpds);
+        pending_free(p);
+        return false;
+    }
+#ifdef CONFIG_SGX_VULKAN
+    if (r->job->gpu) {
+        uint32_t pa[USSE_REGS] = { 0 };
+        const USSEProgram *code = NULL;
+        bool stores = false;
+        Fetch first;
+
+        if (!fetch_vertex(&s, p->fresh[0], pa, USSE_REGS, &first)) {
+            pending_free(p);
+            return false;
+        }
+        for (uint32_t i = 0; i < first.ntasks; i++) {
+            code = load_program(r, first.tasks[i][0], first.tasks[i][1]);
+            stores |= code && code->mem_stores;
+        }
+        if (stores) {
+            /* what this draw writes must not reach the draws before it, should one of them be shaded again */
+            vertex_flush(r);
+            s.ds = &r->draws[p->draw];
+        } else if (code) {
+            switch (queue_gpu(r, &s, &first, code, p)) {
+            case GPU_QUEUED:
+                return true;
+            case GPU_FAILED:
+                pending_free(p);
+                return false;
+            case GPU_NOT:
+                break;
+            }
+        }
+    }
+#endif
+    p->out = malloc((size_t)p->n * sizeof(*p->out));
+    ok = p->out && shade_cpu(&s, p->n, p->out);
+    if (!ok) {
+        pending_free(p);
+        return false;
+    }
+#ifdef CONFIG_SGX_VULKAN
+    if (r->queue && r->queue->count) {
+        if (r->queue->vertices + p->n <= queue_vertices(r) && queue_push(r->queue, p)) {
+            return true;
+        }
+        vertex_flush(r);
+    }
+#endif
+    ok = assemble_cpu(r, p);
+    pending_free(p);
+    return ok;
+}
+
+bool vertex_assemble(Renderer *r, uint32_t draw_id, const uint32_t w[6])
+{
+    uint32_t prim = w[0] >> 26 & 3, count = w[0] & 0x3fffff, vpds = (w[4] & 0x0fffffffu) << 4;
+    bool fan = prim == PRIM_LIST && (w[0] >> 28 & 1);
+    uint32_t min_count = prim == PRIM_POINTS ? 1 : (prim == PRIM_LINES ? 2 : 3);
+    Pending p = { .draw = draw_id, .prim = prim, .count = count, .fan = fan, .vpds = vpds,
+                  .data_words = vdm_vertex_data_words(w[5]), .output_select = r->ta.output_select,
+                  .tsp0 = r->ta.tsp[0] };
+    uint64_t start;
+    bool ok;
+
+    if (count < min_count) {
+        return true;  /* nothing to draw */
+    }
+    if (count > MAX_INDEX * 4) {
+        note_error(r, "draw of %u indices is too large", count);
+        return false;
+    }
+    start = render_now_us();
+    p.ord = malloc((size_t)count * sizeof(*p.ord));
+    p.fresh = malloc((size_t)count * sizeof(*p.fresh));
+    if (!p.ord || !p.fresh || !read_indices(r, w, count, p.ord)) {
+        pending_free(&p);
+        return false;
+    }
+    /* each index becomes its place among the draw's unique ones, in first use order */
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t idx = p.ord[i];
+
+        if (r->vcache_stamp[idx] != draw_id + 1) {
+            r->vcache_stamp[idx] = draw_id + 1;
+            r->vcache_slot[idx] = p.n;
+            p.fresh[p.n++] = idx;
+        }
+        p.ord[i] = r->vcache_slot[idx];
+    }
+    ok = shade_and_assemble(r, &p);
+    r->stats->vertex_us += render_now_us() - start;
     return ok;
 }

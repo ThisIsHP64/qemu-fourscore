@@ -365,28 +365,85 @@ static const char *class_call(bool usse2, uint32_t op, char *buf, size_t len, co
     return buf;
 }
 
-/* true when the program runs from its entry to its end and then its second phase in address order:
- * no branch, call, return or phas.i changes where it goes */
-static bool straight_line(const USSEProgram *prog)
+/*
+ * the target of a phas.i as an instruction index, which names the program's second phase. false for any other word.
+ * an index outside the program comes out as its count, as in the c interpreter
+ */
+static bool phase_target(const USSEProgram *prog, uint64_t w, uint32_t *target)
 {
+    uint32_t addr;
+
+    if (HI_BITS(w, 27, 31) != 0x1f || HI_BITS(w, 20, 22) != 4 || HI_BITS(w, 24, 26) != 2 || !H1(w, 18) ||
+        !LO_BITS(w, 0, 17)) {
+        return false;
+    }
+    addr = prog->code_base + LO_BITS(w, 0, 17) * 8;
+    *target = addr < prog->base_va || (addr - prog->base_va) / 8 >= prog->count ? prog->count
+                                                                                : (addr - prog->base_va) / 8;
+    return true;
+}
+
+static bool insn_ends(const USSEProgram *prog, uint64_t w)
+{
+    return prog->usse2 ? usse2_insn_is_end(w) : usse_insn_is_end(w);
+}
+
+/*
+ * true when the program runs from its entry to its end and then its later phases, in an order known from the words:
+ * no branch, call or return, and every phas.i names a phase further on, so no chain of phases can come back round
+ */
+bool sgx_usse_program_straight(const USSEProgram *prog)
+{
+    uint32_t pc = prog->entry, next = prog->phase1;
+
     for (uint32_t i = 0; i < prog->count; i++) {
         uint64_t w = prog->insn[i];
-        uint32_t group = HI_BITS(w, 20, 22);
 
-        if (HI_BITS(w, 27, 31) != 0x1f) {
-            continue;
-        }
-        if (group == 0) {
+        if (HI_BITS(w, 27, 31) == 0x1f && HI_BITS(w, 20, 22) == 0) {
             uint32_t flow = HI_BITS(w, 6, 8);
 
             if (!(flow == 5 || (flow == 0 && H1(w, 19)))) {
                 return false;
             }
-        } else if (group == 4 && HI_BITS(w, 24, 26) == 2 && H1(w, 18) && LO_BITS(w, 0, 17)) {
-            return false;
         }
     }
-    return true;
+    /* the walk the source is written from, to its end */
+    for (uint32_t steps = 0; steps <= 2 * prog->count; steps++) {
+        uint32_t target;
+        uint64_t w;
+
+        if (pc >= prog->count) {
+            return true;  /* the fetch error the c interpreter reports */
+        }
+        w = prog->insn[pc];
+        if (phase_target(prog, w, &target)) {
+            uint32_t end = pc;
+
+            while (end < prog->count && !insn_ends(prog, prog->insn[end])) {
+                end++;
+            }
+            if (target <= end || target >= prog->count) {
+                return false;
+            }
+            next = target;
+        }
+        if (!insn_ends(prog, w)) {
+            pc++;
+        } else if (next != UINT32_MAX) {
+            pc = next;
+            next = UINT32_MAX;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t sgx_usse_portable_word(const USSEProgram *prog, uint64_t w)
+{
+    uint32_t target;
+
+    return phase_target(prog, w, &target) ? (w & ~0x3ffffull) | target : w;
 }
 
 /* appends to a growing source buffer */
@@ -439,8 +496,8 @@ static char *straight_source(const USSEProgram *prog)
     size_t cap = 4096, at = 0;
     char *src = malloc(cap);
     char w[48], call[128];
-    uint32_t pc = prog->entry, steps = 0;
-    bool phase_pending = prog->phase1 != UINT32_MAX, ok;
+    uint32_t pc = prog->entry, next = prog->phase1, steps = 0, target;
+    bool ok;
 
     if (!src) {
         return NULL;
@@ -454,7 +511,7 @@ static char *straight_source(const USSEProgram *prog)
                 "    usse_prog_code_base = %uu;\n"
                 "    usse_prog_base_va = %uu;\n"
                 "    usse_run_begin();\n",
-                prog->count, prog->entry, prog->phase1, sgx_usse_relative_code_base(prog), 0u);
+                prog->count, prog->entry, prog->phase1, 0u, 0u);
     while (ok && steps++ <= 2 * prog->count) {
         uint64_t word;
         uint32_t op;
@@ -467,8 +524,20 @@ static char *straight_source(const USSEProgram *prog)
         }
         word = prog->insn[pc];
         op = HI_BITS(word, 27, 31);
-        snprintf(w, sizeof(w), "uvec2(0x%08xu, 0x%08xu)", (uint32_t)word, (uint32_t)(word >> 32));
-        if (is_quad_op(prog->usse2, word)) {
+        if (phase_target(prog, word, &target)) {
+            /* the target is written as the index it stands for, so the same code loaded elsewhere is one shader */
+            next = target;
+            snprintf(w, sizeof(w), "uvec2(0x%08xu, 0x%08xu)", (uint32_t)sgx_usse_portable_word(prog, word),
+                     (uint32_t)(word >> 32));
+            ok = append(&src, &cap, &at,
+                        "    if (!usse_done && usse_status == USSE_OK) {\n"
+                        "        usse_next_phase = %uu;\n"
+                        "        usse_has_next_phase = true;\n"
+                        "        usse_advance(%s, USSE_NONE);\n"
+                        "    }\n",
+                        target, w);
+        } else if (is_quad_op(prog->usse2, word)) {
+            snprintf(w, sizeof(w), "uvec2(0x%08xu, 0x%08xu)", (uint32_t)word, (uint32_t)(word >> 32));
             ok = append(&src, &cap, &at,
                         "    {\n"
                         "        bool act = !usse_done && usse_status == USSE_OK;\n"
@@ -480,6 +549,7 @@ static char *straight_source(const USSEProgram *prog)
                         "    }\n",
                         op == 0x1c ? "smp" : "deriv", w, w);
         } else {
+            snprintf(w, sizeof(w), "uvec2(0x%08xu, 0x%08xu)", (uint32_t)word, (uint32_t)(word >> 32));
             ok = append(&src, &cap, &at,
                         "    if (!usse_done && usse_status == USSE_OK) {\n"
                         "        uint next = USSE_NONE;\n"
@@ -491,11 +561,11 @@ static char *straight_source(const USSEProgram *prog)
                         "    }\n",
                         class_call(prog->usse2, op, call, sizeof(call), w), w);
         }
-        if (!(prog->usse2 ? usse2_insn_is_end(word) : usse_insn_is_end(word))) {
+        if (!insn_ends(prog, word)) {
             pc++;
-        } else if (phase_pending) {
-            pc = prog->phase1;
-            phase_pending = false;
+        } else if (next != UINT32_MAX) {
+            pc = next;
+            next = UINT32_MAX;
         } else {
             break;
         }
@@ -509,7 +579,7 @@ static char *straight_source(const USSEProgram *prog)
 
 char *sgx_usse_program_source(const USSEProgram *prog)
 {
-    if (straight_line(prog)) {
+    if (sgx_usse_program_straight(prog)) {
         return straight_source(prog);
     }
     size_t cap = 1024 + (size_t)prog->count * 256, at = 0;

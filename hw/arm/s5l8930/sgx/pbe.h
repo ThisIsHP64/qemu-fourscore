@@ -157,6 +157,13 @@ const char *sgx_pbe_decode(const uint32_t words[4], SGXPbeTarget *t);
 uint32_t sgx_pbe_unpack(uint32_t format, uint32_t v);
 uint32_t sgx_pbe_pack(uint32_t format, uint32_t bgra);
 
+/*
+ * hands span every range of device addresses that storing a width x height frame may write (a range can hold more than
+ * is written). false when span returned false, which stops it, or the target reaches past the address space
+ */
+bool sgx_pbe_target_spans(const SGXPbeTarget *t, uint32_t width, uint32_t height,
+                          bool (*span)(void *opaque, uint32_t dva, uint64_t len), void *opaque);
+
 /* loads rows y0 to y1 (half open) of a width x height frame from the target; pixels outside the clip
  * rectangle are left alone */
 bool sgx_pbe_target_load(const SGXMem *mem, const SGXPbeTarget *t, uint32_t width, uint32_t height,
