@@ -684,9 +684,9 @@ static void test_pmu_defaults(void)
 {
     QTestState *qts = qtest_init(N42_ARGS);
 
-    g_assert_cmphex(pmu_read(qts, PMU_STATUS), ==, 0x08);
+    g_assert_cmphex(pmu_read(qts, PMU_STATUS), ==, 0x48);
     pmu_write(qts, PMU_STATUS, 0xff);
-    g_assert_cmphex(pmu_read(qts, PMU_STATUS), ==, 0x08);
+    g_assert_cmphex(pmu_read(qts, PMU_STATUS), ==, 0x48);
     g_assert_cmphex(pmu_read(qts, PMU_MASKS), ==, 0xff);
     qtest_quit(qts);
 

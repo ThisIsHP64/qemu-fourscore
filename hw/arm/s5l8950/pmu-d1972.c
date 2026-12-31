@@ -5,7 +5,8 @@
  * moved and a second page. register 0x1e selects the page of the registers from 0x5e up; those below are
  * the same in both. the behaviour comes from AppleD1972PMU in ios 7.0.6 (kext at 0x80bdb000):
  *   0x01 to 0x09  events, cleared by a read; register 2 bit 5 is the end of an adc conversion
- *   0x0a to 0x11  status; bit 3 of the first one is usb power
+ *   0x0a to 0x11  status; bits 3 and 6 of the first one are usb power: the driver takes a cable as attached only
+ *                 when bit 6 is up, and as detached once bit 3 is down
  *   0x12 to 0x1a  event masks, 1 masks
  *   0x1b          bit 0 enters standby, which is how the phone turns itself off
  *   0x48          adc control: bits 4:0 channel, bit 5 starts a conversion
@@ -47,7 +48,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(D1972PMUState, D1972_PMU)
 #define D1972_EVENT_ADC      0x02
 #define D1972_EVENT_ADC_DONE (1u << 5)
 #define D1972_STATUS         0x0a
-#define D1972_STATUS_USB     (1u << 3)
+#define D1972_STATUS_USB     (1u << 3 | 1u << 6)
 #define D1972_MASK_FIRST     0x12
 #define D1972_STANDBY        0x1b
 #define D1972_STANDBY_ENTER  (1u << 0)
@@ -88,7 +89,7 @@ struct D1972PMUState {
     uint8_t ptr;
     /* the first byte of every write selects the register */
     bool ptr_pending;
-    /* whether a usb cable supplies power */
+    /* whether a usb cable supplies power. without it, ios 7 puts a locked phone to sleep, and nothing here can wake it */
     bool vbus;
     qemu_irq irq;
     qemu_irq gpio[D1972_NUM_GPIOS];
