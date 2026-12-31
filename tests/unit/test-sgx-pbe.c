@@ -453,6 +453,54 @@ static void test_rotation(void)
     g_free(back);
 }
 
+/* a target of half floats moves two words a pixel in every layout, and a part of it leaves the rest alone */
+static void test_half_floats(void)
+{
+    enum { N = 64 };
+    static const uint32_t layouts[] = { 0, 0x04000000u, 0x08000000u };
+    static uint32_t frame[N * N * 2], back[N * N * 2];
+    uint8_t *surface = g_malloc0(SIZE);
+    SGXMem mem = { .opaque = surface, .read = mem_read, .write = mem_write };
+
+    for (size_t l = 0; l < ARRAY_SIZE(layouts); l++) {
+        for (uint32_t turn = 0; turn < 4; turn++) {
+            const uint32_t words[4] = { 2u << 24 | 2u << 28, (N - 1) << 12 | (N - 1),
+                                        layouts[l] | (N / 2 - 1) << 16 | 1u << 15 | SGX_PBE_FRAME_RGBA | SGX_PBE_HALVES,
+                                        BASE | turn };
+            const uint32_t swapped[4] = { words[0], words[1], words[2] | SGX_PBE_MEMORY_BGRA, words[3] };
+            const char *why = NULL;
+
+            g_test_message("layout %#x turn %u", layouts[l], turn);
+            for (uint32_t i = 0; i < N * N * 2; i++) {
+                frame[i] = 0x3c000000u + i;
+            }
+            memset(surface, 0, SIZE);
+            g_assert_true(sgx_pbe_surface_store(&mem, words, N, N, 0, N, frame, &why));
+            if (!turn) {
+                g_assert_cmpmem(surface, 8, frame, 8);
+            }
+            if (!turn && !layouts[l]) {
+                g_assert_cmpmem(surface + 8 * N, 8, &frame[2 * N], 8);
+            }
+            memset(back, 0, sizeof(back));
+            g_assert_true(sgx_pbe_surface_load(&mem, words, N, N, 0, N, back, &why));
+            g_assert_cmpmem(back, sizeof(back), frame, sizeof(frame));
+
+            memset(frame, 0xff, sizeof(frame));
+            g_assert_true(sgx_pbe_surface_store(&mem, words, N, N, 16, 32, frame, &why));
+            g_assert_true(sgx_pbe_surface_load(&mem, words, N, N, 0, N, back, &why));
+            for (uint32_t i = 0; i < N * N * 2; i++) {
+                bool stored = i >= 16 * N * 2 && i < 32 * N * 2;
+
+                g_assert_cmphex(back[i], ==, stored ? 0xffffffffu : 0x3c000000u + i);
+            }
+            g_assert_false(sgx_pbe_surface_store(&mem, swapped, N, N, 0, N, frame, &why));
+            g_assert_nonnull(why);
+        }
+    }
+    g_free(surface);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -468,5 +516,6 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/pbe/twiddled", test_twiddled);
     g_test_add_func("/sgx/pbe/clip-and-refusals", test_clip_and_refusals);
     g_test_add_func("/sgx/pbe/rotation", test_rotation);
+    g_test_add_func("/sgx/pbe/half-floats", test_half_floats);
     return g_test_run();
 }

@@ -453,9 +453,23 @@ static USSEStatus exec_special(USSEState *st, const USSEProgram *prog, uint64_t 
         }
     }
     if ((group & 3) == 3 && st->usse2) {
-        /* kill: the one form of usse's atst8 slot vita3k knows. depthf and the alpha test are not modelled */
+        /* kill: the one form of usse's atst8 slot vita3k knows. depthf is not modelled */
         if (op == 1 && !HI(w, 11, 19) && HI(w, 2, 8) == 0 && LO(w, 28, 31) == 0xf) {
             st->killed = usse_pred2(st, HI(w, 9, 10));
+            return USSE_OK;
+        }
+        /* gl's discard: usse's atst8 with the alpha test word in src1 and none in src2 (h5) */
+        if (op == 1 && HI(w, 3, 8) == 4 && !HI(w, 11, 17) && !H1(w, 19)) {
+            uint32_t colour, alpha_word;
+
+            if (!usse_read(st, usse_decode_src0(w, -1), 0, &colour) ||
+                !usse_read(st, usse_operand_src(st, w, 1, false), 0, &alpha_word) ||
+                !usse_write(st, usse_operand_dst(st, w, false), 0, colour)) {
+                return USSE_ERR_REGISTER;
+            }
+            if (!usse_pred2(st, HI(w, 9, 10)) || !alpha_test(alpha_word >> 13, colour >> 24, alpha_word >> 24)) {
+                st->killed = true;
+            }
             return USSE_OK;
         }
         return USSE_ERR_UNSUPPORTED;
@@ -965,6 +979,10 @@ static USSEStatus exec_one2(USSEState *st, const USSEProgram *prog, uint64_t w, 
         return usse_exec_ima16(st, w);
     case 0x15:
         return usse_exec_imae(st, w);
+    case 0x18:
+        return usse_exec_dot(st, w);
+    case 0x19:  /* fpma, which shares its executor with ima8 */
+        return usse_exec_ima8(st, w);
     case 0x1a:
         return usse_exec_ima32(st, w);
     case 0x1d:

@@ -233,7 +233,16 @@ Operand usse_format_f16(Operand op)
  * c10 (the compiler emits a c10 internal register that way) */
 Operand usse_format_c10(const USSEState *st, Operand op)
 {
-    return st->fc_c10 ? usse_format_c10_always(op) : op;
+    if (!st->fc_c10) {
+        return op;
+    }
+    /* on usse2 only the temporaries have internal registers on top: 124 to 127 of another bank are flagged */
+    if (st->usse2 && op.bank != BANK_R && op.bank <= BANK_SA && !op.idx && op.num >= INTERNAL_BASE) {
+        op.c10 = true;
+        op.num &= 0x3f;
+        return op;
+    }
+    return usse_format_c10_always(op);
 }
 
 Operand usse_format_c10_always(Operand op)

@@ -478,6 +478,14 @@ Operand usse_format_c10_always(Operand op)
 
 Operand usse_format_c10(Operand op)
 {
+//@543
+    /* on usse2 only the temporaries have internal registers on top: 124 to 127 of another bank are flagged */
+    if (usse_fc_c10 && op.bank != BANK_R && op.bank <= BANK_SA && op.idx == 0u && op.num >= INTERNAL_BASE) {
+        op.c10 = true;
+        op.num &= 0x3fu;
+        return op;
+    }
+//@end
     return usse_fc_c10 ? usse_format_c10_always(op) : op;
 }
 

@@ -177,7 +177,7 @@ USSEStatus usse2_exec_vpck(USSEState *st, uint64_t w)
         }
         two = !plain;
     }
-    if (!(sreal && dreal) && !(scale && (sfmt == VF_U8 || dfmt == VF_U8))) {
+    if ((!(sreal && dreal) && !(scale && (sfmt == VF_U8 || dfmt == VF_U8))) || (sfmt == VF_C10 && dfmt == VF_C10)) {
         /* the selects then name the enabled channels in order, not by position */
         uint32_t in[4] = { sel[0], sel[1], sel[2], sel[3] }, taken = 0;
         bool pairs = (sfmt == VF_U8 || dfmt == VF_U8) && mask == 0xf;

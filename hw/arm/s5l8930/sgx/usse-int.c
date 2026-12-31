@@ -36,12 +36,14 @@ static bool fetch_color(USSEState *st, Operand op, int32_t offset, int32_t c[4])
         if (alpha) {
             c[3] = *alpha;
         } else if (st->usse2) {
-            /* registers are 64 bits wide, so alpha has its place after the 32 bits of rgb: ca's crossfade reads
-             * all of an iterated c10 colour (pa0 and pa1) as one operand */
-            if (!usse_read(st, op, offset + 1, &v)) {
+            /* registers are 64 bits wide, so the four channels are 40 bits on end: ca's crossfade reads all of
+             * an iterated c10 colour (pa0 and pa1) as one operand */
+            uint32_t next;
+
+            if (!usse_read(st, op, offset + 1, &next)) {
                 return false;
             }
-            c[3] = sign_extend_bits(v & 0x3ff, 10);
+            c[3] = sign_extend_bits(usse2_c10_alpha_join(v, next), 10);
         } else {
             c[3] = c[0];  /* a 32 bit register has no room for alpha and reads channel 0 there */
         }
@@ -53,8 +55,8 @@ static bool fetch_color(USSEState *st, Operand op, int32_t offset, int32_t c[4])
     return true;
 }
 
-/* writes four channels: bytes, or three c10 channels at bits 0-29 with bits 30-31 zero; a mask keeps the
- * disabled channels of the old value */
+/* writes four channels: bytes, or three c10 channels at bits 0-29 with bits 30-31 zero (the low bits of alpha on
+ * usse2); a mask keeps the disabled channels of the old value */
 static bool store_color(USSEState *st, Operand dst, int32_t offset, const int32_t c[4], uint32_t mask)
 {
     uint32_t old = 0, out = 0;
@@ -72,11 +74,12 @@ static bool store_color(USSEState *st, Operand dst, int32_t offset, const int32_
         }
         if (alpha && mask >> 3 & 1) {
             *alpha = (int16_t)clampi(c[3], -512, 511);
-        } else if (st->usse2 && mask >> 3 & 1) {
-            uint32_t next;
+        } else if (!alpha && st->usse2) {
+            uint32_t ch = (uint32_t)clampi(c[3], -512, 511) & 0x3ff, next;
 
-            if (!usse_read(st, dst, offset + 1, &next) ||
-                !usse_write(st, dst, offset + 1, (next & ~0x3ffu) | ((uint32_t)clampi(c[3], -512, 511) & 0x3ff))) {
+            out |= mask >> 3 & 1 ? ch << 30 : old & 0xc0000000u;
+            if (mask >> 3 & 1 && (!usse_read(st, dst, offset + 1, &next) ||
+                                  !usse_write(st, dst, offset + 1, (next & ~0xffu) | ch >> 2))) {
                 return false;
             }
         } else if (!alpha && (mask & 9) == 8) {
@@ -223,8 +226,8 @@ USSEStatus usse_exec_sopwm(USSEState *st, uint64_t w)
     uint32_t c1 = (uint32_t)(BITS(w, 38, 40) | BITS(w, 56, 56) << 3);
     uint32_t c2 = (uint32_t)(BITS(w, 35, 37) | BITS(w, 47, 47) << 3);
     uint32_t cop = HI(w, 20, 21), aop = HI(w, 9, 10);
-    /* usse2 keeps the mask in channel order */
-    uint32_t mask = st->usse2 ? HI(w, 11, 14) : H1(w, 12) | H1(w, 13) << 1 | H1(w, 14) << 2 | H1(w, 11) << 3;
+    /* the field is stored rotated on both cores: h11 is w, h12 to h14 are x to z */
+    uint32_t mask = H1(w, 12) | H1(w, 13) << 1 | H1(w, 14) << 2 | H1(w, 11) << 3;
     int32_t s1[4], s2[4], out[4];
 
     if (!usse_pred2(st, HI(w, 25, 26))) {

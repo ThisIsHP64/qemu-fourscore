@@ -234,7 +234,18 @@ bool pds_run(const SGXMem *mem, SGXCore core, uint32_t addr, uint32_t data_words
                 break;
             }
             a = s1_read(&st, w >> 16 & 0xff, op == 6);
-            b = s2_read(&st, w >> 9 & 0x7f, op == 6);
+            if (op == 6 && core == SGX_CORE_543) {
+                /* the sgx543 keeps one stride to a word, and mul16 names the word, not a half. ds1 word n is in
+                 * the second pair of its four */
+                uint32_t field = w >> 9 & 0x7f;
+
+                if (field >= sizeof(st.ds1) / sizeof(st.ds1[0]) || field / 2 * 4 + 2 + field % 2 >= data_words) {
+                    return false;
+                }
+                b = st.ds1[field] & 0xffff;
+            } else {
+                b = s2_read(&st, w >> 9 & 0x7f, op == 6);
+            }
             if (op == 4 && s == 0) {
                 r = a + b;
             } else if (op == 6 && s == 0) {

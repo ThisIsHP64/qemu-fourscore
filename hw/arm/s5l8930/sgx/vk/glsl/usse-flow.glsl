@@ -308,9 +308,24 @@ void usse_exec_special(uvec2 w, inout uint next)
     }
 //@543
     if ((group & 3u) == 3u) {
-        /* kill, the one form of the slot that is modelled */
+        /* kill */
         if (op == 1u && hi_bits(w, 11, 19) == 0u && hi_bits(w, 2, 8) == 0u && lo_bits(w, 28, 31) == 0xfu) {
             usse_killed = usse_pred2(hi_bits(w, 9, 10));
+            return;
+        }
+        /* gl's discard, atst8 with the alpha test word in src1 */
+        if (op == 1u && hi_bits(w, 3, 8) == 4u && hi_bits(w, 11, 17) == 0u && !h1(w, 19)) {
+            uint colour, alpha_word;
+
+            if (!usse_read(usse_decode_src0(w, -1), 0, colour) ||
+                !usse_read(usse_decode_src(w, 1, false), 0, alpha_word) ||
+                !usse_write(usse_decode_dst(w, false), 0, colour)) {
+                usse_fail(USSE_ERR_REGISTER);
+                return;
+            }
+            if (!usse_pred2(hi_bits(w, 9, 10)) || !alpha_test(alpha_word >> 13, colour >> 24, alpha_word >> 24)) {
+                usse_killed = true;
+            }
             return;
         }
         usse_fail(USSE_ERR_UNSUPPORTED);
@@ -861,6 +876,8 @@ void usse_exec_one(uvec2 w, inout uint next)
     case 0x13u: usse_exec_ima8(w); break;
     case 0x14u: usse_exec_ima16(w); break;
     case 0x15u: usse_exec_imae(w); break;
+    case 0x18u: usse_exec_dot(w); break;
+    case 0x19u: usse_exec_ima8(w); break;
     case 0x1au: usse_exec_ima32(w); break;
     case 0x1du: usse_exec_ld(w); break;
     case 0x1eu: usse_exec_st(w); break;

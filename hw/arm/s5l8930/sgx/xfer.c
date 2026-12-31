@@ -14,13 +14,15 @@
  *                     [15-22] the corners (position, depth) in the order top left, bottom left, bottom right,
  *                     top right
  * a position word holds 0x4000 + 32 * x in its high half and the same of y in its low half, in pixels of the
- * destination; a downscaling transfer's frame is twice that size.
+ * destination; a downscaling transfer's frame is twice that size. on the sgx543 it is 0x4000 + 16 * x, in pixels of the
+ * frame, so the corners tell whether a transfer downscales (job.c).
  */
 #include <stdio.h>
 #include "render-internal.h"
 
 #define COORD_BIAS 0x4000
 #define COORD_STEP 32.0f
+#define COORD_STEP_543 16.0f
 #define STREAM_MAX_WORDS 64
 #define STREAM_END 0xc0000000u
 #define STREAM_OBJECT 0x08000000u
@@ -45,10 +47,10 @@ static float word_float(uint32_t w)
 
 static Corner corner(const Renderer *r, uint32_t pos, uint32_t depth, uint32_t u, uint32_t v)
 {
-    float scale = (float)sgx_job_downscale(r->job);
+    float step = r->job->core == SGX_CORE_543 ? COORD_STEP_543 : COORD_STEP / (float)sgx_job_downscale(r->job);
     Corner c = {
-        .x = ((float)(pos >> 16) - COORD_BIAS) / COORD_STEP * scale,
-        .y = ((float)(pos & 0xffff) - COORD_BIAS) / COORD_STEP * scale,
+        .x = ((float)(pos >> 16) - COORD_BIAS) / step,
+        .y = ((float)(pos & 0xffff) - COORD_BIAS) / step,
         .z = word_float(depth),
         .u = word_float(u),
         .v = word_float(v),

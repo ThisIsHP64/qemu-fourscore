@@ -35,11 +35,13 @@ bool fetch_color(Operand op, int offset, out int c[4])
         if (slot >= 0) {
             c[3] = usse_c10_alpha[slot];
         } else {
-            /* registers are 64 bits wide: alpha follows the 32 bits of rgb */
-            if (!usse_read(op, offset + 1, v)) {
+            /* registers are 64 bits wide: the four channels are 40 bits on end */
+            uint next;
+
+            if (!usse_read(op, offset + 1, next)) {
                 return false;
             }
-            c[3] = sign_extend_bits(v & 0x3ffu, 10);
+            c[3] = sign_extend_bits(v >> 30 | (next & 0xffu) << 2, 10);
         }
 //@end
     } else {
@@ -72,12 +74,16 @@ bool store_color(Operand dst, int offset, int c[4], uint mask)
             res = (res & ~0x3ffu) | (uint(clampi(c[3], -512, 511)) & 0x3ffu);
         }
 //@543
-        } else if ((mask >> 3 & 1u) != 0u) {
-            uint next;
+        } else if (slot < 0) {
+            uint ch = uint(clampi(c[3], -512, 511)) & 0x3ffu, next;
 
-            if (!usse_read(dst, offset + 1, next) ||
-                !usse_write(dst, offset + 1, (next & ~0x3ffu) | (uint(clampi(c[3], -512, 511)) & 0x3ffu))) {
-                return false;
+            if ((mask >> 3 & 1u) == 0u) {
+                res |= old & 0xc0000000u;
+            } else {
+                res |= ch << 30;
+                if (!usse_read(dst, offset + 1, next) || !usse_write(dst, offset + 1, (next & ~0xffu) | ch >> 2)) {
+                    return false;
+                }
             }
         }
 //@end
@@ -208,11 +214,7 @@ void usse_exec_sopwm(uvec2 w)
     Operand src2 = usse_format_c10(usse_decode_src(w, 2, true));
     uint c1 = sop_c1(w), c2 = sop_c2(w);
     uint cop = hi_bits(w, 20, 21), aop = hi_bits(w, 9, 10);
-//@535
     uint mask = hi_bits(w, 12, 12) | hi_bits(w, 13, 13) << 1 | hi_bits(w, 14, 14) << 2 | hi_bits(w, 11, 11) << 3;
-//@543
-    uint mask = hi_bits(w, 11, 14);
-//@end
     int s1[4], s2[4], res[4];
 
     if (!usse_pred2(hi_bits(w, 25, 26))) {
@@ -544,7 +546,6 @@ void usse_exec_imae(uvec2 w)
     }
 }
 
-//@535
 /* hw 18: dot3 / dot4, the lowp dot product scaled by cs into every channel */
 void usse_exec_dot(uvec2 w)
 {
@@ -599,7 +600,6 @@ void usse_exec_dot(uvec2 w)
     }
 }
 
-//@end
 /* hw 1a ima32: dst = low 32 bits of src0 * src1 + src2; the high word optionally into i0-i2 */
 void usse_exec_ima32(uvec2 w)
 {

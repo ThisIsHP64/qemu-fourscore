@@ -227,25 +227,39 @@ bool tsp_draw_shades(const DrawState *ds)
     return !(ds->isp[0][0] >> 21 & 1) || (ds->two_sided && !(ds->isp[1][0] >> 21 & 1));
 }
 
-/* the native format is one packed register; half and float take the channels of a normalized texture (t3 b31) */
-static bool sample_format_ok(const TspEntry *e)
+/*
+ * the native format is one packed register, or the floats of a 32 bit texture. half and float take the channels, of a
+ * normalized texture (t3 b31) unless it holds floats. a float format leaves out an alpha that the texture does not have.
+ * the second plane of a three channel float texture gets a register more than it has channels
+ */
+uint32_t tsp_sample_regs(const TspEntry *e, SGXCore core)
 {
-    uint32_t regs;
+    const SGXTexture *t = e->tex;
+    uint32_t chans = t->float_bits ? t->chans : 4, regs;
 
+    if (core == SGX_CORE_535) {
+        return 1;
+    }
     switch (e->sample_format) {
     case PDS_SAMPLE_NATIVE:
-        regs = 1;
+        regs = t->float_bits == 16 ? 0 : (t->float_bits ? chans : 1);
         break;
     case PDS_SAMPLE_F16:
-        regs = 2;
+        regs = (chans + 1) / 2;
         break;
     case PDS_SAMPLE_F32:
-        regs = 4;
+        regs = e->regs == 3 && chans == 4 && t->lane[3] > 3 ? 3 : chans;
         break;
     default:
-        return false;
+        return 0;
     }
-    return (e->sample_format == PDS_SAMPLE_NATIVE || e->tex_words[3] >> 31) && (!e->regs || e->regs == regs);
+    if (e->sample_format != PDS_SAMPLE_NATIVE && !t->float_bits && !(e->tex_words[3] >> 31)) {
+        return 0;
+    }
+    if (t->float_bits == 32 && e->sample_format != PDS_SAMPLE_F16 && regs == 1 && e->regs == 2) {
+        return 2;
+    }
+    return !e->regs || e->regs == regs ? regs : 0;
 }
 
 void tsp_resolve(Renderer *r, DrawState *ds)
@@ -300,15 +314,15 @@ void tsp_resolve(Renderer *r, DrawState *ds)
         }
         memcpy(e->tex_words, textures[used]->w, sizeof(e->tex_words));
         e->sample_format = textures[used++]->format;
-        if (r->job->core == SGX_CORE_543 && !sample_format_ok(e)) {
-            note_error(r, "sample format %u in %u registers of texture %08x is not modelled", e->sample_format, e->regs,
-                       e->tex_words[3]);
-            p->failed = true;
-            return;
-        }
         e->tex = sgx_tex_get(&r->tex, e->tex_words, err, sizeof(err));
         if (!e->tex) {
             note_error(r, "texture %08x %08x %08x: %s", e->tex_words[0], e->tex_words[1], e->tex_words[2], err);
+            p->failed = true;
+            return;
+        }
+        if (!tsp_sample_regs(e, r->job->core)) {
+            note_error(r, "sample format %u in %u registers of texture %08x %08x is not modelled", e->sample_format,
+                       e->regs, e->tex_words[1], e->tex_words[3]);
             p->failed = true;
             return;
         }
@@ -473,6 +487,11 @@ static bool iterate(const DrawState *ds, const TspEntry *e, const Vertex *const 
             if (e->comps < 3) {
                 return put(st, reg, c10(x) | (e->comps > 1 ? c10(val[1]) << 10 : 0));
             }
+            if (e->comps > 3) {
+                /* 40 bits on end */
+                return put(st, reg, c10(val[2]) | c10(val[1]) << 10 | c10(val[0]) << 20 | c10(val[3]) << 30) &&
+                       put(st, reg, c10(val[3]) >> 2);
+            }
         }
         if (!put(st, reg, (e->comps > 2 ? c10(val[2]) : 0) | (e->comps > 1 ? c10(val[1]) << 10 : 0) |
                           c10(val[0]) << 20)) {
@@ -564,7 +583,7 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const PrimSe
             }
             USSESampleRequest req = { .dim = e->tex->layout == TEXLAYOUT_CUBE ? 3 : 2, .has_grad = true,
                                       .channels = e->sample_format != PDS_SAMPLE_NATIVE };
-            uint32_t x0 = l & 2u, x1 = x0 | 1u, y0 = l & 1u, y1 = y0 | 2u, out[4], count = 0;
+            uint32_t x0 = l & 2u, x1 = x0 | 1u, y0 = l & 1u, y1 = y0 | 2u, out[4] = { 0 }, count = 0;
 
             memcpy(req.state, e->tex_words, sizeof(req.state));
             memcpy(req.coord, coord[l], sizeof(req.coord));
@@ -579,13 +598,13 @@ bool tsp_fill_quad(Renderer *r, const DrawState *ds, const Prim *p, const PrimSe
                 return false;
             }
             if (e->sample_format == PDS_SAMPLE_F16) {
-                float c[4];
+                float c[4] = { 0 };
 
-                memcpy(c, out, sizeof(c));
+                memcpy(c, out, count * sizeof(c[0]));
                 out[0] = usse_f32_to_f16(c[0], true) | (uint32_t)usse_f32_to_f16(c[1], true) << 16;
                 out[1] = usse_f32_to_f16(c[2], true) | (uint32_t)usse_f32_to_f16(c[3], true) << 16;
-                count = 2;
             }
+            count = tsp_sample_regs(e, r->job->core);
             for (uint32_t k = 0; k < count; k++) {
                 if (!put(lanes[l], &reg[l], out[k])) {
                     note_error(r, "pixel inputs overflow the primary attributes");
@@ -608,7 +627,7 @@ bool tsp_sample(void *opaque, const USSESampleRequest *req, uint32_t out[4], uin
         note_error(r, "smp texture %08x %08x %08x: %s", req->state[0], req->state[1], req->state[2], err);
         return false;
     }
-    if (req->channels && r->job->core == SGX_CORE_543 && !(req->state[3] >> 31)) {
+    if (req->channels && r->job->core == SGX_CORE_543 && !t->float_bits && !(req->state[3] >> 31)) {
         note_error(r, "smp converts texture %08x, which is not normalized", req->state[3]);
         return false;
     }

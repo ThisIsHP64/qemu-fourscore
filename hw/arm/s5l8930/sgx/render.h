@@ -62,7 +62,8 @@ static inline uint32_t sgx_doutu_phase_offset(uint32_t w0, uint32_t w1)
 #define SGX_XFER_BASE 0x18        /* the blocks' base (& 0xfff00000) */
 #define SGX_XFER_PIXEL_EVENT 0x24 /* the pixel event pds program and its data rows, as in a 3d command block */
 #define SGX_XFER_PIXEL_ROWS 0x28
-#define SGX_XFER_LAST_TILE 0x34   /* x << 16 | y of the last 16 x 16 tile: the size of the frame */
+#define SGX_XFER_BG_CORNERS 0x2c  /* in the background block: top left, top right and bottom left, 8 bytes apart */
+#define SGX_XFER_LAST_TILE 0x34   /* x << 16 | y of the last tile (16 pixels, 32 on the sgx543): the frame's size */
 
 enum { SGX_JOB_RENDER = 0, SGX_JOB_TRANSFER = 1 };
 
@@ -70,6 +71,7 @@ enum { SGX_JOB_RENDER = 0, SGX_JOB_TRANSFER = 1 };
  * zls control bits, from the guest gl probe's renders (docs/sgx535.md, session 51): 359 stores a 16 bit depth
  * buffer, 37d loads and stores it, 3d9 and 3ff are the same with packed depth stencil, 759 at 4x msaa
  */
+#define SGX_ZLS_ON (1u << 0)
 #define SGX_ZLS_STENCIL_LOAD (1u << 1)
 #define SGX_ZLS_DEPTH_LOAD (1u << 2)
 #define SGX_ZLS_STENCIL_STORE (1u << 7)
@@ -78,6 +80,7 @@ typedef struct SGXZls {
     uint32_t ctl;
     uint32_t depth;    /* device address of the depth (float32 per pixel, tiled), 0 for none */
     uint32_t stencil;  /* device address of the stencil (a byte per pixel in the depth's order), 0 for none */
+    bool depth_dropped;  /* the depth is not stored: an sgx543 app gave it up. the 535 always stores it */
     float bg_depth;
 } SGXZls;
 
@@ -102,6 +105,7 @@ typedef struct SGXRenderJob {
 
 typedef struct SGXFrame {
     uint32_t *pixels;  /* bgra, one word per pixel, row 0 first */
+    uint32_t words;    /* 2 for a frame of half floats, whose pixels are two words (red and green first). else 0 or 1 */
     uint32_t width;
     uint32_t height;
     uint32_t dirty_y0, dirty_y1;  /* rows the render touched, set by sgx_render_run (half open) */

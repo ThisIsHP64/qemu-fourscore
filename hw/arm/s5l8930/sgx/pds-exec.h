@@ -4,7 +4,7 @@
  * runs a pds program to completion and reports what its dout instructions would send. encoding
  * and data layout follow tools/fourscore_tools/pds.py: eight ds0 words, then the ds1 words, code
  * at the next 16 byte boundary. the sgx543 has the same instructions but lays its data out in pairs (two ds0
- * words, two ds1 words) and packs the fields of a dout closer together
+ * words, two ds1 words), packs the fields of a dout closer together, and reads mul16's stride from a whole word
  */
 #ifndef HW_ARM_S5L8930_SGX_PDS_EXEC_H
 #define HW_ARM_S5L8930_SGX_PDS_EXEC_H

@@ -284,13 +284,7 @@ uint32_t draw_begin(Renderer *r)
     clip_rect(r, ds->clip);
     tsp_layout(&r->ta, &ds->layout);
     if (tsp_draw_shades(ds)) {
-        /* the sgx543's colour mask. the driver masks in the shader too, and every capture has all four channels */
-        if (r->job->core == SGX_CORE_543 && !(ds->isp[0][0] >> 21 & 1) && (ds->isp[0][1] >> 12 & 0xf) != 0xf) {
-            note_error(r, "colour mask %#x is not modelled", ds->isp[0][1] >> 12 & 0xf);
-            ds->pix.failed = true;
-        } else {
-            tsp_resolve(r, ds);
-        }
+        tsp_resolve(r, ds);
     }
     if (ds->pix.failed) {
         r->stats->skipped_draws++;

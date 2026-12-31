@@ -179,7 +179,7 @@ int32_t usse2_repeat_offset(const USSEState *st, const VecOperand *op, int slot,
 }
 
 /* the register and bit position of a channel: 16 bit formats hold two to a register, bytes four, and c10 three
- * with the fourth in the low bits of the next register */
+ * with the fourth across the end of the register, see split_alpha */
 static void channel_place(VecFormat fmt, uint32_t chan, uint32_t *reg, uint32_t *shift, uint32_t *width)
 {
     switch (fmt) {
@@ -198,8 +198,8 @@ static void channel_place(VecFormat fmt, uint32_t chan, uint32_t *reg, uint32_t 
         *width = 16;
         break;
     case VF_C10:
-        *reg = chan == 3;
-        *shift = chan == 3 ? 0 : 10 * chan;
+        *reg = 0;
+        *shift = 10 * chan;
         *width = 10;
         break;
     default:
@@ -220,6 +220,12 @@ static uint32_t *internal_word(USSEState *st, uint32_t n, uint32_t word)
 static bool packed_internal(VecFormat fmt)
 {
     return fmt <= VF_O8 || fmt == VF_C10;
+}
+
+/* the alpha of a c10 vector is bits 30-39 of its register pair. internal registers keep it apart */
+static bool split_alpha(const VecOperand *op, uint32_t chan)
+{
+    return op->fmt == VF_C10 && chan == CH_W && !op->internal;
 }
 
 static uint32_t *reg_word(USSEState *st, const VecOperand *op, int32_t offset, uint32_t word)
@@ -292,6 +298,15 @@ bool usse2_read_bits(USSEState *st, const VecOperand *op, int32_t offset, uint32
     p = reg_word(st, op, offset, reg);
     if (!p) {
         return false;
+    }
+    if (split_alpha(op, chan)) {
+        const uint32_t *next = reg_word(st, op, offset, 1);
+
+        if (!next) {
+            return false;
+        }
+        *out = usse2_c10_alpha_join(*p, *next);
+        return true;
     }
     *out = width == 32 ? *p : *p >> shift & ((1u << width) - 1);
     return true;
@@ -375,6 +390,16 @@ bool usse2_write_bits(USSEState *st, const VecOperand *op, int32_t offset, uint3
     p = reg_word(st, op, offset, reg);
     if (!p) {
         return false;
+    }
+    if (split_alpha(op, chan)) {
+        uint32_t *next = reg_word(st, op, offset, 1);
+
+        if (!next) {
+            return false;
+        }
+        *p = (*p & 0x3fffffffu) | bits << 30;
+        *next = (*next & ~0xffu) | (bits >> 2 & 0xff);
+        return true;
     }
     if (width == 32) {
         *p = bits;

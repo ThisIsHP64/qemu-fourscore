@@ -26,8 +26,8 @@ enum {
     TEXFMT_F16 = 0x0b, TEXFMT_BGRA8888 = 0x0c, TEXFMT_RGBA8888 = 0x0d, TEXFMT_F16X2 = 0x11, TEXFMT_F32 = 0x12,
     TEXFMT_DXT1 = 0x14, TEXFMT_DXT3 = 0x15, TEXFMT_DXT5 = 0x16, TEXFMT_PVRTC2 = 0x17, TEXFMT_PVRTC4 = 0x18,
     TEXFMT_PVRTCII2 = 0x19, TEXFMT_PVRTCII4 = 0x1a, TEXFMT_ETC1 = 0x1b, TEXFMT_YUY2 = 0x1c, TEXFMT_UYVY = 0x1d,
-    /* an sgx543 format, numbered outside the 535's codes: half floats, the first channel lowest */
-    TEXFMT_F16X4 = 0x20,
+    /* sgx543 formats, numbered outside the 535's codes: the first channel lowest */
+    TEXFMT_F16X4 = 0x20, TEXFMT_F32X2 = 0x21,
 };
 
 enum { TEXLAYOUT_TWIDDLED = 0, TEXLAYOUT_1 = 1, TEXLAYOUT_CUBE = 2, TEXLAYOUT_LINEAR = 3, TEXLAYOUT_SURFACE = 4 };
@@ -35,6 +35,7 @@ enum { TEXLAYOUT_TWIDDLED = 0, TEXLAYOUT_1 = 1, TEXLAYOUT_CUBE = 2, TEXLAYOUT_LI
 typedef struct SGXTexture {
     bool rgba;                   /* an sgx543 texture: red in byte 0, channels picked by its swizzle */
     uint8_t lane[4];             /* what r, g, b and a take: a stored channel from the lowest bits up, or a constant */
+    uint8_t float_bits, chans;   /* an sgx543 float texture: 16 or 32, and the channels a sample gives. else 0 */
     uint32_t words[4];
     uint32_t format, layout, address;
     uint32_t width, height;      /* level 0 */
@@ -45,14 +46,14 @@ typedef struct SGXTexture {
     bool min_linear, mag_linear, mip_linear, mipmapped;
     uint32_t wrap_s, wrap_t, wrap_r;  /* 0 repeat, 1 mirrored repeat, 2 clamp to edge, 3 mirror once */
     float lod_bias;
-    uint32_t *data[TEX_MAX_FACES][TEX_MAX_LEVELS];  /* decoded texels: a word each, two of TEXFMT_F16X4 */
+    uint32_t *data[TEX_MAX_FACES][TEX_MAX_LEVELS];  /* decoded texels: a word each, or sgx_tex_texel_words */
     uint64_t serial;  /* unique to this decode for the life of the process, unlike the address of the struct */
 } SGXTexture;
 
 /* the words of one decoded texel */
 static inline uint32_t sgx_tex_texel_words(const SGXTexture *t)
 {
-    return t->format == TEXFMT_F16X4 ? 2 : 1;
+    return t->format == TEXFMT_F16X4 || t->format == TEXFMT_F32X2 ? 2 : 1;
 }
 
 #define TEX_CACHE_MAX 1024

@@ -136,7 +136,7 @@ bool render_frame_pixels(Renderer *r)
     if (fb->pixels) {
         return true;
     }
-    fb->pixels = malloc((size_t)fb->width * fb->height * sizeof(*fb->pixels));
+    fb->pixels = malloc((size_t)fb->width * fb->height * (fb->words == 2 ? 2 : 1) * sizeof(*fb->pixels));
     if (!fb->pixels) {
         fb->load_error = "out of memory";
     } else {
@@ -239,7 +239,8 @@ static void run_pixel_stage(Renderer *r)
     fb->dirty_y0 = y0;
     fb->dirty_y1 = y1;
 #ifdef CONFIG_SGX_VULKAN
-    if (r->job->gpu) {
+    /* the gpu's frame has one word per pixel, and games rarely draw to half floats */
+    if (r->job->gpu && fb->words != 2) {
         sgx_vk_stage_run(r, y0, y1);
         return;
     }
@@ -283,14 +284,16 @@ static void zls_load(Renderer *r)
     }
 }
 
-/* every render with a zls control word stores its depth, and its stencil with the stencil store bit; the
+/* every render with a zls control word stores its depth unless it is dropped, and its stencil with its store bit; the
  * padding is written too (the 545's stores fill it with the cleared depth) */
 static void zls_store(Renderer *r)
 {
     const SGXZls *z = &r->job->zls;
     uint32_t w = r->fb->width, h = r->fb->height, n = zls_padded_pixels(w, h);
 
-    if (!z->ctl || !z->depth || !render_isp_state(r)) {
+    bool stencil = z->stencil && (z->ctl & SGX_ZLS_STENCIL_STORE);
+
+    if (!z->ctl || !z->depth || (z->depth_dropped && !stencil) || !render_isp_state(r)) {
         return;
     }
     float *buf = malloc((size_t)n * sizeof(*buf));
@@ -299,11 +302,13 @@ static void zls_store(Renderer *r)
         note_error(r, "out of memory for the zls store");
         return;
     }
-    sgx_zls_tile_f32(r->depth, buf, w, h, z->bg_depth);
-    if (!sgx_mem_write(r->mem, z->depth, buf, (size_t)n * sizeof(*buf))) {
-        note_error(r, "zls depth at %#x not writable", z->depth);
+    if (!z->depth_dropped) {
+        sgx_zls_tile_f32(r->depth, buf, w, h, z->bg_depth);
+        if (!sgx_mem_write(r->mem, z->depth, buf, (size_t)n * sizeof(*buf))) {
+            note_error(r, "zls depth at %#x not writable", z->depth);
+        }
     }
-    if (z->stencil && (z->ctl & SGX_ZLS_STENCIL_STORE)) {
+    if (stencil) {
         uint8_t *sb = (uint8_t *)buf;
 
         sgx_zls_tile_u8(r->stencil, sb, w, h, 0);
@@ -419,7 +424,7 @@ bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats 
     uint32_t tw = sgx_job_width(job), th = sgx_job_height(job), down = sgx_job_downscale(job);
     TargetLoad load = { .job = job, .width = tw, .height = th };
     SGXFrame fb = { .width = sgx_job_frame_width(job), .height = sgx_job_frame_height(job), .load = load_target,
-                    .opaque = &load };
+                    .opaque = &load, .words = sgx_pbe_pixel_words(job->pbe[2]) };
     uint32_t *target = NULL;
     const char *err = NULL;
     bool ok = false;
@@ -434,6 +439,10 @@ bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats 
     *ended = false;
     err = sgx_pbe_decode(job->pbe, &layout);
     if (err) {
+        goto out;
+    }
+    if (down > 1 && fb.words == 2) {
+        err = "half float target smaller than its frame";
         goto out;
     }
     /* the tiles start as the target's previous contents, which partial draws rely on */
@@ -464,7 +473,7 @@ bool sgx_job_execute(const SGXRenderJob *job, const SGXMem *mem, SGXRenderStats 
     if (!err && !fb.pixels && !fb.drawn) {
         /* nothing was drawn, so nothing was loaded, but a target that is not there is still worth a report */
         fb.dirty_y0 = fb.dirty_y1 = 0;
-        uint32_t *row = malloc((size_t)tw * sizeof(*row));
+        uint32_t *row = malloc((size_t)tw * fb.words * sizeof(*row));
 
         err = row ? load_target(&load, row, 0, 1) : "out of memory";
         free(row);

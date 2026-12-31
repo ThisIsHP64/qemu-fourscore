@@ -400,6 +400,8 @@ static void shape_word2(uint32_t op, uint32_t *lo, uint32_t *hi)
     case 0x11:
     case 0x12:
     case 0x13:
+    case 0x18:
+    case 0x19:
         /* the c10 flag of each operand, whose alpha is in the register after it */
         *lo = set_bits(*lo, 27, 27, rnd());
         *lo = set_bits(*lo, 20, 20, rnd());
@@ -442,11 +444,15 @@ static void shape_word2(uint32_t op, uint32_t *lo, uint32_t *hi)
 
         *hi = set_bits(*hi, 20, 22, group);
         if ((group & 3) == 3) {
-            /* kill */
+            /* kill, and gl's discard */
             *hi = set_bits(*hi, 24, 26, 1);
             *hi = set_bits(*hi, 11, 19, 0);
-            *hi = set_bits(*hi, 2, 8, 0);
-            *lo = set_bits(*lo, 28, 31, 0xf);
+            if (rnd() % 2) {
+                *hi = set_bits(*hi, 2, 8, 0);
+                *lo = set_bits(*lo, 28, 31, 0xf);
+            } else {
+                *hi = set_bits(*hi, 3, 8, 4);
+            }
         } else if (group == 1) {
             *hi = set_bits(*hi, 19, 19, 0);
             *hi = set_bits(*hi, 24, 26, 2 + rnd() % 4);
@@ -512,7 +518,7 @@ static uint32_t gen_class2(bool quad)
 {
     static const uint32_t ops[] = { 0x00, 0x00, 0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x04, 0x05, 0x07, 0x07, 0x08,
                                     0x08, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
-                                    0x15, 0x1a, 0x1d, 0x1e, 0x1f, 0x1f };
+                                    0x15, 0x18, 0x19, 0x1a, 0x1d, 0x1e, 0x1f, 0x1f };
 
     if (quad && rnd() % 8 == 0) {
         return 0x1c;

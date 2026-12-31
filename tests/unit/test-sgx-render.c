@@ -388,6 +388,7 @@ typedef struct Synth {
     uint32_t heap_used, vdm_used;
     SGXZls job_zls;        /* the zls words syn_run gives its job; ctl 0 leaves zls off */
     uint32_t threads;      /* the job's host threads, 0 for syn_run's default of 2 */
+    uint32_t index_lead;   /* entries of another object in front of each draw's indices */
 } Synth;
 
 static bool syn_read(void *opaque, uint32_t dva, void *buf, size_t len)
@@ -524,7 +525,8 @@ static SynVertex syn_px(float px, float py, float z, uint32_t bgra)
 static void syn_draw(Synth *s, uint32_t prim, bool fan, const SynVertex *v, uint32_t n)
 {
     uint32_t *data = g_new(uint32_t, n * 8);
-    uint16_t *idx = g_new(uint16_t, n + 2);
+    uint32_t lead = s->index_lead;
+    uint16_t *idx = g_new0(uint16_t, lead + n + 2);
     uint32_t vb, ib, pds_at;
 
     for (uint32_t i = 0; i < n; i++) {
@@ -540,10 +542,10 @@ static void syn_draw(Synth *s, uint32_t prim, bool fan, const SynVertex *v, uint
 
             w[4 + c] = fbits((float)(v[i].bgra >> (8 * byte_of[c]) & 0xff) / 255.0f);
         }
-        idx[i] = (uint16_t)i;
+        idx[lead + i] = (uint16_t)i;
     }
     vb = syn_alloc(s, data, n * 32);
-    ib = syn_alloc(s, idx, (n + 2) * 2);
+    ib = syn_alloc(s, idx, (lead + n + 2) * 2) + lead * 2;
     /* the fixture's vertex pds with two 4 dword blocks at a 32 byte stride and the pass through task, which
      * is whole in one phase (the fixture's w1 0xb7 would start its colour shader as a second phase) */
     const uint32_t pds[] = { vb, 0x0003, vb + 16, 0x0403, (SYN_CODE - 0x94000000u) << 4 | 2, 0, 0, 0, 0x20, 0, 0, 0,
@@ -869,6 +871,31 @@ static void test_synth_strip_fan(void)
     g_assert_cmphex(AT(f, 300, 200), ==, SYN_CLEAR);
     g_free(f);
     syn_free(s);
+}
+
+/* 16 bit indices may start on either half of a word: one index too early, the rectangle loses a triangle */
+static void test_synth_index_start(void)
+{
+    for (uint32_t lead = 0; lead < 4; lead++) {
+        Synth *s = syn_new();
+        SGXRenderStats stats;
+        uint32_t *f;
+
+        s->index_lead = lead;
+        syn_state(s, Z_ALWAYS << 22, 0xf0, 0, 0);
+        syn_rect(s, 100, 100, 300, 300, 0.5f, RED);
+        f = syn_run(s, &stats);
+        g_assert_cmpuint(stats.prims, ==, 2);
+        for (int y = 90; y < 310; y++) {
+            for (int x = 90; x < 310; x++) {
+                bool in = x >= 100 && x < 300 && y >= 100 && y < 300;
+
+                g_assert_cmphex(AT(f, x, y), ==, in ? RED : SYN_CLEAR);
+            }
+        }
+        g_free(f);
+        syn_free(s);
+    }
 }
 
 /*
@@ -1300,7 +1327,7 @@ static void test_synth_zls_reload(void)
 
 /*
  * the sgx543's pixel inputs: draws built straight into the renderer, each showing one register its program was
- * given in a column of its own. that core's colour mask is always full, so the frame holds the register as it is
+ * given in a column of its own. with a full colour mask the frame holds the register as it is
  */
 #define IN_COL 8u
 #define IN_COLS 8u
@@ -1503,9 +1530,10 @@ static uint32_t in_at(const Inputs *in, uint32_t col)
 /* iterated colours keep x in the low channel, whatever their component count */
 static void test_543_iterated_c10(void)
 {
+    /* alpha is 191, whose two low bits end the first register */
     static const struct { uint32_t comps, reg, want; } cases[] = {
         { 1, 0, 64 }, { 2, 0, 64 | 128 << 10 }, { 3, 0, 64 | 128 << 10 | 255 << 20 },
-        { 4, 0, 64 | 128 << 10 | 255 << 20 }, { 4, 1, 191 },
+        { 4, 0, 64 | 128 << 10 | 255 << 20 | 3u << 30 }, { 4, 1, 191 >> 2 },
     };
     Inputs *in = in_new();
 
@@ -1515,6 +1543,54 @@ static void test_543_iterated_c10(void)
     in_run(in, 0);
     for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
         g_assert_cmphex(in_at(in, i), ==, cases[i].want);
+    }
+    in_free(in);
+}
+
+/* the sgx543 keeps its colour write mask in ispb b12-15, with the sgx535's order of bits to bytes */
+static void test_543_colour_mask(void)
+{
+    static const struct { uint32_t mask, want; } cases[] = {
+        { 0xf, 0x0ff20040 }, { 0xe, 0xfff20040 }, { 0x2, 0xff202040 }, { 0x1, 0x0f202020 },
+    };
+    Inputs *in = in_new();
+
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        in_iterate(in_draw(in, NULL, 0, 0), 1, 3, ITER_C10);
+        in->draws[i].isp[0][1] = in->draws[i].isp[1][1] = cases[i].mask << 12;
+    }
+    in_run(in, 0);
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_assert_cmphex(in_at(in, i), ==, cases[i].want);
+    }
+    in_free(in);
+}
+
+/* the sgx543's depth bias: units in ispb b16-20 and the slope factor after them. each column draws a slanted
+ * plane, then the same plane again with depth less and the bias, which shows when it was pulled nearer */
+static void test_543_depth_bias(void)
+{
+    static const struct { uint32_t field; bool pulled; } cases[] = {
+        { 0x10u << 16, true }, { 0x0fu << 16, false }, { 0x1fu << 21, true }, { 0x01u << 21, false },
+    };
+    Inputs *in = in_new();
+
+    for (uint32_t i = 0; i < 8; i++) {
+        in->verts[i].z = in->verts[i].x / IN_W * 0.5f + 0.25f;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        DrawState *first = &in->draws[2 * i], *second = first + 1;
+
+        in_iterate(in_draw(in, NULL, 0, 0), 1, 1, ITER_C10);
+        in_iterate(in_draw(in, NULL, 0, 0), 1, 2, ITER_C10);
+        memcpy(second->clip, first->clip, sizeof(second->clip));
+        first->isp[0][1] = first->isp[1][1] = 0xf000;
+        second->isp[0][0] = second->isp[1][0] = Z_LESS << 22;
+        second->isp[0][1] = second->isp[1][1] = 0xf000 | cases[i].field;
+    }
+    in_run(in, 0);
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        g_assert_cmphex(in_at(in, 2 * i), ==, cases[i].pulled ? (64 | 128 << 10) : 64);
     }
     in_free(in);
 }
@@ -1565,6 +1641,86 @@ static void test_543_sample_formats(void)
         }
         in_free(in);
     }
+}
+
+/* float textures of one and two channels, and an rgb one without its alpha, each followed by another input */
+static void test_543_float_samples(void)
+{
+    static const uint32_t f32[4] = { 1u << 12, 0x12u << 24, IN_TEX + 0x200, 0 };
+    static const uint32_t f32x2[4] = { 1u << 12, 0x1eu << 24, IN_TEX + 0x200, 0 };
+    static const uint32_t f16[4] = { 1u << 12, 0x0bu << 24, IN_TEX + 0x210, 0 };
+    static const uint32_t f16x2[4] = { 1u << 12, 0x11u << 24, IN_TEX + 0x210, 0 };
+    static const uint32_t rgb[4] = { 1u << 12, 0x1bu << 24, IN_TEX + 0x210, 4u << 28 | 1u << 31 };
+    static const uint32_t stored[6] = { 0x3fc00000, 0x40200000, 0, 0, 0x41003e00, 0x00004200 };
+    static const struct { const uint32_t *tex; uint32_t format, regs, reg, want; } cases[2][IN_COLS] = {
+        {
+            { f32, PDS_SAMPLE_F32, 1, 0, 0x3fc00000 }, { f32, PDS_SAMPLE_F32, 1, 1, 0x3e800000 },
+            { f32, PDS_SAMPLE_F32, 2, 1, 0 }, { f32, PDS_SAMPLE_NATIVE, 2, 2, 0x3e800000 },
+            { f32x2, PDS_SAMPLE_F32, 2, 1, 0x40200000 }, { f32x2, PDS_SAMPLE_F32, 0, 2, 0x3e800000 },
+            { f32x2, PDS_SAMPLE_NATIVE, 2, 1, 0x40200000 }, { f32, PDS_SAMPLE_NATIVE, 1, 0, 0x3fc00000 },
+        }, {
+            { f16, PDS_SAMPLE_F16, 1, 0, 0x00003e00 }, { f16, PDS_SAMPLE_F32, 1, 1, 0x3e800000 },
+            { f16x2, PDS_SAMPLE_F16, 1, 0, 0x41003e00 }, { f16x2, PDS_SAMPLE_F16, 1, 1, 0x3e800000 },
+            { f16x2, PDS_SAMPLE_F32, 2, 1, 0x40200000 }, { f16x2, PDS_SAMPLE_F32, 2, 2, 0x3e800000 },
+            { rgb, PDS_SAMPLE_F32, 3, 2, 0x40400000 }, { rgb, PDS_SAMPLE_F32, 3, 3, 0x3e800000 },
+        },
+    };
+
+    for (size_t s = 0; s < ARRAY_SIZE(cases); s++) {
+        Inputs *in = in_new();
+
+        memcpy(in->mem + IN_TEX + 0x200, stored, sizeof(stored));
+        for (uint32_t i = 0; i < IN_COLS; i++) {
+            PixelProgram *p = in_draw(in, NULL, 0, cases[s][i].reg);
+
+            in_sample(in, p, cases[s][i].tex, cases[s][i].format);
+            p->ent[p->nent - 1].regs = cases[s][i].regs;
+            in_iterate(p, 1, 1, ITER_F32);
+        }
+        in_run(in, 0);
+        for (uint32_t i = 0; i < IN_COLS; i++) {
+            g_test_message("set %zu column %u", s, i);
+            g_assert_cmphex(in_at(in, i), ==, cases[s][i].want);
+        }
+        in_free(in);
+    }
+}
+
+/* a frame of half floats has two words a pixel, and a mask covers half a word a channel */
+static void test_543_half_float_frame(void)
+{
+    static const struct { uint32_t mask, want[2]; } cases[] = {
+        { 0xf, { 0x3e800000, 0x3f000000 } }, { 0x2, { 0x20200000, 0x40404040 } },
+        { 0xc, { 0x3e802020, 0x40400000 } }, { 0x1, { 0x20202020, 0x3f004040 } },
+    };
+    const uint64_t second = 0x50810009a0200080ull;  /* mov o1, pa1 */
+    Inputs *in = in_new();
+    const uint32_t pixels = IN_W * IN_H;
+
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        in_iterate(in_draw(in, &second, 1, 0), 1, 2, ITER_F32);
+        in->draws[i].isp[0][1] = in->draws[i].isp[1][1] = cases[i].mask << 12;
+    }
+    in_reset(in);
+    g_free(in->fb.pixels);
+    in->fb.pixels = g_new(uint32_t, pixels * 2);
+    in->fb.words = 2;
+    for (uint32_t i = 0; i < pixels; i++) {
+        in->fb.pixels[2 * i] = 0x20202020;
+        in->fb.pixels[2 * i + 1] = 0x40404040;
+    }
+    render_cpu_setups(&in->r, NULL, 0, 0, IN_H);
+    g_assert_cmpuint(in->stats.skipped_draws, ==, 0);
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        const uint32_t *px = &in->fb.pixels[2 * (IN_W + i * IN_COL + 1)];
+
+        g_test_message("mask %#x", cases[i].mask);
+        g_assert_cmphex(px[0], ==, cases[i].want[0]);
+        g_assert_cmphex(px[1], ==, cases[i].want[1]);
+    }
+    /* past the last draw nothing changed */
+    g_assert_cmphex(in->fb.pixels[2 * (IN_W + ARRAY_SIZE(cases) * IN_COL + 1)], ==, 0x20202020);
+    in_free(in);
 }
 
 /* smp pa[dst], coordinate pa0 and pa1, texture words sa[sa]; conv 0 the texel's format, 2 half floats, 3 floats */
@@ -1823,6 +1979,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/synth/cull", test_synth_cull);
     g_test_add_func("/sgx/render/synth/colour-mask", test_synth_colour_mask);
     g_test_add_func("/sgx/render/synth/strip-fan", test_synth_strip_fan);
+    g_test_add_func("/sgx/render/synth/index-start", test_synth_index_start);
     g_test_add_func("/sgx/render/synth/parallel-vertices", test_synth_parallel_vertices);
     g_test_add_func("/sgx/render/synth/lines-points", test_synth_lines_points);
     g_test_add_func("/sgx/render/synth/clipping", test_synth_clipping);
@@ -1838,7 +1995,11 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/render/543/iterated-c10", test_543_iterated_c10);
     g_test_add_func("/sgx/render/543/sample-formats", test_543_sample_formats);
     g_test_add_func("/sgx/render/543/dependent-samples", test_543_dependent_samples);
+    g_test_add_func("/sgx/render/543/float-samples", test_543_float_samples);
     g_test_add_func("/sgx/render/543/refused-samples", test_543_refused_samples);
+    g_test_add_func("/sgx/render/543/colour-mask", test_543_colour_mask);
+    g_test_add_func("/sgx/render/543/half-float-frame", test_543_half_float_frame);
+    g_test_add_func("/sgx/render/543/depth-bias", test_543_depth_bias);
     status = g_test_run();
 #ifdef SGX_TEST_GPU
     sgx_vk_pixel_free(gpu);

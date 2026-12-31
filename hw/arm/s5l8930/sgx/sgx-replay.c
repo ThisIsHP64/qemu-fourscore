@@ -144,16 +144,18 @@ static bool load_job(const char *path, Job *j, bool keep_pristine)
     }
     /* version 1: vdm start; 2 adds the 3d command block; 3 starts with the kind and, for a transfer, gives the
      * packet in place of the vdm start (the replay then decodes the transfer itself), and ends the header with
-     * the ten bif tiling registers. older files get the ranges iOS 5 programs. 4 is a render of the sgx543: its
-     * packet, the 16 code base registers, the bif tiling registers, and the replay reads the packet itself */
+     * the ten bif tiling registers. older files get the ranges iOS 5 programs. 4 is a render of the sgx543, 5 a
+     * transfer: the packet, the 16 code base registers, the bif tiling registers, and the replay reads the packet
+     * itself */
     job->bif[1] = SGX_BIF_IOS5_TILE1;
     job->bif[2] = SGX_BIF_IOS5_TILE2;
-    if (fread(head, 4, 2, f) != 2 || head[0] != MAGIC || head[1] < 1 || head[1] > 4) {
+    if (fread(head, 4, 2, f) != 2 || head[0] != MAGIC || head[1] < 1 || head[1] > 5) {
         fprintf(stderr, "%s: not a job file\n", path);
         fclose(f);
         return false;
     }
-    sgx543 = head[1] == 4;
+    sgx543 = head[1] >= 4;
+    j->kind = head[1] == 5 ? SGX_JOB_TRANSFER : SGX_JOB_RENDER;
     if (sgx543) {
         if (fread(&word_a, 4, 1, f) != 1 || fread(job->code_base, 4, SGX_CODE_BASES, f) != SGX_CODE_BASES ||
             fread(bif, 4, SGX_BIF_TILES, f) != SGX_BIF_TILES || fread(&n, 4, 1, f) != 1) {
@@ -206,7 +208,8 @@ static bool load_job(const char *path, Job *j, bool keep_pristine)
         const char *why;
 
         memcpy(regs, job->code_base, sizeof(regs));
-        if (!sgx543_job_from_packet(&j->mem, word_a, regs, job, &why)) {
+        if (!(j->kind == SGX_JOB_TRANSFER ? sgx543_job_from_transfer : sgx543_job_from_packet)(&j->mem, word_a, regs, job,
+                                                                                                &why)) {
             fprintf(stderr, "%s: packet %#x: %s\n", path, word_a, why);
             return false;
         }
@@ -248,7 +251,7 @@ static bool run_job(Job *j, SGXVkPixel *gpu, Run *run)
     j->job.gpu = gpu;
     j->job.texstore = texstore;
     run->stored = sgx_job_execute(&j->job, &j->mem, &run->stats, &run->ended, &run->why);
-    run->back = malloc((size_t)width * height * 4);
+    run->back = malloc((size_t)width * height * 4 * sgx_pbe_pixel_words(j->job.pbe[2]));
     if (!run->back) {
         return false;
     }
@@ -264,7 +267,7 @@ static bool run_job(Job *j, SGXVkPixel *gpu, Run *run)
     if (!sgx_pbe_surface_load(sgx_bif_mem_init(&bif_mem, &j->mem, j->job.bif), j->job.pbe, width, height, 0,
                               height, run->back, &why)) {
         fprintf(stderr, "target %#x: %s, writing magenta\n", j->job.pbe[3], why);
-        for (size_t i = 0; i < (size_t)width * height; i++) {
+        for (size_t i = 0; i < (size_t)width * height * sgx_pbe_pixel_words(j->job.pbe[2]); i++) {
             run->back[i] = 0xffff00ff;
         }
     }
@@ -294,6 +297,21 @@ static void print_time(const char *label, const SGXRenderStats *st)
         fprintf(stderr, "time%s%s gpu stage: plan %llu us, save %llu us, staging copies %llu us, batch wait %llu us\n",
                 *label ? " " : "", label, (unsigned long long)st->plan_us, (unsigned long long)st->save_us,
                 (unsigned long long)st->copy_us, (unsigned long long)st->wait_us);
+    }
+}
+
+/* a frame of half floats as bytes for the picture, clamped to 0 to 1 */
+static void halves_to_bytes(uint32_t *px, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint32_t v = 0;
+
+        for (uint32_t c = 0; c < 4; c++) {
+            float f = usse_f16_to_f32(px[2 * i + c / 2] >> (16 * (c & 1)) & 0xffff);
+
+            v |= (uint32_t)((f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f) * 255.0f + 0.5f) << (8 * c);
+        }
+        px[i] = v;
     }
 }
 
@@ -489,6 +507,9 @@ int main(int argc, char **argv)
             if (timing) {
                 print_time("", &run.stats);
             }
+            if (sgx_pbe_pixel_words(j.job.pbe[2]) == 2) {
+                halves_to_bytes(run.back, (size_t)sgx_job_width(&j.job) * sgx_job_height(&j.job));
+            }
             if (!write_ppm(argv[first + 1], run.back, sgx_job_width(&j.job), sgx_job_height(&j.job),
                            j.job.core == SGX_CORE_543)) {
                 status = 1;
@@ -520,7 +541,8 @@ int main(int argc, char **argv)
                 free_job(&j);
                 continue;
             }
-            size_t n = (size_t)sgx_job_width(&j.job) * sgx_job_height(&j.job), bad = 0, bytes = 0;
+            size_t n = (size_t)sgx_job_width(&j.job) * sgx_job_height(&j.job) * sgx_pbe_pixel_words(j.job.pbe[2]);
+            size_t bad = 0, bytes = 0;
             uint32_t worst = 0;
 
             for (size_t k = 0; k < (size_t)j.pages.count * PAGE; k++) {

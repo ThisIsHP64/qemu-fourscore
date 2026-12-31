@@ -608,10 +608,12 @@ static bool emit_point(Renderer *r, uint32_t draw, uint32_t v)
 static bool read_indices(Renderer *r, const uint32_t w[6], uint32_t count, uint32_t *indices)
 {
     uint32_t isize = w[2] >> 24 & 1 ? 4 : 2;
+    /* a list may start at any index, so 16 bit indices are only 2 byte aligned */
+    uint32_t addr = w[1] & ~(isize - 1);
     uint8_t *raw = malloc((size_t)count * isize);
 
-    if (!raw || !sgx_mem_read(r->mem, w[1] & ~3u, raw, (size_t)count * isize)) {
-        note_error(r, "index buffer at %#x unreadable", w[1] & ~3u);
+    if (!raw || !sgx_mem_read(r->mem, addr, raw, (size_t)count * isize)) {
+        note_error(r, "index buffer at %#x unreadable", addr);
         free(raw);
         return false;
     }

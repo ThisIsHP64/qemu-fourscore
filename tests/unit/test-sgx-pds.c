@@ -66,6 +66,38 @@ static void test_vertex_fetch(void)
     g_assert_cmphex(res.ev[2].w[0], ==, 0x00005903);
 }
 
+/* a game's skinned mesh: texture coordinates 8 bytes apart, positions and normals 24, one stride to a word */
+static void test_543_two_strides(void)
+{
+    static const uint32_t program[] = {
+        0x9a375000, 0x00000001, 0x00000008, 0x00000018, 0x992f000c, 0x00000402, 0x00000000, 0x00000000,
+        0x992f0000, 0x00000802, 0x00000000, 0x00000000, 0x00005e08, 0x00000000, 0x00000000, 0x00000000,
+        0x67800072, 0x2f0191a3, 0x67800272, 0x2f0591a3, 0x2f0991a3, 0x030c11a5, 0xaf000000,
+    };
+    uint32_t image[64] = { 0 };
+    SGXMem mem = { .opaque = image, .read = mem_read };
+    PDSResult res;
+
+    memcpy(image, program, sizeof(program));
+    g_assert_true(pds_run(&mem, SGX_CORE_543, PDS_BASE, 16, 5, 0, &res));
+    g_assert_cmpuint(res.count, ==, 4);
+    g_assert_cmphex(res.ev[0].w[2], ==, 5 * 8);
+    g_assert_cmphex(res.ev[1].w[0], ==, 0x992f000c);
+    g_assert_cmphex(res.ev[1].w[2], ==, 5 * 24);
+    g_assert_cmphex(res.ev[2].w[2], ==, 5 * 24);
+
+    /* the third stride, as with three or more buffers: ds1 word 2 follows the second pair of ds0 words */
+    image[6] = 36;
+    image[18] = 0x67800472;
+    g_assert_true(pds_run(&mem, SGX_CORE_543, PDS_BASE, 16, 5, 0, &res));
+    g_assert_cmphex(res.ev[0].w[2], ==, 5 * 8);
+    g_assert_cmphex(res.ev[1].w[2], ==, 5 * 36);
+
+    /* ds1 word 8 would be behind the 16 words of data */
+    image[18] = 0x67801072;
+    g_assert_false(pds_run(&mem, SGX_CORE_543, PDS_BASE, 16, 5, 0, &res));
+}
+
 static void test_unreadable_program(void)
 {
     SGXMem mem = { .read = mem_read };
@@ -148,5 +180,6 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/pds/543-sample-formats", test_543_sample_formats);
     g_test_add_func("/sgx/pds/543-texture-order", test_543_texture_order);
     g_test_add_func("/sgx/pds/543-unknown-selector", test_543_unknown_selector);
+    g_test_add_func("/sgx/pds/543-two-strides", test_543_two_strides);
     return g_test_run();
 }

@@ -207,6 +207,8 @@ bool xfer_objects(Renderer *r);
 /* tsp.c */
 void tsp_resolve(Renderer *r, DrawState *ds);
 bool tsp_draw_shades(const DrawState *ds);
+/* the registers a sample fills, 0 when its format is not modelled. its texture is decoded */
+uint32_t tsp_sample_regs(const TspEntry *e, SGXCore core);
 void tsp_layout(const TaState *ta, OutputLayout *out);
 /*
  * a primitive ready to rasterise: wound clockwise in memory, its edge functions, depth bias and the box of

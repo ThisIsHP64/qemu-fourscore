@@ -166,10 +166,14 @@ void tsp_iterate(uint src, uint comps, uint fmt, bool is_flat, bool sprite, uint
 //@543
         /* x is in the low channel: this core keeps the order and its pbe swaps */
         tsp_put(reg, tsp_c10(val[0]) | (comps > 1u ? tsp_c10(val[1]) << 10 : 0u) |
-                     (comps > 2u ? tsp_c10(val[2]) << 20 : 0u));
+                     (comps > 2u ? tsp_c10(val[2]) << 20 : 0u) | (comps > 3u ? tsp_c10(val[3]) << 30 : 0u));
 //@end
         if (comps >= 4u) {
+//@535
             tsp_put(reg + 1u, tsp_c10(val[3]));
+//@543
+            tsp_put(reg + 1u, tsp_c10(val[3]) >> 2);
+//@end
         }
         return;
     case ITER_F16:
@@ -196,8 +200,9 @@ void tsp_iterate(uint src, uint comps, uint fmt, bool is_flat, bool sprite, uint
 //@535
 void tsp_sample_entry(uint entry, uint coord_set, uint ccomps, bool projected, uint dim, uint reg)
 //@543
-/* format: 0 the texel's own, in one register, 2 four half floats in two, 3 four floats */
-void tsp_sample_entry(uint entry, uint coord_set, uint ccomps, bool projected, uint dim, uint format, uint reg)
+/* format: 0 the texel's own, 2 half floats, 3 floats, in regs registers */
+void tsp_sample_entry(uint entry, uint coord_set, uint ccomps, bool projected, uint dim, uint format, uint regs,
+                      uint reg)
 //@end
 {
     bool sprite = tsp_sprite_set0 && coord_set == 0u;
@@ -239,13 +244,13 @@ void tsp_sample_entry(uint entry, uint coord_set, uint ccomps, bool projected, u
         return;
     }
     if (format == 2u) {
-        for (uint k = 0u; k < 2u; k++) {
+        for (uint k = 0u; k < regs; k++) {
             tsp_put(reg + k, usse_f32_to_f16(uintBitsToFloat(res[2u * k]), true) |
                              usse_f32_to_f16(uintBitsToFloat(res[2u * k + 1u]), true) << 16);
         }
         return;
     }
-    for (uint k = 0u; k < (format == 3u ? 4u : 1u); k++) {
+    for (uint k = 0u; k < regs; k++) {
         tsp_put(reg + k, res[k]);
     }
 //@end

@@ -142,8 +142,9 @@ static const SGX543Layout sgx543_layouts[] = {
 /* the driver splits some renders into several packets and gives each the stamp of the whole */
 #define RENDER_FLAG_LAST        (1u << 1)
 
-/* the largest frame the renderer accepts (the panel is 640 x 1136) and how many failures are logged */
-#define SGX_RENDER_MAX_DIM      2048u
+/* the largest frame the renderer accepts (the panel at 4x multisampling is 1280 x 2272) and how many failures are
+ * logged */
+#define SGX_RENDER_MAX_DIM      4096u
 #define SGX_RENDER_LOG_LIMIT    8
 
 /* host cpus a render leaves alone: two application cores, their helper cores, and the main loop with the sound */
@@ -321,7 +322,7 @@ static uint32_t sgx_default_threads(void)
 }
 
 /*
- * draws a render into its target surface. the job completes either way: a packet that cannot be drawn only costs
+ * draws a render or a transfer into its target surface. the job completes either way: a packet that cannot be drawn only costs
  * the picture, never the guest's stamps
  */
 static void sgx_render_packet(S5L8950SGXState *s, const SGX543Channel *ch, uint32_t packet)
@@ -339,7 +340,8 @@ static void sgx_render_packet(S5L8950SGXState *s, const SGX543Channel *ch, uint3
     for (int i = 0; i < SGX_CODE_BASES; i++) {
         bases[i] = qatomic_read(sgx_core0(s, SGX_USE_CODE_BASE0 + 4 * i));
     }
-    if (!sgx543_job_from_packet(&mem, packet, bases, &job, &why)) {
+    if (!(ch->kind == SGX543_TRANSFER ? sgx543_job_from_transfer : sgx543_job_from_packet)(&mem, packet, bases, &job,
+                                                                                            &why)) {
         sgx_render_failed(s, why);
         return;
     }
@@ -378,6 +380,9 @@ static bool sgx_run_packet(S5L8950SGXState *s, const SGX543Channel *ch, const SG
     if (ch->kind == SGX543_TRANSFER) {
         s->transfers++;
         sgx_capture_packet(s, ch, packet, size);
+        if (s->render) {
+            sgx_render_packet(s, ch, packet);
+        }
         sgx_write_stamp(s, ch->pd, packet + layout->stamp, layout->name);
         return true;
     }

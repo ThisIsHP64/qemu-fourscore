@@ -37,14 +37,16 @@ enum {
     SGX_PBE_ARGB1555 = 0x4,
     SGX_PBE_ARGB4444 = 0x5,
     SGX_PBE_RAW32 = 0xb,      /* float and half float chunks: the fragment's dword is stored as it is */
+    SGX_PBE_F16X4 = 0x10,     /* sgx543: four half floats, from SGX_PBE_HALVES and not a value of the field */
 };
 
 /*
  * word 2 bits no driver sets, for the converted words of an sgx543: its frame has red in byte 0, and memory has blue
- * there when its b20 is set
+ * there when its b20 is set. halves: the frame has two words a pixel, red and green in the first
  */
 #define SGX_PBE_FRAME_RGBA 0x1u
 #define SGX_PBE_MEMORY_BGRA 0x2u
+#define SGX_PBE_HALVES 0x4u
 
 /* tiled is the layout a linear target takes in a bif tiled range, for callers that see memory raw */
 enum { SGX_PBE_LINEAR = 0, SGX_PBE_BLOCKED = 1, SGX_PBE_TWIDDLED = 2, SGX_PBE_TILED = 3 };
@@ -98,6 +100,12 @@ static inline uint32_t sgx_pbe_format(uint32_t word2)
 static inline bool sgx_pbe_swaps_rb(uint32_t word2)
 {
     return sgx_pbe_format(word2) == SGX_PBE_RGBA8888;
+}
+
+/* the words of one pixel of the frame */
+static inline uint32_t sgx_pbe_pixel_words(uint32_t word2)
+{
+    return word2 & SGX_PBE_HALVES ? 2 : 1;
 }
 
 static inline uint32_t sgx_pbe_pitch(uint32_t word2)

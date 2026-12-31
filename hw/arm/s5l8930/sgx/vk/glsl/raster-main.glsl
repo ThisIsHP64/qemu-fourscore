@@ -38,11 +38,14 @@ uint stencil_op(uint s, uint op, uint ref, uint write_mask)
     return ((s & ~write_mask) | (v & write_mask)) & 0xffu;
 }
 
-//@535
-/* isp.c colour_mask: the bgra bytes ispb lets through */
+/* isp.c colour_mask: the bytes ispb lets through */
 uint colour_mask(uint ispa, uint ispb)
 {
+//@535
     uint m = ispb >> 4 & 0xfu;
+//@543
+    uint m = ispb >> 12 & 0xfu;
+//@end
 
     if (m == 0u && (ispa >> 21 & 1u) == 0u) {
         m = 0xfu;
@@ -51,7 +54,6 @@ uint colour_mask(uint ispa, uint ispb)
            ((m & 1u) != 0u ? 0xff000000u : 0u);
 }
 
-//@end
 void main()
 {
     uint t = pc.tiles + 3u * (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x);
@@ -177,11 +179,7 @@ void main()
                 depth[pix] = floatBitsToUint(z);
             }
             if (colour) {
-//@535
                 uint wmask = colour_mask(ispa, ispb);
-//@543
-                uint wmask = 0xffffffffu;
-//@end
 
                 frame[pix] = (frame[pix] & ~wmask) | (o0 & wmask);
                 written++;

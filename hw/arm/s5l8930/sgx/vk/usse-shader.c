@@ -199,6 +199,10 @@ static void cover_insn2(uint64_t w, uint32_t *top, bool *dynamic, bool *memory)
             cover2(usse2_src0(LO_BITS(w, 14, 20), H1(w, 2), dext, true, 8, VF_F32), 2, top, dynamic);
             cover2(usse2_src12(LO_BITS(w, 7, 13), bank1, ext1, true, 8, VF_F32), 2, top, dynamic);
             cover2(usse2_src12(LO_BITS(w, 0, 6), bank2, ext2, true, 8, VF_F32), 2, top, dynamic);
+        } else if ((group & 3) == 3) {
+            cover_scalar2(dst, 1, top, dynamic);  /* atst8 */
+            cover_scalar2(src1, 1, top, dynamic);
+            cover_scalar2(usse_decode_src0(w, -1), 1, top, dynamic);
         }
         return;
     }
@@ -316,7 +320,7 @@ static const char *class_call(bool usse2, uint32_t op, char *buf, size_t len, co
             snprintf(buf, len, "usse2_exec_vtst(%s, %s);", w, op == 0x0f ? "true" : "false");
             return buf;
         }
-        if (op == 0x0e || op == 0x18 || op == 0x19 || op == 0x1b) {
+        if (op == 0x0e || op == 0x1b) {
             snprintf(buf, len, "usse_fail(USSE_ERR_UNSUPPORTED);");
             return buf;
         }

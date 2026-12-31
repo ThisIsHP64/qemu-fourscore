@@ -70,14 +70,17 @@ static void stencil_op(uint8_t *s, uint32_t op, uint32_t ref, uint32_t write_mas
     *s = (uint8_t)((*s & ~write_mask) | (v & write_mask));
 }
 
-/* the bgra bytes ispb's colour mask lets through */
-static uint32_t colour_mask(uint32_t ispa, uint32_t ispb)
+/* the bytes ispb's colour mask lets through, and half the bits of a pixel of half floats: the field is at b4 on the
+ * sgx535 and b12 on the sgx543 */
+static uint32_t colour_mask(uint32_t core, uint32_t ispa, uint32_t ispb, uint32_t half[2])
 {
-    uint32_t m = ispb >> 4 & 0xf;
+    uint32_t m = ispb >> (core == SGX_CORE_543 ? 12 : 4) & 0xf;
 
     if (!m && !(ispa >> 21 & 1)) {
         m = 0xf;  /* a mask of 0 always comes with ispa b21; without it the state never set ispb */
     }
+    half[0] = (m & 2 ? 0xffffu : 0) | (m & 4 ? 0xffff0000u : 0);
+    half[1] = (m & 8 ? 0xffffu : 0) | (m & 1 ? 0xffff0000u : 0);
     return (m & 2 ? 0xffu : 0) | (m & 4 ? 0xff00u : 0) | (m & 8 ? 0xff0000u : 0) | (m & 1 ? 0xff000000u : 0);
 }
 
@@ -91,10 +94,11 @@ static int sext5(uint32_t v)
 }
 
 /* gl's polygon offset for a triangle: factor times the larger depth slope plus units of the depth step. the
- * edge coefficients count 1/256 pixel steps, so the slope per pixel is SUBPIXEL times theirs */
-static float depth_bias(uint32_t ispb, const int32_t ea[3], const int32_t eb[3], const double z[3], int64_t area)
+ * edge coefficients count 1/256 pixel steps, so the slope per pixel is SUBPIXEL times theirs. the fields are one
+ * bit higher on the sgx543 */
+static float depth_bias(uint32_t core, uint32_t ispb, const int32_t ea[3], const int32_t eb[3], const double z[3], int64_t area)
 {
-    int units = sext5(ispb >> 15), factor = sext5(ispb >> 20);
+    int at = core == SGX_CORE_543 ? 16 : 15, units = sext5(ispb >> at), factor = sext5(ispb >> (at + 5));
     double dzdx, dzdy;
 
     if (!units && !factor) {
@@ -201,7 +205,7 @@ bool isp_setup(const Renderer *r, const Prim *prim, PrimSetup *ps)
         /* polygon offset applies to filled triangles only, not to expanded lines and points */
         const double zs[3] = { v0->z, v1->z, v2->z };
 
-        ps->bias = depth_bias(ds->isp[ps->group][1], ps->ea, ps->eb, zs, area);
+        ps->bias = depth_bias(r->job->core, ds->isp[ps->group][1], ps->ea, ps->eb, zs, area);
     }
     return true;
 }
@@ -234,7 +238,7 @@ void isp_raster_setup(Renderer *r, const PrimSetup *ps, int row0, int row1, uint
     uint32_t s_wmask = ispc & 0xff, s_cmask = ispc >> 8 & 0xff, s_func = ispc >> 25 & 7;
     bool can_kill = ds->pass == PASS_DISCARD || ds->pass == PASS_PUNCH || ds->pass == PASS_DEPTH_ONLY;
     bool colour = ds->pass != PASS_DEPTH_ONLY && !(ispa >> 21 & 1);
-    uint32_t wmask = r->job->core == SGX_CORE_543 ? UINT32_MAX : colour_mask(ispa, ispb);
+    uint32_t words = r->fb->words == 2 ? 2 : 1, hmask[2], wmask = colour_mask(r->job->core, ispa, ispb, hmask);
     bool shade = ds->pass != PASS_VIEWPORT && (colour || can_kill);
 
     if (y0 >= y1) {
@@ -317,7 +321,8 @@ void isp_raster_setup(Renderer *r, const PrimSetup *ps, int row0, int row1, uint
                         memcpy(st[l].sa, ds->pix.sa, sizeof(st[l].sa));
                     }
                     if (x < (int)width && y < (int)r->fb->height) {
-                        st[l].o[0] = r->fb->pixels[(size_t)y * width + (size_t)x];
+                        memcpy(st[l].o, &r->fb->pixels[((size_t)y * width + (size_t)x) * words],
+                               words * sizeof(st[l].o[0]));
                     }
                 }
                 for (uint32_t l = 0; l < USSE_QUAD; l++) {
@@ -352,9 +357,14 @@ void isp_raster_setup(Renderer *r, const PrimSetup *ps, int row0, int row1, uint
                     r->depth[pix] = z[l];
                 }
                 if (colour) {
-                    uint32_t *dst = &r->fb->pixels[pix];
+                    uint32_t *dst = &r->fb->pixels[pix * words];
 
-                    *dst = (*dst & ~wmask) | (st[l].o[0] & wmask);
+                    if (words == 2) {
+                        dst[0] = (dst[0] & ~hmask[0]) | (st[l].o[0] & hmask[0]);
+                        dst[1] = (dst[1] & ~hmask[1]) | (st[l].o[1] & hmask[1]);
+                    } else {
+                        *dst = (*dst & ~wmask) | (st[l].o[0] & wmask);
+                    }
                     (*pixels)++;
                 }
             }

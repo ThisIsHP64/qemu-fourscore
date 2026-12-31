@@ -57,6 +57,12 @@ static inline int32_t sign_extend_bits(uint32_t v, int bits)
     return (int32_t)(v << (32 - bits)) >> (32 - bits);
 }
 
+/* alpha of a c10 colour in a usse2 register pair: its two low bits end the first register, the rest is in the next */
+static inline uint32_t usse2_c10_alpha_join(uint32_t rgb, uint32_t next)
+{
+    return rgb >> 30 | (next & 0xff) << 2;
+}
+
 /* f32 the way the alu reads it: denormals are zero (ISA.md movc, f32) */
 static inline float read_f32(uint32_t v)
 {

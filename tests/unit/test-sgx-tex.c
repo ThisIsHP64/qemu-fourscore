@@ -209,6 +209,71 @@ static void test_543_half_float(void)
     sgx_tex_cache_free(&c);
 }
 
+/* one and two channel floats, as planes of the test app's textures: how many registers they give in each form */
+static void test_543_float_channels(void)
+{
+    static const struct { uint32_t format, bits, chans; } formats[] = {
+        { 0x0b, 16, 1 }, { 0x11, 16, 2 }, { 0x12, 32, 1 }, { 0x1e, 32, 2 },
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(formats); i++) {
+        uint32_t w[4] = { 0x03fe0090, formats[i].format << 24 | 1u << 16, BASE, 1u << 31 }, out[4], count;
+        USSESampleRequest req = { .dim = 2, .coord = { 0.75f, 0.5f }, .channels = true };
+        SGXTexCache c;
+        const SGXTexture *t;
+        char err[96] = "";
+        uint32_t ch = formats[i].chans;
+
+        g_test_message("format %#x", formats[i].format);
+        memset(texmem, 0, SIZE);
+        for (uint32_t k = 0; k < 2 * ch; k++) {
+            static const uint32_t whole[4] = { 0x3f800000, 0x40000000, 0x40400000, 0x7f800000 };
+            static const uint16_t half[4] = { 0x3c00, 0x4000, 0x4200, 0x7c00 };
+
+            if (formats[i].bits == 32) {
+                put32(4 * k, whole[k + 4 - 2 * ch]);
+            } else {
+                put16(2 * k, half[k + 4 - 2 * ch]);
+            }
+        }
+        sgx_tex_cache_init(&c, &mem, SGX_CORE_543, NULL);
+        t = sgx_tex_get(&c, w, err, sizeof(err));
+        g_assert_nonnull(t);
+        g_assert_true(sgx_tex_sample(t, &req, out, &count));
+        g_assert_cmpuint(count, ==, ch);
+        g_assert_cmphex(out[ch - 1], ==, 0x7f800000);  /* an infinite texel stays one */
+        if (ch == 2) {
+            g_assert_cmphex(out[0], ==, 0x40400000);
+        }
+        req.channels = false;
+        if (formats[i].bits == 16) {
+            g_assert_false(sgx_tex_sample(t, &req, out, &count));
+        } else {
+            g_assert_true(sgx_tex_sample(t, &req, out, &count));
+            g_assert_cmpuint(count, ==, ch);
+            g_assert_cmphex(out[ch - 1], ==, 0x7f800000);
+        }
+        sgx_tex_cache_free(&c);
+    }
+}
+
+/* packed 4:2:2 rows of 16 bytes: cr in red, y in green and cb in blue. an odd width still stores whole pairs */
+static void test_543_yuv(void)
+{
+    uint32_t w[4] = { 0x80000690, 0xd2002000, BASE, 1u << 28 };
+
+    memset(texmem, 0, SIZE);
+    put32(0, 0x80c07040);
+    put32(4, 0x91d08141);
+    g_assert_cmphex(sample2d_543(w, 0.5f / 3, 0.5f), ==, 0xff4070c0);
+    g_assert_cmphex(sample2d_543(w, 1.5f / 3, 0.5f), ==, 0xff4080c0);
+    g_assert_cmphex(sample2d_543(w, 2.5f / 3, 0.5f), ==, 0xff4181d0);
+    w[3] = 3u << 28;
+    put32(0, 0xc0804070);
+    g_assert_cmphex(sample2d_543(w, 0.5f / 3, 0.5f), ==, 0xff4070c0);
+    g_assert_cmphex(sample2d_543(w, 1.5f / 3, 0.5f), ==, 0xff4080c0);
+}
+
 /* many large textures over the same few pages must not decode to more memory than the budget */
 static void test_543_budget(void)
 {
@@ -233,6 +298,9 @@ static void test_543_unmodelled(void)
         { 0x07fe0e06, T1_543(0x0c, 6, 1, 1), BASE, 0 },       /* the widest stride the words can say */
         { 0, T1_543(0x0c, 6, 64, 1), BASE, 0 },               /* a stride shorter than a row */
         { 0, T1_543(0x05, 3, 1, 1), BASE, 0 },                /* 565 with an alpha channel */
+        { 0, T1_543(0x12, 3, 1, 1), BASE, 1u << 28 },         /* a float with a swizzle */
+        { 1u << 31, T1_543(0x12, 3, 2, 1), BASE, 1u << 28 },  /* 4:2:2 that is not in strided rows */
+        { 1u << 31, T1_543(0x12, 6, 2, 1), BASE, 0 },         /* 4:2:2 in an order the driver does not use */
     };
 
     for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
@@ -479,6 +547,8 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/tex/543-swizzles", test_543_swizzles);
     g_test_add_func("/sgx/tex/543-stride", test_543_stride);
     g_test_add_func("/sgx/tex/543-half-float", test_543_half_float);
+    g_test_add_func("/sgx/tex/543-float-channels", test_543_float_channels);
+    g_test_add_func("/sgx/tex/543-yuv", test_543_yuv);
     g_test_add_func("/sgx/tex/543-budget", test_543_budget);
     g_test_add_func("/sgx/tex/543-unmodelled", test_543_unmodelled);
     g_test_add_func("/sgx/tex/wrap", test_wrap);

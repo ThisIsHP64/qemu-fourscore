@@ -55,6 +55,19 @@ static uint32_t halves(float lo, float hi)
     return usse_f32_to_f16(lo, true) | (uint32_t)usse_f32_to_f16(hi, true) << 16;
 }
 
+/* a c10 colour in a register pair: four signed 10 bit channels on end */
+static void set_c10(uint32_t reg[2], uint32_t x, uint32_t y, uint32_t z, uint32_t w)
+{
+    reg[0] = x | y << 10 | z << 20 | w << 30;
+    reg[1] = w >> 2;
+}
+
+static void assert_c10(const uint32_t reg[2], uint32_t x, uint32_t y, uint32_t z, uint32_t w)
+{
+    g_assert_cmphex(reg[0], ==, x | y << 10 | z << 20 | w << 30);
+    g_assert_cmphex(reg[1] & 0xff, ==, w >> 2);
+}
+
 /* coreanimation's vertex program: the position by a 4x4 matrix in sa, two colours from bytes to floats */
 static void test_layer_vertex(void)
 {
@@ -145,13 +158,13 @@ static void test_f16_colour_mask(void)
     g_assert_cmphex(st.o[1], ==, halves(3.0f, 4.0f));
 }
 
-/* the byte colour masks are sop2m with a max: their mask is in channel order, red lowest */
+/* sop2m's mask is stored rotated: h11 is w, the highest byte, and h12 to h14 are x to z, x the lowest */
 static void test_u8_colour_mask(void)
 {
     static const struct { uint64_t word; uint32_t want; } cases[] = {
-        { 0x90b40601f0000000, 0x11111111 }, { 0x90b40e01f0000000, 0x111111dd },
-        { 0x90b41601f0000000, 0x1111cc11 }, { 0x90b42601f0000000, 0x11bb1111 },
-        { 0x90b44601f0000000, 0xaa111111 }, { 0x90b47601f0000000, 0xaabbcc11 },
+        { 0x90b40601f0000000, 0x11111111 }, { 0x90b40e01f0000000, 0xaa111111 },
+        { 0x90b41601f0000000, 0x111111dd }, { 0x90b42601f0000000, 0x1111cc11 },
+        { 0x90b44601f0000000, 0x11bb1111 }, { 0x90b47601f0000000, 0x11bbccdd },
     };
 
     for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -163,6 +176,23 @@ static void test_u8_colour_mask(void)
     }
 }
 
+/* two words of a game's fragment shaders: one copies the tint's alpha into pa0, one multiplies only rgb */
+static void test_partial_mask_of_a_game(void)
+{
+    fresh();
+    st.pa[0] = 0x11223344;
+    set_c10(&st.pa[2], 10, 20, 30, 255);
+    g_assert_cmpint(RUN(0x91810802a0002100ull), ==, USSE_OK);
+    g_assert_cmphex(st.pa[0], ==, 0xff223344);
+
+    fresh();
+    set_c10(&st.r[0], 1, 2, 3, 0x155);
+    st.pa[3] = 0x44332211;
+    set_c10(&st.sa[6], 255, 255, 255, 255);
+    g_assert_cmpint(RUN(0x90807180b80001c6ull), ==, USSE_OK);
+    assert_c10(&st.r[0], 0x11, 0x22, 0x33, 0x155);
+}
+
 /* coreanimation's crossfade: sop3 pa0 = mix(pa3, pa2, alpha of the c10 colour in pa0 and pa1), then over o0 */
 static void test_crossfade(void)
 {
@@ -171,8 +201,7 @@ static void test_crossfade(void)
 
     for (int i = 0; i < 3; i++) {
         fresh();
-        st.pa[0] = 255 | 255 << 10 | 255 << 20;  /* red is 1.0, so taking alpha from it would show */
-        st.pa[1] = alpha[i];
+        set_c10(&st.pa[0], 255, 255, 255, alpha[i]);  /* red is 1.0, so taking alpha from it would show */
         st.pa[2] = 0xff908070;
         st.pa[3] = 0xff302010;
         st.o[0] = 0xffffffff;
@@ -461,6 +490,56 @@ static void test_kill(void)
     g_assert_true(st.killed);
 }
 
+/* gl's discard: (p1) atst8 pa0, pa0, sa5. a false predicate kills, and so does the alpha test in sa5 */
+static void test_discard(void)
+{
+    static const struct { uint32_t alpha_word; bool keep, killed; } cases[] = {
+        { 0x0000e008, true, false }, { 0x0000e008, false, true },  /* always, as the driver sends it */
+        { 0x80008008, true, false }, { 0xff008008, true, true },   /* greater than */
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        fresh();
+        st.pa[0] = 0xc0112233;
+        st.sa[5] = cases[i].alpha_word;
+        st.p[1] = cases[i].keep;
+        g_assert_cmpint(RUN(0xf9340426c0000280ull), ==, USSE_OK);
+        g_assert_cmpint(st.killed, ==, cases[i].killed);
+        g_assert_cmphex(st.pa[0], ==, 0xc0112233);
+    }
+}
+
+/* a game's fragment shader: fpma pa0.c10 = pa7 * sa10.c10 + pa0 */
+static void test_fpma(void)
+{
+    fresh();
+    st.pa[0] = 0x01010101;
+    st.pa[7] = 0x80c86432;
+    set_c10(&st.sa[10], 255, 255, 255, 255);
+    g_assert_cmpint(RUN(0xc8800806b80003caull), ==, USSE_OK);
+    assert_c10(&st.pa[0], 51, 101, 201, 129);
+}
+
+/* pck.c10.c10 pa12.w = pa10.z: a copy names its source channels in order, so the first select is alpha's */
+static void test_c10_copy(void)
+{
+    fresh();
+    set_c10(&st.pa[10], 10, 20, 0x2aa, 40);
+    set_c10(&st.pa[12], 1, 2, 3, 4);
+    g_assert_cmpint(RUN(0x40810fe2a1800502ull), ==, USSE_OK);
+    assert_c10(&st.pa[12], 1, 2, 3, 0x2aa);
+}
+
+/* a game's vertex shader: dot4 pa2.c10 = pa10.c10 . sa63.c10, into all four channels */
+static void test_dot4(void)
+{
+    fresh();
+    set_c10(&st.pa[10], 10, 20, 30, 40);
+    set_c10(&st.sa[63], 255, 255, 255, 255);
+    g_assert_cmpint(RUN(0xc1800602b840257full), ==, USSE_OK);
+    assert_c10(&st.pa[2], 100, 100, 100, 100);
+}
+
 /* random words must fail cleanly: no crash, no endless loop, no access outside the state (run under asan) */
 static void test_random_words(void)
 {
@@ -497,7 +576,10 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse2/pack-colour", test_pack_colour);
     g_test_add_func("/sgx/usse2/f16-colour-mask", test_f16_colour_mask);
     g_test_add_func("/sgx/usse2/u8-colour-mask", test_u8_colour_mask);
+    g_test_add_func("/sgx/usse2/partial-mask-of-a-game", test_partial_mask_of_a_game);
     g_test_add_func("/sgx/usse2/crossfade", test_crossfade);
+    g_test_add_func("/sgx/usse2/c10-copy", test_c10_copy);
+    g_test_add_func("/sgx/usse2/discard", test_discard);
     g_test_add_func("/sgx/usse2/clear-vertex", test_clear_vertex);
     g_test_add_func("/sgx/usse2/end-of-tile", test_end_of_tile);
     g_test_add_func("/sgx/usse2/indexed", test_indexed);
@@ -511,6 +593,8 @@ int main(int argc, char **argv)
     g_test_add_func("/sgx/usse2/vmovc", test_vmovc);
     g_test_add_func("/sgx/usse2/sample", test_sample);
     g_test_add_func("/sgx/usse2/kill", test_kill);
+    g_test_add_func("/sgx/usse2/fpma", test_fpma);
+    g_test_add_func("/sgx/usse2/dot4", test_dot4);
     g_test_add_func("/sgx/usse2/random-words", test_random_words);
     return g_test_run();
 }

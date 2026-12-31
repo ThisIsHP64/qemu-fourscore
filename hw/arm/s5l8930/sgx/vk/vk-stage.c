@@ -72,7 +72,7 @@ typedef struct RasterPush {
 /* one tsp input as the pipeline's code depends on it */
 typedef struct KeyEntry {
     uint32_t sample, src, comps, fmt, flat, sprite, coord_set, ccomps, projected, dim, reg;
-    uint32_t sample_format;  /* PDS_SAMPLE_x */
+    uint32_t sample_format, sample_regs;  /* PDS_SAMPLE_x, tsp_sample_regs */
 } KeyEntry;
 
 /* the bytes that decide a draw's shader; the program's words follow it */
@@ -288,10 +288,10 @@ static bool shade_key(Stage *s, const DrawState *ds, KeyHead *k, uint32_t *rec)
             ke->projected = e->projected;
             ke->dim = e->tex->layout == TEXLAYOUT_CUBE ? 3 : 2;
             ke->sample_format = e->sample_format;
-            if (e->sample_format == PDS_SAMPLE_NATIVE && e->tex->format == TEXFMT_F16X4) {
+            n = ke->sample_regs = tsp_sample_regs(e, s->r->job->core);
+            if (!n) {
                 return false;  /* the cpu reports that this has no known result */
             }
-            n = e->sample_format == PDS_SAMPLE_NATIVE ? 1 : (e->sample_format == PDS_SAMPLE_F16 ? 2 : 4);
         } else {
             ke->src = e->src;
             ke->comps = e->comps;
@@ -358,8 +358,9 @@ static char *tsp_fill_source(const KeyHead *k)
         const KeyEntry *e = &k->ent[i];
 
         if (e->sample && k->core == SGX_CORE_543) {
-            snprintf(line, sizeof(line), "    tsp_sample_entry(%uu, %uu, %uu, %s, %uu, %uu, %uu);\n", i, e->coord_set,
-                     e->ccomps, e->projected ? "true" : "false", e->dim, e->sample_format, e->reg);
+            snprintf(line, sizeof(line), "    tsp_sample_entry(%uu, %uu, %uu, %s, %uu, %uu, %uu, %uu);\n", i,
+                     e->coord_set, e->ccomps, e->projected ? "true" : "false", e->dim, e->sample_format, e->sample_regs,
+                     e->reg);
         } else if (e->sample) {
             snprintf(line, sizeof(line), "    tsp_sample_entry(%uu, %uu, %uu, %s, %uu, %uu);\n", i, e->coord_set,
                      e->ccomps, e->projected ? "true" : "false", e->dim, e->reg);
@@ -546,7 +547,8 @@ static bool upload_textures(Stage *s)
         uint32_t *d = desc + (size_t)i * TEXD, at = base[i];
         uint32_t flags = (t->filterable ? 1u : 0) | (t->min_linear ? 2u : 0) | (t->mag_linear ? 4u : 0) |
                          (t->mip_linear ? 8u : 0) | (t->mipmapped ? 16u : 0) |
-                         (t->layout == TEXLAYOUT_CUBE ? 32u : 0) | (t->format == TEXFMT_F16X4 ? 64u : 0);
+                         (t->layout == TEXLAYOUT_CUBE ? 32u : 0) | (t->float_bits ? 64u : 0) |
+                         (t->float_bits == 32 ? 128u : 0);
 
         d[0] = t->width;
         d[1] = t->height;
@@ -555,9 +557,10 @@ static bool upload_textures(Stage *s)
         d[4] = t->wrap_s;
         d[5] = t->wrap_t;
         memcpy(&d[6], &t->lod_bias, sizeof(d[6]));
-        for (int c = 0; t->format == TEXFMT_F16X4 && c < 4; c++) {
+        for (int c = 0; t->float_bits && c < 4; c++) {
             d[7] |= (uint32_t)t->lane[c] << (4 * c);
         }
+        d[7] |= (uint32_t)t->chans << 16;
         /* faces and levels in the order texture_words counts them */
         for (uint32_t f = 0; ok && f < t->faces && f < TEX_MAX_FACES; f++) {
             for (uint32_t l = 0; ok && l < t->levels && l < TEX_MAX_LEVELS; l++) {

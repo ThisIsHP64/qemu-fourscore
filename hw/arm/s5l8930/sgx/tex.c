@@ -293,6 +293,7 @@ static uint32_t texel_bytes(uint32_t format)
     case TEXFMT_F32:
         return 4;
     case TEXFMT_F16X4:
+    case TEXFMT_F32X2:
         return 8;
     default:
         return 0;
@@ -303,6 +304,12 @@ static bool block_format(uint32_t format)
 {
     return format == TEXFMT_DXT1 || format == TEXFMT_DXT3 || format == TEXFMT_DXT5 ||
            format == TEXFMT_PVRTC2 || format == TEXFMT_PVRTC4 || format == TEXFMT_ETC1;
+}
+
+/* the texels of a row that hold w of them: 4:2:2 formats store pairs */
+static uint32_t stored_width(uint32_t format, uint32_t w)
+{
+    return format == TEXFMT_YUY2 || format == TEXFMT_UYVY ? (w + 1) & ~1u : w;
 }
 
 /* bytes of one w x h level */
@@ -320,7 +327,7 @@ static size_t level_bytes(uint32_t format, uint32_t w, uint32_t h)
     case TEXFMT_DXT5:
         return (size_t)((w + 3) / 4) * ((h + 3) / 4) * 16;
     default:
-        return (size_t)w * h * texel_bytes(format);
+        return (size_t)stored_width(format, w) * h * texel_bytes(format);
     }
 }
 
@@ -443,12 +450,13 @@ static bool read_level(const SGXMem *mem, const SGXTexture *t, uint32_t addr, ui
 
             bytes = ((size_t)sgx_block_index(across * SGX_BLOCK_PIXELS - 1, h - 1, t->pitch) + 1) * bpp;
         } else {
-            bytes = (size_t)raw_pitch(t, w) * bpp * (h - 1) + (size_t)w * bpp;
+            bytes = (size_t)raw_pitch(t, w) * bpp * (h - 1) + (size_t)stored_width(t->format, w) * bpp;
         }
     }
     raw = malloc(bytes);
     if (!raw || !(t->layout == TEXLAYOUT_LINEAR ? read_rows(mem, addr, raw, (size_t)t->pitch * bpp,
-                                                            (size_t)raw_pitch(t, w) * bpp, (size_t)w * bpp, h)
+                                                            (size_t)raw_pitch(t, w) * bpp,
+                                                            (size_t)stored_width(t->format, w) * bpp, h)
                                                 : read_bytes(mem, addr, raw, bytes))) {
         snprintf(err, errlen, "texture at %#x (%zu bytes) unmapped", addr, bytes);
         free(raw);
@@ -544,8 +552,8 @@ static void decode_texels(const SGXTexture *t, const uint8_t *raw, uint32_t w, u
                     idx = sgx_twiddle_index(x, y, w, h);
                 }
                 if (t->format == TEXFMT_YUY2 || t->format == TEXFMT_UYVY) {
-                    /* a pair of texels shares its chroma: y0 u y1 v (yuy2) or u y0 v y1 (uyvy). the unit's
-                     * register order for them is not captured: cb, y, cr from byte 0 is a guess */
+                    /* a pair of texels shares its chroma: y0 u y1 v (yuy2) or u y0 v y1 (uyvy). gl's red is cr, green
+                     * y and blue cb. the 535's order in the register is not captured: blue in byte 0 is a guess */
                     const uint8_t *q = raw + (idx & ~(size_t)1) * 2;
                     uint32_t luma, cb, cr;
 
@@ -558,12 +566,16 @@ static void decode_texels(const SGXTexture *t, const uint8_t *raw, uint32_t w, u
                         cb = q[0];
                         cr = q[2];
                     }
-                    out[(size_t)y * w + x] = cb | luma << 8 | cr << 16 | 0xffu << 24;
+                    out[(size_t)y * w + x] = t->rgba ? cr | luma << 8 | cb << 16 | 0xffu << 24
+                                                     : cb | luma << 8 | cr << 16 | 0xffu << 24;
                     continue;
                 }
-                if (t->format == TEXFMT_F16X4) {
+                if (t->float_bits) {
                     /* kept as stored, the sample picks its channels */
-                    memcpy(&out[((size_t)y * w + x) * 2], raw + idx * bpp, bpp);
+                    uint32_t *to = &out[((size_t)y * w + x) * sgx_tex_texel_words(t)];
+
+                    *to = 0;
+                    memcpy(to, raw + idx * bpp, bpp);
                     continue;
                 }
                 memcpy(&v, raw + idx * bpp, bpp);
@@ -647,9 +659,32 @@ static bool parse_words_543(SGXTexture *t, const uint32_t w[4], char *err, size_
         t->format = TEXFMT_BGRA8888;
         lane = four[swz];
         break;
+    /* one and two channel floats. the driver spreads them over r, g, b and a in the shader and never sets a swizzle, and
+     * it stores three and four channel 32 bit textures as two of these, one plane behind the other */
+    case 0x0b:
+    case 0x12:
+        t->format = base == 0x0b ? TEXFMT_F16 : TEXFMT_F32;
+        t->float_bits = base == 0x0b ? 16 : 32;
+        t->chans = 1;
+        lane = swz ? NULL : one[0];
+        break;
+    case 0x11:
+    case 0x1e:
+        t->format = base == 0x11 ? TEXFMT_F16X2 : TEXFMT_F32X2;
+        t->float_bits = base == 0x11 ? 16 : 32;
+        t->chans = 2;
+        lane = swz ? NULL : two[0];
+        break;
     case 0x1b:
         t->format = TEXFMT_F16X4;
+        t->float_bits = 16;
+        t->chans = 4;
         lane = four[swz];
+        break;
+    case 0x32:
+        /* 4:2:2 pairs in rows, the one layout the driver gives them. the decoder orders the channels itself */
+        t->format = swz == 1 ? TEXFMT_UYVY : TEXFMT_YUY2;
+        lane = type == TYPE_STRIDED && (swz == 1 || swz == 3) ? four[0] : NULL;
         break;
     case 0x20:
     case 0x21:
@@ -1202,14 +1237,21 @@ static uint32_t fetch(const SGXTexture *t, uint32_t face, uint32_t level, int x,
     return *fetch_texel(t, face, level, x, y);
 }
 
-/* r, g, b and a of a half float texel */
-static void fetch_f16x4(const SGXTexture *t, uint32_t face, uint32_t level, int x, int y, float out[4])
+/* r, g, b and a of a float texel */
+static void fetch_floats(const SGXTexture *t, uint32_t face, uint32_t level, int x, int y, float out[4])
 {
-    uint16_t half[4];
+    const uint32_t *texel = fetch_texel(t, face, level, x, y);
 
-    memcpy(half, fetch_texel(t, face, level, x, y), sizeof(half));
     for (int c = 0; c < 4; c++) {
-        out[c] = t->lane[c] < 4 ? usse_f16_to_f32(half[t->lane[c]]) : (t->lane[c] == LANE_1 ? 1.0f : 0.0f);
+        uint8_t lane = t->lane[c];
+
+        if (lane > 3) {
+            out[c] = lane == LANE_1 ? 1.0f : 0.0f;
+        } else if (t->float_bits == 16) {
+            out[c] = usse_f16_to_f32(texel[lane >> 1] >> (16 * (lane & 1)) & 0xffff);
+        } else {
+            memcpy(&out[c], &texel[lane], sizeof(out[c]));
+        }
     }
 }
 
@@ -1220,13 +1262,16 @@ static void sample_level(const SGXTexture *t, uint32_t face, uint32_t level, flo
     uint32_t w = t->width >> level ? t->width >> level : 1, h = t->height >> level ? t->height >> level : 1;
     float fx = s * (float)w, fy = tt * (float)h;
 
-    if (t->format == TEXFMT_F16X4) {
-        float v[4][4], bx = linear ? fx - 0.5f : fx, by = linear ? fy - 0.5f : fy;
-        float px = linear ? bx - floorf(bx) : 0.0f, py = linear ? by - floorf(by) : 0.0f;
+    if (t->float_bits) {
+        float v[4][4], bx = fx - 0.5f, by = fy - 0.5f, px = bx - floorf(bx), py = by - floorf(by);
 
+        if (!linear) {
+            /* apart from the sums below, which would turn an infinite texel into a nan */
+            fetch_floats(t, face, level, (int)floorf(fx), (int)floorf(fy), out);
+            return;
+        }
         for (int i = 0; i < 4; i++) {
-            fetch_f16x4(t, face, level, (int)floorf(bx) + (linear ? i & 1 : 0), (int)floorf(by) + (linear ? i >> 1 : 0),
-                        v[i]);
+            fetch_floats(t, face, level, (int)floorf(bx) + (i & 1), (int)floorf(by) + (i >> 1), v[i]);
         }
         for (int c = 0; c < 4; c++) {
             out[c] = (v[0][c] * (1 - px) + v[1][c] * px) * (1 - py) + (v[2][c] * (1 - px) + v[3][c] * px) * py;
@@ -1401,15 +1446,20 @@ bool sgx_tex_sample(const SGXTexture *t, const USSESampleRequest *req, uint32_t 
     }
     if (req->channels) {
         for (int c = 0; c < 4; c++) {
-            float v = t->format == TEXFMT_F16X4 ? c0[c] : c0[c] / 255.0f;
+            float v = t->float_bits ? c0[c] : c0[c] / 255.0f;
 
             memcpy(&out[c], &v, sizeof(v));
         }
-        *count = 4;
+        *count = t->float_bits ? t->chans : 4;
         return true;
     }
-    if (t->format == TEXFMT_F16X4) {
+    if (t->float_bits == 16) {
         return false;  /* its native result was never captured */
+    }
+    if (t->float_bits) {
+        memcpy(out, c0, t->chans * sizeof(c0[0]));
+        *count = t->chans;
+        return true;
     }
     if (!t->filterable) {
         out[0] = raw;

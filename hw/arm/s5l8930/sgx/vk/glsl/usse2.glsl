@@ -167,7 +167,7 @@ int usse2_repeat_offset(VecOp op, int slot, uint n, int mult)
 }
 
 /* the register, bit position and width of a channel: 16 bit formats hold two to a register, bytes four, and c10
- * three with the fourth in the low bits of the next register */
+ * three with the fourth across the end of the register, see split_alpha */
 uvec3 channel_place(uint fmt, uint chan)
 {
     switch (fmt) {
@@ -176,7 +176,7 @@ uvec3 channel_place(uint fmt, uint chan)
     case VF_U16: case VF_S16: case VF_F16:
         return uvec3(chan >> 1, 16u * (chan & 1u), 16u);
     case VF_C10:
-        return chan == 3u ? uvec3(1u, 0u, 10u) : uvec3(0u, 10u * chan, 10u);
+        return uvec3(0u, 10u * chan, 10u);
     default:
         return uvec3(chan, 0u, 32u);
     }
@@ -186,6 +186,12 @@ uvec3 channel_place(uint fmt, uint chan)
 bool packed_internal(uint fmt)
 {
     return fmt <= VF_O8 || fmt == VF_C10;
+}
+
+/* the alpha of a c10 vector is bits 30-39 of its register pair. internal registers keep it apart */
+bool split_alpha(VecOp op, uint chan)
+{
+    return op.fmt == VF_C10 && chan == 3u && !op.gpi;
 }
 
 /* the slot in usse_regs of a word of an operand, -1 when it has none (or lies beyond the variant) */
@@ -266,6 +272,15 @@ bool usse2_read_bits(VecOp op, int offset, uint chan, out uint res)
     if (slot < 0) {
         return false;
     }
+    if (split_alpha(op, chan)) {
+        int next = vec_slot(op, offset, 1u);
+
+        if (next < 0) {
+            return false;
+        }
+        res = usse_regs[slot] >> 30 | (usse_regs[next] & 0xffu) << 2;
+        return true;
+    }
     res = place.z == 32u ? usse_regs[slot] : bitfieldExtract(usse_regs[slot], int(place.y), int(place.z));
     return true;
 }
@@ -340,6 +355,16 @@ bool usse2_write_bits(VecOp op, int offset, uint chan, uint bits)
     slot = vec_slot(op, offset, place.x);
     if (slot < 0) {
         return false;
+    }
+    if (split_alpha(op, chan)) {
+        int next = vec_slot(op, offset, 1u);
+
+        if (next < 0) {
+            return false;
+        }
+        usse_regs[slot] = bitfieldInsert(usse_regs[slot], bits, 30, 2);
+        usse_regs[next] = bitfieldInsert(usse_regs[next], bits >> 2, 0, 8);
+        return true;
     }
     usse_regs[slot] = place.z == 32u ? bits : bitfieldInsert(usse_regs[slot], bits, int(place.y), int(place.z));
     return true;
@@ -988,7 +1013,7 @@ void usse2_exec_vpck(uvec2 w)
         }
         two = !plain;
     }
-    if (!(sreal && dreal) && !(scale && (sfmt == VF_U8 || dfmt == VF_U8))) {
+    if ((!(sreal && dreal) && !(scale && (sfmt == VF_U8 || dfmt == VF_U8))) || (sfmt == VF_C10 && dfmt == VF_C10)) {
         /* the selects then name the enabled channels in order, not by position */
         uint named[4] = sel, taken = 0u;
         bool pairs = (sfmt == VF_U8 || dfmt == VF_U8) && mask == 0xfu;
